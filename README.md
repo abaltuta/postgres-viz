@@ -6,8 +6,6 @@ postgres-viz is a standalone CLI with a built-in browser viewer. Scan your datab
 
 **[Download the latest release](https://github.com/abaltuta/postgres-viz/releases/latest)** for macOS, Linux, or Windows. The release includes the standalone CLI and packages for VS Code, Zed, and Vim.
 
-![The orbital map of the commerce database, with the invoice-total function selected and its SQL definition showing the read of billing.invoices.total.](docs/images/commerce-dependencies.png)
-
 ## Install
 
 **mise** (macOS, Linux, Windows)
@@ -115,8 +113,6 @@ Open the procedure in **Object explorer** to inspect the unresolved SQL alongsid
 ```sh
 postgres-viz refs --file examples/routines/routines.pgviz.json --column ledger.entries.account_id --depth 2
 ```
-
-For twenty worked SQL examples, see [Tracing PostgreSQL output columns](docs/blog/tracing-postgresql-output-columns.md).
 
 ## PostgreSQL parser coverage
 

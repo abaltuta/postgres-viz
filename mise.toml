@@ -1,2 +1,6 @@
 [tools]
 go = "1.26.10"
+
+[tasks.docs]
+description = "Serve local docs"
+run = "python3 -m http.server 8000 --bind 127.0.0.1 --directory docs"
