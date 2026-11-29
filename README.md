@@ -11,7 +11,7 @@ postgres-viz is a standalone CLI with a built-in browser viewer. Scan your datab
 **mise** (macOS, Linux, Windows)
 
 ```sh
-mise use -g github:abaltuta/postgres-viz@0.11.1
+mise use -g github:abaltuta/postgres-viz@0.11.2
 ```
 
 **Homebrew** (macOS, Linux)
