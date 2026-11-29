@@ -11,6 +11,7 @@ type output struct {
 	name         string
 	ids          []string
 	omitFromStar bool
+	expr         node
 }
 type binding struct {
 	columns      []output
@@ -26,6 +27,7 @@ func (b *binding) append(other binding) {
 func (b *binding) mergeRow(other binding) {
 	b.unknownWidth = b.unknownWidth || other.unknownWidth || len(b.columns) != len(other.columns)
 	for i := range min(len(b.columns), len(other.columns)) {
+		b.columns[i].expr = nil
 		b.columns[i].ids = unique(append(b.columns[i].ids, other.columns[i].ids...))
 	}
 }
@@ -156,7 +158,7 @@ func (a *analyzer) columnRef(n node, s *scope) (binding, []string) {
 	if len(parts) == 0 {
 		return binding{unknownWidth: true}, nil
 	}
-	name, label, loc := last(parts), strings.Join(parts, "."), num(n, "location")
+	name, loc := last(parts), num(n, "location")
 	star := expandsStar(n["fields"])
 	var source binding
 	var ids, candidates []string
@@ -190,15 +192,15 @@ func (a *analyzer) columnRef(n node, s *scope) (binding, []string) {
 		if len(parts) >= 3 {
 			schema = parts[len(parts)-3]
 		}
-		positional := n["positional"] == true
+		boundVariable := n["boundVariable"] == true
 		var matches []binding
-		if positional {
+		if boundVariable {
 			matches = []binding{a.base(a.variables[qual])}
 		} else {
 			matches = s.qualified(schema, qual)
 		}
 		triggerRow := false
-		if len(parts) == 2 && !positional {
+		if len(parts) == 2 && !boundVariable {
 			var records []binding
 			if (qual == "new" || qual == "old") && len(a.triggerRels) > 0 {
 				for _, id := range a.triggerRels {
@@ -264,7 +266,7 @@ func (a *analyzer) columnRef(n node, s *scope) (binding, []string) {
 	if star {
 		ids = source.refs()
 	}
-	if !a.readReference(label, loc, ids, hits, candidates) {
+	if !a.readReference(parts, loc, ids, hits, candidates) {
 		return binding{unknownWidth: true}, nil
 	}
 	return source, ids
@@ -287,9 +289,9 @@ func (a *analyzer) directColumn(v any, s *scope) node {
 			return nil
 		}
 		return node{
-			"fields":     []any{node{"String": node{"sval": name}}, fields[0]},
-			"location":   p["location"],
-			"positional": true,
+			"fields":        []any{node{"String": node{"sval": name}}, fields[0]},
+			"location":      p["location"],
+			"boundVariable": true,
 		}
 	}
 	cr := child(ind, "arg", "ColumnRef")
@@ -298,17 +300,22 @@ func (a *analyzer) directColumn(v any, s *scope) node {
 		return nil
 	}
 	name := parts[0]
-	if _, hits := s.unqualified(name); hits > 0 || len(s.qualified("", name)) == 0 {
+	_, columns := s.unqualified(name)
+	ranges := len(s.qualified("", name))
+	row, variable := a.variables[name]
+	useVariable := variable && (a.conflict == "use_variable" || (columns == 0 && ranges == 0))
+	if useVariable && row == "" {
 		return nil
 	}
-	if _, variable := a.variables[name]; variable && a.conflict != "use_column" {
+	if !useVariable && (columns > 0 || ranges == 0 || (variable && a.conflict == "error")) {
 		return nil
 	}
-	return node{"fields": []any{items(cr["fields"])[0], fields[0]}, "location": cr["location"]}
+	return node{"fields": []any{items(cr["fields"])[0], fields[0]}, "location": cr["location"], "boundVariable": useVariable}
 }
 
-func (a *analyzer) readReference(label string, loc int, ids []string, hits int, candidates []string) bool {
+func (a *analyzer) readReference(parts []string, loc int, ids []string, hits int, candidates []string) bool {
 	if hits != 1 {
+		label := strings.Join(parts, ".")
 		reason := "missing"
 		if hits > 1 {
 			reason = "ambiguous"
@@ -331,7 +338,7 @@ func (a *analyzer) readReference(label string, loc int, ids []string, hits int, 
 		return false
 	}
 	for _, id := range unique(ids) {
-		a.column("reads", id, loc, label)
+		a.column("reads", id, loc, parts...)
 	}
 	return true
 }
@@ -524,6 +531,12 @@ func (a *analyzer) from(item node, s *scope) binding {
 			for _, id := range ids {
 				a.column("reads", id, -1, name)
 			}
+			switch str(j, "jointype") {
+			case "JOIN_LEFT":
+				ids = left
+			case "JOIN_RIGHT":
+				ids = right
+			}
 			merged.columns = append(merged.columns, output{name: name, ids: ids})
 		}
 		b.columns = slices.Clone(merged.columns)
@@ -541,9 +554,9 @@ func (a *analyzer) from(item node, s *scope) binding {
 		}
 		if alias == nil {
 			s.names = append(s.names, locals.names...)
-		}
-		if usingAlias := str(child(j, "join_using_alias"), "aliasname"); usingAlias != "" {
-			s.names = append(s.names, rangeName{name: usingAlias, columns: merged})
+			if usingAlias := str(child(j, "join_using_alias"), "aliasname"); usingAlias != "" {
+				s.names = append(s.names, rangeName{name: usingAlias, columns: merged})
+			}
 		}
 	default:
 		a.expr(item, s)
@@ -574,7 +587,17 @@ func (a *analyzer) outputs(targets any, s *scope) binding {
 	var out binding
 	for _, target := range items(targets) {
 		t := child(target, "ResTarget")
-		out.append(a.project(t["val"], str(t, "name"), s))
+		value := t["val"]
+		start := len(out.columns)
+		out.append(a.project(value, str(t, "name"), s))
+		if expandsStar(child(value, "ColumnRef")["fields"]) || expandsStar(child(value, "A_Indirection")["indirection"]) {
+			// Expanded columns can originate from different SELECT scopes.
+			for i := start; i < len(out.columns); i++ {
+				out.columns[i].expr = nil
+			}
+		} else if len(out.columns) == start+1 {
+			out.columns[start].expr = obj(value)
+		}
 	}
 	return out
 }
@@ -729,7 +752,7 @@ func expressionName(value any) string {
 	}
 	// Other expression forms may have their own PostgreSQL labels.
 	if child(value, "A_Const") != nil || child(value, "A_Expr") != nil ||
-		child(value, "NullTest") != nil || child(value, "BooleanTest") != nil {
+		child(value, "NullTest") != nil || child(value, "BooleanTest") != nil || child(value, "BoolExpr") != nil {
 		if fallbackName != "" {
 			return fallbackName
 		}
@@ -815,6 +838,50 @@ func (a *analyzer) with(n node, s *scope) {
 	}
 }
 
+// Identical syntax in the same SELECT scope binds identically, regardless of
+// source location. A shared set of input columns alone does not imply equality.
+func sameExpression(a, b any) bool {
+	switch x := a.(type) {
+	case node:
+		y, ok := b.(node)
+		if !ok {
+			return false
+		}
+		for key, val := range x {
+			if key != "location" {
+				if other, ok := y[key]; !ok || !sameExpression(val, other) {
+					return false
+				}
+			}
+		}
+		for key := range y {
+			if _, ok := x[key]; key != "location" && !ok {
+				return false
+			}
+		}
+		return true
+	case []any:
+		y, ok := b.([]any)
+		return ok && slices.EqualFunc(x, y, sameExpression)
+	default:
+		return a == b
+	}
+}
+
+func (b binding) sameNamedExpressions(name string) bool {
+	var first node
+	for _, col := range b.columns {
+		if col.name != name {
+			continue
+		}
+		if col.expr == nil || (first != nil && !sameExpression(first, col.expr)) {
+			return false
+		}
+		first = col.expr
+	}
+	return first != nil
+}
+
 // A standalone name in ORDER BY or DISTINCT ON prefers a select-list name.
 // GROUP BY first checks the local FROM items. Expressions use ordinary scope.
 func (a *analyzer) clauseExpr(v any, s *scope, out binding, group bool) {
@@ -833,7 +900,7 @@ func (a *analyzer) clauseExpr(v any, s *scope, out binding, group bool) {
 		}
 	}
 	cr := child(v, "ColumnRef")
-	if fields := names(cr["fields"]); len(fields) == 1 && fields[0] != "*" {
+	if fields := names(cr["fields"]); len(fields) == 1 && !expandsStar(cr["fields"]) {
 		name := fields[0]
 		if ids, hits := out.lookup(name); hits > 0 {
 			var localHits int
@@ -841,7 +908,10 @@ func (a *analyzer) clauseExpr(v any, s *scope, out binding, group bool) {
 				_, localHits = s.local(name)
 			}
 			if localHits == 0 {
-				a.readReference(name, num(cr, "location"), ids, hits, nil)
+				if hits > 1 && out.sameNamedExpressions(name) {
+					hits = 1
+				}
+				a.readReference([]string{name}, num(cr, "location"), ids, hits, nil)
 				return
 			}
 		}

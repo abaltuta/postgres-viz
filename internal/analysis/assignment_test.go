@@ -93,6 +93,42 @@ END`
 	}
 }
 
+func TestRowtypeIdentifierFolding(t *testing.T) {
+	s := &snapshot.Snapshot{
+		Objects: []snapshot.Object{
+			{ID: "upper", Name: "Ä", Schema: "public", Kind: "table"},
+			{ID: "lower", Name: "ä", Schema: "public", Kind: "table"},
+		},
+		Columns: []snapshot.Column{
+			{ID: "upper.x", ObjectID: "upper", Name: "x", Position: 1},
+			{ID: "lower.x", ObjectID: "lower", Name: "x", Position: 1},
+		},
+	}
+	var routines []snapshot.Routine
+	for _, tc := range []struct{ id, typ string }{
+		{"unquoted", "PUBLIC.Ä"},
+		{"quoted", `"public"."ä"`},
+	} {
+		body := "DECLARE r " + tc.typ + "%ROWTYPE; BEGIN r.x := 7; RETURN r.x; END"
+		routines = append(routines, snapshot.Routine{ID: tc.id, Schema: "public", Language: "plpgsql", Body: body,
+			Definition: "CREATE FUNCTION " + tc.id + "() RETURNS int LANGUAGE plpgsql AS $$" + body + "$$"})
+	}
+	if err := Analyze(context.Background(), s, routines); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, edge := range s.Relationships {
+		got = append(got, edge.Source+" "+edge.Provenance+" "+edge.Kind+" "+edge.Target)
+	}
+	slices.Sort(got)
+	if want := []string{"quoted parsed reads lower.x", "unquoted parsed reads upper.x"}; !slices.Equal(got, want) {
+		t.Errorf("relationships = %v, want %v", got, want)
+	}
+	if len(s.Diagnostics.Warnings) != 0 || len(s.Diagnostics.Unresolved) != 0 {
+		t.Errorf("diagnostics: %+v", s.Diagnostics)
+	}
+}
+
 func TestUnknownRowtypeFieldAssignmentKeepsFallback(t *testing.T) {
 	for _, tc := range []struct{ typ, field string }{
 		{"absent_table", "id"}, {"orders", "absent_field"},

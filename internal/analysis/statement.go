@@ -1,5 +1,7 @@
 package analysis
 
+import "postgres-viz/internal/snapshot"
+
 func (a *analyzer) targets(list any, rel, kind string) {
 	a.table(kind, rel)
 	for _, v := range items(list) {
@@ -100,18 +102,26 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 			case "DeleteStmt":
 				a.table("deletes", rel)
 			case "MergeStmt":
+				targetNames, targetSources := len(s.names), len(s.sources)
 				s.sources = append(s.sources, a.from(child(n, "sourceRelation"), s))
 				a.expr(n["joinCondition"], s)
 				for _, v := range items(n["mergeWhenClauses"]) {
 					w := child(v, "MergeWhenClause")
+					arm := *s
+					switch str(w, "matchKind") {
+					case "MERGE_WHEN_NOT_MATCHED_BY_SOURCE":
+						arm.names, arm.sources = s.names[:targetNames], s.sources[:targetSources]
+					case "MERGE_WHEN_NOT_MATCHED_BY_TARGET":
+						arm.names, arm.sources = s.names[targetNames:], s.sources[targetSources:]
+					}
 					switch str(w, "commandType") {
 					case "CMD_INSERT":
 						if len(items(w["targetList"])) > 0 {
 							a.targets(w["targetList"], rel, "inserts")
 							break
 						}
-						a.expr(w["condition"], s)
-						values := a.valuesRow(w["values"], s)
+						a.expr(w["condition"], &arm)
+						values := a.valuesRow(w["values"], &arm)
 						a.insertTargets(nil, rel, values)
 						continue
 					case "CMD_UPDATE":
@@ -119,18 +129,26 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 					case "CMD_DELETE":
 						a.table("deletes", rel)
 					}
-					a.expr(w, s)
+					a.expr(w, &arm)
 				}
 			}
 			a.expr(n["whereClause"], s)
 		case "RefreshMatViewStmt":
 			a.table("writes", rel)
 		case "CopyStmt":
+			kind := "reads"
 			if n["is_from"] == true {
-				a.table("inserts", rel)
-			} else {
-				a.table("reads", rel)
+				kind = "inserts"
 			}
+			a.table(kind, rel)
+			for _, column := range names(n["attlist"]) {
+				ids, _ := target.lookup(column)
+				for _, id := range ids {
+					a.column(kind, id, -1, column)
+				}
+			}
+			bindTarget()
+			a.expr(n["whereClause"], s)
 			a.expr(n["query"], s)
 		case "TruncateStmt":
 			for _, v := range items(n["relations"]) {
@@ -163,7 +181,39 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 }
 func statements(tree any) []any { return items(obj(tree)["stmts"]) }
 func (a *analyzer) query(tree any) {
-	for _, v := range statements(tree) {
-		a.statement(child(v, "stmt"), newScope(nil))
+	stmts := statements(tree)
+	for _, v := range stmts {
+		stmt := child(v, "stmt")
+		out := a.statement(stmt, newScope(nil))
+		if a.view && len(stmts) == 1 && child(stmt, "SelectStmt") != nil {
+			a.viewOutputLineage(out)
+		}
+	}
+}
+
+func (a *analyzer) viewOutputLineage(out binding) {
+	columns := a.cols[a.r.ID]
+	if out.unknownWidth || len(out.columns) != len(columns) {
+		return
+	}
+	for i, column := range columns {
+		if column.Position != i+1 {
+			return
+		}
+	}
+
+	dependencies := a.viewDependencies[a.r.ID]
+	for i, column := range columns {
+		for _, target := range out.columns[i].ids {
+			// A parsed view-wide reference is not catalog corroboration.
+			if a.parents[target] == "" || !dependencies[target] || column.ID == target {
+				continue
+			}
+			id := "selects|" + column.ID + "|" + target
+			if !a.edges[id] {
+				a.s.Relationships = append(a.s.Relationships, snapshot.Relationship{ID: id, Kind: "selects", Source: column.ID, Target: target, Provenance: "parsed"})
+				a.edges[id] = true
+			}
+		}
 	}
 }

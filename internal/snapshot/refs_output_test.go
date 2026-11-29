@@ -7,6 +7,20 @@ import (
 	"testing"
 )
 
+func TestFindIgnoresCase(t *testing.T) {
+	s := New("test", nil, nil)
+	s.Objects = []Object{{ID: "t", Kind: "table", Schema: "billing", Name: "ΟΣ"}}
+	s.Columns = []Column{{ID: "c", ObjectID: "t", Name: "total", Position: 1}}
+	for _, term := range []string{"BILLING.\"ος", "billing.\"οσ"} {
+		t.Run(term, func(t *testing.T) {
+			want := []Match{{"table", `billing."ΟΣ"`}, {"column", `billing."ΟΣ".total`}}
+			if got := s.Find(term); !slices.Equal(got, want) {
+				t.Errorf("find = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestReferencesOutputQualifiesEndpointNames(t *testing.T) {
 	s := New("test", nil, nil)
 	s.Objects = []Object{
@@ -33,7 +47,9 @@ func TestReferencesOutputQualifiesEndpointNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output strings.Builder
-	refs.Print(&output)
+	if err := refs.Print(&output); err != nil {
+		t.Fatal(err)
+	}
 	want := column + "\n" +
 		`"sales.eu".audit selects ` + column + " [catalog]\n" +
 		`sales."eu.audit" selects ` + column + " [catalog]\n" +
@@ -169,7 +185,9 @@ func TestReferencesOutputPrintsEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output strings.Builder
-	refs.Print(&output)
+	if err := refs.Print(&output); err != nil {
+		t.Fatal(err)
+	}
 	want := "billing.invoices.total\n" +
 		"billing.rollup() reads billing.invoices.total [catalog]\n" +
 		"  " + snippet + "\n" +
@@ -190,7 +208,9 @@ func TestReferencesOutputEmptyPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output strings.Builder
-	refs.Print(&output)
+	if err := refs.Print(&output); err != nil {
+		t.Fatal(err)
+	}
 	if got := output.String(); got != "No recorded incoming references.\n" {
 		t.Errorf("empty reference report = %q", got)
 	}
@@ -207,6 +227,46 @@ func TestReferencesOutputEmptyPaths(t *testing.T) {
 	}
 	if result.Column.ID != "column" || string(result.Paths) != "[]" {
 		t.Errorf("unexpected empty reference JSON: %s", raw)
+	}
+}
+
+func TestReferencesOutputViewColumnDefinition(t *testing.T) {
+	s := New("test", nil, nil)
+	s.Objects = []Object{
+		{ID: "t", Kind: "table", Schema: "public", Name: "t"},
+		{ID: "v", Kind: "view", Schema: "public", Name: "v"},
+	}
+	s.Columns = []Column{
+		{ID: "tx", ObjectID: "t", Name: "x", Position: 1, Type: "integer"},
+		{ID: "vx", ObjectID: "v", Name: "x", Position: 1, Type: "integer"},
+	}
+	rel := Relationship{ID: "r", Source: "vx", Target: "tx", Kind: "selects", Provenance: "parsed"}
+	s.Relationships = []Relationship{rel}
+	const definition = "SELECT x FROM t"
+	s.Definitions = []Definition{{OwnerID: "v", SQL: definition}}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := s.References("public.t.x", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs.Paths) != 1 || refs.Paths[0][0].Relationship != rel {
+		t.Fatalf("unexpected reference paths: %+v", refs.Paths)
+	}
+	raw, err := json.Marshal(refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"definition":"SELECT x FROM t"`) || !strings.Contains(string(raw), `"evidence":[]`) {
+		t.Errorf("expected captured definition with empty occurrence evidence in JSON: %s", raw)
+	}
+	var output strings.Builder
+	if err := refs.Print(&output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "  "+definition+"\n") {
+		t.Errorf("missing captured definition in text: %s", &output)
 	}
 }
 
@@ -278,7 +338,9 @@ func TestReferenceQuerySelectorValidation(t *testing.T) {
 		}
 	}
 	var out strings.Builder
-	References{}.Print(&out)
+	if err := (References{}).Print(&out); err != nil {
+		t.Fatal(err)
+	}
 	if got := out.String(); got != "No recorded incoming references.\n" {
 		t.Errorf("empty references: %q", got)
 	}

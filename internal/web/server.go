@@ -63,9 +63,9 @@ func Serve(ctx context.Context, assets fs.FS, data []byte, browser bool, stdout,
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 	url := "http://" + host + "/?source=cli"
-	fmt.Fprintln(stdout, url)
+	_, _ = fmt.Fprintln(stdout, url)
 	if browser {
 		var cmd *exec.Cmd
 		switch runtime.GOOS {
@@ -78,7 +78,7 @@ func Serve(ctx context.Context, assets fs.FS, data []byte, browser bool, stdout,
 		}
 		go func() {
 			if cmd.Run() != nil {
-				fmt.Fprintln(stderr, "Open the printed URL in your browser.")
+				_, _ = fmt.Fprintln(stderr, "Open the printed URL in your browser.")
 			}
 		}()
 	}

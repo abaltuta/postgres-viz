@@ -36,6 +36,9 @@ With a connection, capture the database and open the viewer. DATABASE_URL suppli
 the connection when omitted. The viewer prints a loopback URL and serves until
 interrupted. Use double quotes around case-sensitive SQL identifiers.`
 
+// An unquoted @ cannot begin a viewer label or a SQL column selector.
+const escapedSelectorPrefix = "@"
+
 type list []string
 
 func (l *list) String() string     { return strings.Join(*l, ",") }
@@ -82,7 +85,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "help":
-			fmt.Fprintln(out, usage)
+			_, _ = fmt.Fprintln(out, usage)
 			return nil
 		case "__parser":
 			return analysis.Worker()
@@ -118,7 +121,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 	pos, err := parse(set, args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(out, usage)
+		_, _ = fmt.Fprintln(out, usage)
 		return nil
 	}
 	if err != nil {
@@ -167,10 +170,17 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		if command == "find" {
 			matches := s.Find(pos[0])
 			if len(matches) == 0 {
-				fmt.Fprintln(out, "No matching objects or columns.")
+				_, err := fmt.Fprintln(out, "No matching objects or columns.")
+				return err
 			}
 			for _, match := range matches {
-				fmt.Fprintf(out, "%s\t%s\n", match.Kind, match.Selector)
+				selector := match.Selector
+				if strings.ContainsAny(selector, "\t\r\n") {
+					selector = escapedSelectorPrefix + strconv.Quote(selector)
+				}
+				if _, err := fmt.Fprintf(out, "%s\t%s\n", match.Kind, selector); err != nil {
+					return err
+				}
 			}
 			return nil
 		}
@@ -189,10 +199,19 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 			if err := snapshot.Write(ctx, output, s.Structure()); err != nil {
 				return err
 			}
-			fmt.Fprintln(errOut, "Saved", output)
+			_, _ = fmt.Fprintln(errOut, "Saved", output)
 			return nil
 		}
 		if command == "refs" {
+			for _, selector := range []*string{&column, &object} {
+				if escaped, ok := strings.CutPrefix(*selector, escapedSelectorPrefix); ok {
+					decoded, err := strconv.Unquote(escaped)
+					if err != nil {
+						return errors.New("invalid escaped selector")
+					}
+					*selector = decoded
+				}
+			}
 			d, _ := strconv.Atoi(depth)
 			refs, err := s.QueryReferences(snapshot.ReferenceQuery{Column: column, Object: object, Depth: d, Direction: direction})
 			if err != nil {
@@ -201,8 +220,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 			if asJSON {
 				return json.NewEncoder(out).Encode(refs)
 			}
-			refs.Print(out)
-			return nil
+			return refs.Print(out)
 		}
 	case "view", "scan":
 		if len(pos) > 1 {
@@ -233,13 +251,13 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 			return err
 		}
 		for _, warning := range s.Diagnostics.Warnings {
-			fmt.Fprintln(errOut, warning)
+			_, _ = fmt.Fprintln(errOut, warning)
 		}
 		if command == "scan" {
 			if err = snapshot.Write(ctx, output, s); err != nil {
 				return err
 			}
-			fmt.Fprintln(errOut, "Saved", output)
+			_, _ = fmt.Fprintln(errOut, "Saved", output)
 			return nil
 		}
 		data, err = json.Marshal(s)

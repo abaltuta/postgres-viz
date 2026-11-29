@@ -46,6 +46,9 @@ func decodeValue(src any, dst reflect.Value) error {
 		for i := range dst.NumField() {
 			field := dst.Type().Field(i)
 			name, option, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if name == "-" {
+				continue
+			}
 			value, exists := obj[name]
 			if !exists {
 				if option == "omitempty" {

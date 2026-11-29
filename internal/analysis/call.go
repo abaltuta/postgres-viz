@@ -10,6 +10,9 @@ import (
 )
 
 func (a *analyzer) parsedCall(f node, kind string) {
+	if a.body != nil {
+		return // Already handled by the catalog call walk.
+	}
 	parts := names(f["funcname"])
 	ids := a.functions[last(parts)]
 	if len(ids) == 0 {
@@ -42,7 +45,7 @@ func (a *analyzer) parsedCall(f node, kind string) {
 		pos := loc + a.delta
 		width := 0
 		if loc >= 0 && pos >= 0 && pos < len(a.sql) {
-			text := columnText.FindString(a.sql[pos:])
+			text := callText.FindString(a.sql[pos:])
 			tokens := callIdentifier.FindAllString(text, -1)
 			if len(tokens) == len(parts) && strings.HasPrefix(strings.TrimSpace(a.sql[pos+len(text):]), "(") {
 				for i := range tokens {
@@ -57,10 +60,11 @@ func (a *analyzer) parsedCall(f node, kind string) {
 	}
 }
 
+var callText = regexp.MustCompile(`^(?:` + ident + `|\*)(?:\s*\.\s*(?:` + ident + `|\*))*`)
 var callIdentifier = regexp.MustCompile(ident)
 
-// SQL-standard bodies already have server-resolved dependency edges. Walk
-// only their body for call locations, leaving the catalog's semantics intact.
+// SQL-standard bodies already have server-resolved call edges. Walk their
+// body for call locations, including occurrences inside utility statements.
 func (a *analyzer) catalogBodyCalls(v any) {
 	switch n := v.(type) {
 	case []any:

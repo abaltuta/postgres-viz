@@ -171,4 +171,125 @@ CREATE FUNCTION review.forward_cte() RETURNS int LANGUAGE sql
 	if len(s.Diagnostics.Unresolved) != 0 {
 		t.Errorf("unexpected unresolved references: %+v", s.Diagnostics.Unresolved)
 	}
+	exerciseRoutineCallSearchPath(t, db, scan, read)
+	exerciseSQLBodyRelationKinds(t, db, scan, read)
+}
+
+func exerciseRoutineCallSearchPath(t *testing.T, db *pgx.Conn, scan func(...string) string, read func(string) *snapshot.Snapshot) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, `
+CREATE FUNCTION public.rate() RETURNS int LANGUAGE sql AS $$ SELECT 10 $$;
+CREATE FUNCTION review.rate() RETURNS int LANGUAGE sql AS $$ SELECT 20 $$;
+CREATE FUNCTION review.effective_rate() RETURNS int LANGUAGE sql AS $$ SELECT rate() $$;
+CREATE FUNCTION review.fixed_rate() RETURNS int LANGUAGE sql SET search_path = public, review
+  AS $$ SELECT rate() $$;
+CREATE FUNCTION review.qualified_rate() RETURNS int LANGUAGE sql AS $$ SELECT review.rate() $$;
+CREATE FUNCTION review.bound_rate() RETURNS int LANGUAGE sql RETURN rate();`); err != nil {
+		t.Fatal(err)
+	}
+	var effective, fixed, qualified, bound int
+	const callRates = `SELECT review.effective_rate(), review.fixed_rate(), review.qualified_rate(), review.bound_rate()`
+	if err := db.QueryRow(ctx, callRates).Scan(&effective, &fixed, &qualified, &bound); err != nil ||
+		effective != 10 || fixed != 10 || qualified != 20 || bound != 10 {
+		t.Fatalf("default path rates: got (%d, %d, %d, %d), want (10, 10, 20, 10), error %v", effective, fixed, qualified, bound, err)
+	}
+	if _, err := db.Exec(ctx, `SET search_path = review, public`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, callRates).Scan(&effective, &fixed, &qualified, &bound); err != nil ||
+		effective != 20 || fixed != 10 || qualified != 20 || bound != 10 {
+		t.Fatalf("review-first rates: got (%d, %d, %d, %d), want (20, 10, 20, 10), error %v", effective, fixed, qualified, bound, err)
+	}
+	if _, err := db.Exec(ctx, `RESET search_path`); err != nil {
+		t.Fatal(err)
+	}
+	s := read(scan("--schema", "review", "--schema", "public"))
+	ids := map[string]string{}
+	for _, o := range s.Objects {
+		ids[o.Schema+"."+o.Name] = o.ID
+	}
+	for caller, want := range map[string][]string{
+		"review.effective_rate()": nil,
+		"review.fixed_rate()":     {ids["public.rate()"]},
+		"review.qualified_rate()": {ids["review.rate()"]},
+		"review.bound_rate()":     {ids["public.rate()"]},
+	} {
+		var got []string
+		for _, edge := range s.Relationships {
+			if edge.Kind == "calls" && edge.Source == ids[caller] {
+				got = append(got, edge.Target)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: got call targets %v, want %v", caller, got, want)
+		}
+	}
+	var diagnostics []snapshot.Diagnostic
+	for _, diagnostic := range s.Diagnostics.Unresolved {
+		if diagnostic.OwnerID == ids["review.effective_rate()"] {
+			diagnostics = append(diagnostics, diagnostic)
+		}
+	}
+	want := []string{ids["public.rate()"], ids["review.rate()"]}
+	slices.Sort(want)
+	if len(diagnostics) != 1 || diagnostics[0].Reason != "ambiguous" || diagnostics[0].Identifier != "rate" ||
+		!slices.Equal(diagnostics[0].CandidateIDs, want) {
+		t.Errorf("effective_rate: got diagnostics %+v, want one ambiguous rate call with candidates %v", diagnostics, want)
+	}
+}
+
+func exerciseSQLBodyRelationKinds(t *testing.T, db *pgx.Conn, scan func(...string) string, read func(string) *snapshot.Snapshot) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, `
+CREATE TABLE public.balances(id int, amount int);
+CREATE TABLE review.balances(id int, amount int);
+INSERT INTO public.balances VALUES (1, 10), (2, 20);
+INSERT INTO review.balances VALUES (1, 99);
+CREATE FUNCTION review.replace_balance() RETURNS void LANGUAGE sql BEGIN ATOMIC
+  UPDATE balances SET amount = 30 WHERE id = 1;
+END;
+CREATE FUNCTION review.increment_balance() RETURNS void LANGUAGE sql BEGIN ATOMIC
+  UPDATE balances SET amount = amount + 1 WHERE id = 1;
+END;
+CREATE FUNCTION review.remove_balance() RETURNS void LANGUAGE sql BEGIN ATOMIC
+  DELETE FROM balances WHERE id = 2;
+END;
+CREATE FUNCTION review.get_balance() RETURNS int LANGUAGE sql RETURN (SELECT amount FROM balances WHERE id = 1);
+SET search_path = review, public;
+SELECT review.replace_balance(), review.increment_balance(), review.remove_balance();
+RESET search_path;`); err != nil {
+		t.Fatal(err)
+	}
+	var bound, shadow, count int
+	if err := db.QueryRow(ctx, `SELECT review.get_balance(), (SELECT amount FROM review.balances), (SELECT count(*) FROM public.balances)`).
+		Scan(&bound, &shadow, &count); err != nil || bound != 31 || shadow != 99 || count != 1 {
+		t.Fatalf("SQL-standard body execution: got (%d, %d, %d), want (31, 99, 1), error %v", bound, shadow, count, err)
+	}
+	s := read(scan("--schema", "review", "--schema", "public"))
+	names := map[string]string{}
+	for _, obj := range s.Objects {
+		names[obj.ID] = obj.Schema + "." + obj.Name
+	}
+	for _, col := range s.Columns {
+		names[col.ID] = names[col.ObjectID] + "." + col.Name
+	}
+	for caller, want := range map[string][]string{
+		"review.replace_balance()":   {"reads:public.balances.id", "updates:public.balances.amount"},
+		"review.increment_balance()": {"reads:public.balances.amount", "reads:public.balances.id", "updates:public.balances.amount"},
+		"review.remove_balance()":    {"deletes:public.balances", "reads:public.balances.id"},
+		"review.get_balance()":       {"reads:public.balances.amount", "reads:public.balances.id"},
+	} {
+		var got []string
+		for _, edge := range s.Relationships {
+			if names[edge.Source] == caller {
+				got = append(got, edge.Kind+":"+names[edge.Target])
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: got %v, want %v", caller, got, want)
+		}
+	}
 }

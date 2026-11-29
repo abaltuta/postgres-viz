@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf16"
@@ -58,17 +57,18 @@ func unique(ids []string) []string {
 }
 
 type catalog struct {
-	s            *snapshot.Snapshot
-	objs         map[string]snapshot.Object
-	relations    map[string][]string
-	functions    map[string][]string
-	signatures   map[string][]snapshot.CallParameter
-	inputTypes   map[string]*string
-	cols         map[string][]snapshot.Column
-	parents      map[string]string
-	edges        map[string]bool
-	catalogCalls map[string]bool
-	triggers     map[string][]string
+	s                *snapshot.Snapshot
+	objs             map[string]snapshot.Object
+	relations        map[string][]string
+	functions        map[string][]string
+	signatures       map[string][]snapshot.CallParameter
+	inputTypes       map[string]*string
+	cols             map[string][]snapshot.Column
+	parents          map[string]string
+	edges            map[string]bool
+	catalogCalls     map[string]bool
+	viewDependencies map[string]map[string]bool
+	triggers         map[string][]string
 }
 
 func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
@@ -79,6 +79,7 @@ func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 		inputTypes: map[string]*string{},
 		cols:       map[string][]snapshot.Column{}, parents: map[string]string{},
 		edges: map[string]bool{}, catalogCalls: map[string]bool{}, triggers: map[string][]string{},
+		viewDependencies: map[string]map[string]bool{},
 	}
 	for _, o := range s.Objects {
 		c.objs[o.ID] = o
@@ -104,6 +105,12 @@ func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 		if e.Kind == "calls" && e.Provenance == "catalog" {
 			c.catalogCalls[e.Source] = true
 		}
+		if e.Kind == "selects" && e.Provenance == "catalog" {
+			if c.viewDependencies[e.Source] == nil {
+				c.viewDependencies[e.Source] = map[string]bool{}
+			}
+			c.viewDependencies[e.Source][e.Target] = true
+		}
 		if e.Kind == "executes" {
 			if p := c.objs[e.Source].ParentID; p != "" {
 				c.triggers[e.Target] = append(c.triggers[e.Target], p)
@@ -122,8 +129,10 @@ type analyzer struct {
 	triggerRels   []string
 	view          bool
 	sql           string
+	columnTokens  [][2]int
 	offset, delta int
 	plCallSites   map[int][]int
+	body          *sqlBodyDependencies
 	// A known column replaces a relation-wide reference of the same kind.
 	whole, precise, uncertain map[string]bool
 }
@@ -132,35 +141,24 @@ func (a *analyzer) matches(index map[string][]string, parts []string) []string {
 	return a.schemaMatches(index[last(parts)], parts)
 }
 func (a *analyzer) schemaMatches(ids []string, parts []string) []string {
-	if len(parts) == 0 {
+	switch len(parts) {
+	case 0:
 		return nil
-	}
-	var schemas []string
-	if len(parts) > 1 {
-		schemas = []string{parts[len(parts)-2]}
-	} else if a.r.SearchPath != nil {
-		return a.pathMatches(ids)
-	} else if len(ids) > 1 && !a.isRoutine(ids[0]) {
+	case 1:
+		if a.r.SearchPath != nil {
+			return a.pathMatches(ids)
+		}
 		// Routine bodies without SET search_path inherit the caller's settings.
 		return ids
-	} else {
-		schemas = []string{a.r.Schema, "public"}
 	}
-	for _, schema := range schemas {
-		var selected []string
-		for _, id := range ids {
-			if a.objs[id].Schema == schema {
-				selected = append(selected, id)
-			}
-		}
-		if len(selected) > 0 {
-			return selected
+	schema := parts[len(parts)-2]
+	var selected []string
+	for _, id := range ids {
+		if a.objs[id].Schema == schema {
+			selected = append(selected, id)
 		}
 	}
-	if len(parts) > 1 {
-		return nil
-	}
-	return ids
+	return selected
 }
 
 func (a *analyzer) isRoutine(id string) bool {
@@ -227,8 +225,14 @@ func (a *analyzer) sqlRelation(rv node) string {
 		return ""
 	}
 	name, schema := str(rv, "relname"), str(rv, "schemaname")
+	if a.body != nil {
+		return a.sqlBodyRelation(name, schema)
+	}
 	if schema != "" {
 		return a.rel(name, schema)
+	}
+	if a.view && a.s.VisibleRelations != nil {
+		return a.s.VisibleRelations[name]
 	}
 	ids := a.matches(a.relations, []string{name})
 	if len(ids) == 1 {
@@ -252,6 +256,12 @@ func (a *analyzer) addEdge(kind, target, origin string) string {
 	if target == "" {
 		return ""
 	}
+	if a.body != nil {
+		origin = a.body.relationOrigin(target, origin)
+		if origin == "" {
+			return ""
+		}
+	}
 	id := kind + "|" + a.r.ID + "|" + target
 	if !a.edges[id] {
 		a.s.Relationships = append(a.s.Relationships, snapshot.Relationship{ID: id, Kind: kind, Source: a.r.ID, Target: target, Provenance: origin})
@@ -260,6 +270,9 @@ func (a *analyzer) addEdge(kind, target, origin string) string {
 	return id
 }
 func (a *analyzer) diagnostic(reason, identifier, snippet string, candidates []string) {
+	if a.body != nil {
+		return
+	}
 	a.s.Diagnostics.Unresolved = append(a.s.Diagnostics.Unresolved, snapshot.Diagnostic{
 		OwnerID: a.r.ID, Identifier: identifier, Reason: reason,
 		Snippet: snippet, CandidateIDs: unique(candidates),
@@ -292,29 +305,8 @@ func (a *analyzer) finish() {
 	}
 }
 
-const ident = `(?:"(?:[^"]|"")*"|[\pL_][\pL\pN_$]*)`
-
-var columnText = regexp.MustCompile(`^(?:` + ident + `|\*)(?:\s*\.\s*(?:` + ident + `|\*))*`)
-var positionalColumnText = regexp.MustCompile(`^\$[0-9]+((?:\s*\))*)\s*\.\s*(?:` + ident + `|\*)`)
-
-func columnSpan(sql string, pos int) (int, int) {
-	if sql[pos] != '$' {
-		return pos, pos + len(columnText.FindString(sql[pos:]))
-	}
-	match := positionalColumnText.FindStringSubmatch(sql[pos:])
-	if match == nil {
-		return pos, pos
-	}
-	start := pos
-	for range strings.Count(match[1], ")") {
-		prefix := strings.TrimRight(sql[:start], " \t\r\n\f\v")
-		if !strings.HasSuffix(prefix, "(") {
-			return pos, pos
-		}
-		start = len(prefix) - 1
-	}
-	return start, pos + len(match[0])
-}
+const quotedIdent = `"(?:[^"]|"")*"`
+const ident = `(?:` + quotedIdent + `|[\pL_][\pL\pN_$]*)`
 
 func units(s string) int {
 	n := 0
@@ -341,7 +333,7 @@ func clip(s string, n int) string {
 	}
 	return s
 }
-func (a *analyzer) column(kind, id string, loc int, identifier string) {
+func (a *analyzer) column(kind, id string, loc int, parts ...string) {
 	parent := a.parents[id]
 	if parent == "" {
 		return
@@ -349,14 +341,20 @@ func (a *analyzer) column(kind, id string, loc int, identifier string) {
 	if a.view {
 		kind = "selects"
 	}
-	a.precise[kind+"|"+parent] = true
 	edge := a.addEdge(kind, id, "parsed")
+	if edge == "" {
+		return
+	}
+	a.precise[kind+"|"+parent] = true
+	if a.body != nil && kind == "reads" {
+		return // Preserve the catalog evidence for SQL-standard reads.
+	}
 	pos := loc + a.delta
 	left, right := pos, pos
-	if loc >= 0 && pos >= 0 && pos < len(a.sql) {
-		left, right = columnSpan(a.sql, pos)
+	if a.offset >= 0 && loc >= 0 && pos >= 0 && pos < len(a.sql) {
+		left, right = a.columnSpan(pos, parts)
 	}
-	a.evidence(edge, loc, identifier, left, right)
+	a.evidence(edge, loc, strings.Join(parts, "."), left, right)
 }
 
 func (a *analyzer) evidence(edge string, loc int, identifier string, left, right int) {
@@ -377,6 +375,7 @@ func (a *analyzer) evidence(edge string, loc int, identifier string, left, right
 	a.s.Evidence = append(a.s.Evidence, e)
 }
 func (a *analyzer) source(sql string, delta int, exact bool) {
+	a.columnTokens = nil
 	a.sql, a.delta, a.offset = sql, delta, -1
 	if exact {
 		i := strings.Index(a.r.Definition, sql)
@@ -388,12 +387,17 @@ func (a *analyzer) source(sql string, delta int, exact bool) {
 
 func Analyze(ctx context.Context, s *snapshot.Snapshot, routines []snapshot.Routine) error {
 	c := index(s, routines)
+	bodyEdges := sqlBodyEdges(s.Relationships)
+	classified := map[string]bool{}
 	p := &parser{ctx: ctx}
 	defer p.close()
 	fallbacks := 0
 	owners := slices.Clone(routines)
 	for _, d := range s.Definitions {
 		o := c.objs[d.OwnerID]
+		if o.Kind == "trigger" {
+			c.triggerPredicate(p, o, d)
+		}
 		if o.Kind == "view" || o.Kind == "matview" {
 			owners = append(owners, snapshot.Routine{ID: o.ID, Schema: o.Schema, Name: o.Name, Language: "sql", Body: d.SQL, Definition: d.SQL})
 		}
@@ -415,15 +419,7 @@ func Analyze(ctx context.Context, s *snapshot.Snapshot, routines []snapshot.Rout
 			whole: map[string]bool{}, precise: map[string]bool{}, uncertain: map[string]bool{},
 		}
 		if r.HasSQLBody {
-			if !c.catalogCalls[r.ID] {
-				continue
-			}
-			if tree, err := p.parse(r.Definition, false); err == nil {
-				a.source(r.Definition, 0, true)
-				for _, stmt := range statements(tree) {
-					a.catalogBodyCalls(child(stmt, "stmt", "CreateFunctionStmt")["sql_body"])
-				}
-			}
+			a.analyzeSQLBody(bodyEdges[r.ID], classified)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -439,6 +435,9 @@ func Analyze(ctx context.Context, s *snapshot.Snapshot, routines []snapshot.Rout
 			}
 		}
 		a.finish()
+	}
+	if len(classified) != 0 {
+		s.Relationships = slices.DeleteFunc(s.Relationships, func(e snapshot.Relationship) bool { return classified[e.ID] })
 	}
 	if fallbacks > 0 {
 		s.Diagnostics.Warnings = append(s.Diagnostics.Warnings, fmt.Sprintf("%d routines required fallback analysis", fallbacks))

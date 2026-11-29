@@ -85,6 +85,10 @@ type Snapshot struct {
 	Definitions   []Definition   `json:"definitions"`
 	Evidence      []Evidence     `json:"evidence"`
 	Diagnostics   Diagnostics    `json:"diagnostics"`
+
+	// VisibleRelations records bindings for unqualified names in pg_get_viewdef
+	// under the capture connection's search_path. Used only during analysis.
+	VisibleRelations map[string]string `json:"-"`
 }
 
 // Routine contains catalog metadata used during analysis, never connection details.
@@ -190,7 +194,7 @@ func (s *Snapshot) Validate() error {
 	fks := map[string]map[int]bool{}
 	fkTargets := map[string]string{}
 	for _, e := range s.Relationships {
-		if !unique(e.ID) || !endpoint(e.Source) || !endpoint(e.Target) || !validOrigin(e.Provenance) || !slices.Contains([]string{"selects", "reads", "inserts", "updates", "deletes", "writes", "modifies", "calls", "executes", "update-of", "fk", "constrains", "indexes", "default"}, e.Kind) {
+		if !unique(e.ID) || !endpoint(e.Source) || !endpoint(e.Target) || !validOrigin(e.Provenance) || !slices.Contains([]string{"selects", "reads", "inserts", "updates", "deletes", "writes", "modifies", "calls", "executes", "update-of", "fk", "constrains", "indexes", "default", "depends-on"}, e.Kind) {
 			return fmt.Errorf("invalid relationship %q", e.ID)
 		}
 		if int64(e.Position) < -maxSafeInteger || int64(e.Position) > maxSafeInteger {
@@ -294,7 +298,7 @@ func Write(ctx context.Context, path string, s *Snapshot) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	if err = json.NewEncoder(f).Encode(s); err == nil {
 		err = f.Sync()
 	}

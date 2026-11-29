@@ -23,7 +23,7 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
     let ready = false;
     let disposed = false;
     let revision = 0;
-    let snapshot: Snapshot | undefined;
+    let current: { snapshot: Snapshot; revision: number } | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const refresh = async (): Promise<void> => {
@@ -34,14 +34,14 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
         next = readSnapshot(JSON.parse(text));
       } catch (error) {
         if (!disposed && requestedRevision === revision) {
-          snapshot = undefined;
+          current = undefined;
           await webview.postMessage({ type: "error", message: String(error) });
         }
         return;
       }
       if (disposed || requestedRevision !== revision) return;
-      snapshot = next;
-      await webview.postMessage({ type: "snapshot", snapshot, preserveSelection: true });
+      current = { snapshot: next, revision: requestedRevision };
+      await webview.postMessage({ type: "snapshot", ...current, preserveSelection: true });
     };
     const scheduleRefresh = (changed: vscode.Uri): void => {
       if (!ready || changed.toString() !== uri.toString()) return;
@@ -65,10 +65,12 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
           message.type === "openEvidence" &&
           "evidenceId" in message &&
           typeof message.evidenceId === "string" &&
-          snapshot
+          current &&
+          "revision" in message &&
+          message.revision === current.revision
         ) {
           try {
-            await openEvidence(snapshot, message.evidenceId);
+            await openEvidence(current.snapshot, message.evidenceId);
           } catch (error) {
             void vscode.window.showErrorMessage(`postgres-viz: ${String(error)}`);
           }

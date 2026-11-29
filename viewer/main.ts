@@ -55,6 +55,12 @@ function visibleEndpoint(id: string) {
 function crossesOwners(p: Pair) {
   return index.owner(p.source) !== index.owner(p.target);
 }
+function visiblePair(p: Pair) {
+  return visibleEndpoint(p.source) && visibleEndpoint(p.target);
+}
+function linksSchemas(p: Pair, source: string, target: string) {
+  return objects.get(p.source)!.schema === source && objects.get(p.target)!.schema === target;
+}
 function visibleGroups() {
   const result = new Map<string, SnapshotObject[]>();
   for (const [schema, items] of groups) {
@@ -127,8 +133,9 @@ let depth: 1 | 2 = 2,
 let visualDirection: typeof direction | "both" = "both";
 let filter = "",
   zoom = 1,
+  fit = false,
   revision = 0,
-  fromHost = false;
+  hostedRevision: number | undefined;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   parent: Element,
@@ -188,7 +195,7 @@ function error(message: string) {
   node.textContent = message;
   node.hidden = !message;
 }
-function load(value: unknown, preserve: boolean, hosted: boolean) {
+function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   const next = readSnapshot(value);
   const nextIndex = new SnapshotIndex(next);
   preserve = preserve && data.database === next.database;
@@ -196,7 +203,7 @@ function load(value: unknown, preserve: boolean, hosted: boolean) {
   const previousColumns = columns;
   data = next;
   index = nextIndex;
-  fromHost = hosted;
+  hostedRevision = nextHostedRevision;
   objects = new Map(next.objects.map((o) => [o.id, o]));
   columns = new Map(next.columns.map((c) => [c.id, c]));
   function sameEndpoint(id: string): boolean {
@@ -242,6 +249,7 @@ function load(value: unknown, preserve: boolean, hosted: boolean) {
     visualDirection = "both";
     depth = 2;
     zoom = 1;
+    fit = false;
   }
   for (const id of hiddenObjects) if (!sameEndpoint(id)) hiddenObjects.delete(id);
   if (
@@ -254,6 +262,8 @@ function load(value: unknown, preserve: boolean, hosted: boolean) {
     )
   )
     path = [];
+  const selectedSchema = schema;
+  const selectedTarget = targetSchema;
   if (!preserve || !sameEndpoint(objectId)) {
     const previousSchema = previousObjects.get(objectId)?.schema;
     const survivors = preserve ? next.objects.filter((o) => sameEndpoint(o.id)) : [];
@@ -264,7 +274,15 @@ function load(value: unknown, preserve: boolean, hosted: boolean) {
     schema = objects.get(objectId)!.schema;
   }
   if (!preserve || !sameEndpoint(columnId) || columns.get(columnId)?.objectId !== objectId) columnId = "";
-  targetSchema = undefined;
+  if (
+    preserve &&
+    selectedTarget !== undefined &&
+    pairs.some(
+      (p) => crossesOwners(p) && visiblePair(p) && linksSchemas(p, selectedSchema, selectedTarget),
+    )
+  ) {
+    schema = selectedSchema;
+  } else targetSchema = undefined;
   const previousPair = pair;
   pair =
     preserve &&
@@ -284,8 +302,8 @@ function load(value: unknown, preserve: boolean, hosted: boolean) {
   ].join(" / ");
   draw();
 }
-function parse(text: string, preserve: boolean, hosted: boolean) {
-  load(JSON.parse(text), preserve, hosted);
+function parse(text: string, preserve: boolean, nextHostedRevision?: number) {
+  load(JSON.parse(text), preserve, nextHostedRevision);
 }
 function fail(err: unknown) {
   error(err instanceof Error ? err.message : String(err));
@@ -296,7 +314,7 @@ picker.onchange = async () => {
   const ticket = ++revision;
   try {
     const text = await file.text();
-    if (ticket === revision) parse(text, false, false);
+    if (ticket === revision) parse(text, false);
   } catch (err) {
     if (ticket === revision) fail(err);
   } finally {
@@ -308,12 +326,13 @@ $<HTMLSelectElement>("#mode").onchange = (event) => {
 };
 if (host) {
   window.addEventListener("message", ({ data: msg }) => {
-    if (msg?.type === "snapshot") {
+    if (msg?.type === "snapshot" && typeof msg.revision === "number") {
       ++revision;
       try {
+        const preserve = hostedRevision !== undefined && msg.preserveSelection !== false;
         if (typeof msg.text === "string")
-          parse(msg.text, fromHost && msg.preserveSelection !== false, true);
-        else load(msg.snapshot, fromHost && msg.preserveSelection !== false, true);
+          parse(msg.text, preserve, msg.revision);
+        else load(msg.snapshot, preserve, msg.revision);
       } catch (err) {
         fail(err);
       }
@@ -326,7 +345,7 @@ if (host) {
     .then(async (response) => {
       if (!response.ok) throw Error("Snapshot request failed (" + response.status + ")");
       const text = await response.text();
-      if (ticket === revision) parse(text, false, false);
+      if (ticket === revision) parse(text, false);
     })
     .catch((err) => {
       if (ticket === revision) fail(err);
@@ -376,8 +395,7 @@ function catalogSections(
 }
 function overview() {
   const shownGroups = visibleGroups();
-  const external = pairs.filter(crossesOwners);
-  const shownPairs = external.filter((p) => visibleEndpoint(p.source) && visibleEndpoint(p.target));
+  const shownPairs = pairs.filter((p) => crossesOwners(p) && visiblePair(p));
   const [main, aside] = layout();
   el(main, "h2", "Schemas");
   const cards = el(main, "div", undefined, "cards");
@@ -464,10 +482,8 @@ function overview() {
       button(group, objectLabel(o, objects, false), () => openEndpoint(o.id, tabs[6]), "entry");
     });
   else {
-    const matches = external.filter(
-      (p) =>
-        objects.get(p.source)!.schema === schema && objects.get(p.target)!.schema === targetSchema,
-    );
+    const target = targetSchema;
+    const matches = shownPairs.filter((p) => linksSchemas(p, schema, target));
     for (const p of matches)
       button(
         list,
@@ -512,7 +528,7 @@ function svgButton(parent: Element, title: string, fn: () => void, cls = "") {
 }
 function maps() {
   const shownGroups = visibleGroups();
-  const shownPairs = pairs.filter((p) => visibleEndpoint(p.source) && visibleEndpoint(p.target));
+  const shownPairs = pairs.filter(visiblePair);
   const [main, aside] = layout();
   const tools = el(main, "div", undefined, "tools");
   options(
@@ -528,6 +544,7 @@ function maps() {
       draw();
     });
     button(tools, "Fit", () => {
+      fit = true;
       zoom = 1;
       draw();
     });
@@ -573,8 +590,13 @@ function maps() {
         : Math.max(760, n * 23 + 70);
     const height = matrix ? width : orbit ? width : 490;
     const root = svg(pan, "svg", { viewBox: "0 0 " + width + " " + height, "aria-label": tab });
-    root.style.width = zoom * 100 + "%";
-    root.style.minWidth = (matrix || !orbit ? width : 640) * zoom + "px";
+    if (fit) {
+      root.style.width = `min(${zoom * 100}%, calc(var(--pan-max-height) * ${zoom * width / height}))`;
+      root.style.minWidth = "0";
+    } else {
+      root.style.width = zoom * 100 + "%";
+      root.style.minWidth = (orbit ? 640 : width) * zoom + "px";
+    }
     const wires = svg(root, "g", {}),
       marks = svg(root, "g", {});
     const size = (width - 200) / n,
@@ -634,6 +656,7 @@ function maps() {
     }
     const touches = (p: Pair) =>
       pair ? p === pair : p.source === objectId || p.target === objectId;
+    const directed = new Set(orbit ? shownPairs.map((p) => JSON.stringify([p.source, p.target])) : []);
     for (const p of shownPairs.sort((a, b) => Number(touches(a)) - Number(touches(b)))) {
       const a = positions.get(p.source)!,
         b = positions.get(p.target)!;
@@ -656,9 +679,17 @@ function maps() {
         const start = point(a),
           end = point(b);
         const bow = Math.min(220, 20 + Math.sqrt(Math.abs(start.x - end.x)) * 7) * (a < b ? -1 : 1);
-        const control = orbit
-          ? width / 2 + " " + cy + " " + width / 2 + " " + cy
-          : start.x + " " + (cy + bow) + " " + end.x + " " + (cy + bow);
+        let control = start.x + " " + (cy + bow) + " " + end.x + " " + (cy + bow);
+        if (orbit) {
+          const dx = end.x - start.x,
+            dy = end.y - start.y;
+          // The perpendicular offset changes sign for the reverse edge.
+          const spread = directed.has(JSON.stringify([p.target, p.source]))
+            ? 24 / Math.hypot(dx, dy)
+            : 0;
+          const center = `${width / 2 - dy * spread} ${cy + dx * spread}`;
+          control = center + " " + center;
+        }
         const d = "M" + start.x + " " + start.y + " C" + control + " " + end.x + " " + end.y;
         svg(g, "path", { d, class: "wire" + (touches(p) ? " selected" : "") });
         svg(g, "path", { d, class: "hit" });
@@ -669,6 +700,7 @@ function maps() {
   el(aside, "h2", pair ? label(pair.source) + " → " + label(pair.target) : label(objectId));
   if (pair) for (const rel of pair.relationships) evidence(aside, rel);
   else {
+    objectDetail(aside);
     button(aside, "Visual neighborhood", () => openEndpoint(objectId, tabs[6]));
     objectVisibility(aside);
     const list = el(aside, "div", undefined, "list");
@@ -677,6 +709,10 @@ function maps() {
       button(list, label(p.source) + " → " + label(p.target), () => openPair(p), "entry");
     if (!links.length) el(list, "p", "No object links.", "muted");
   }
+}
+function objectDetail(parent: Element) {
+  const detail = objects.get(objectId)?.detail;
+  if (detail) el(parent, "pre", detail, "object-detail");
 }
 function evidence(parent: Element, rel: Relationship) {
   const proof = el(parent, "section", undefined, "proof");
@@ -691,7 +727,19 @@ function evidence(parent: Element, rel: Relationship) {
         (rel.position === undefined ? "" : " · position " + rel.position),
     );
   const records = data.evidence.filter((e) => e.relationshipId === rel.id);
-  if (!records.length) el(proof, "p", "No SQL occurrence captured.", "muted");
+  if (!records.length) {
+    const def =
+      rel.kind === "selects" && columns.has(rel.source)
+        ? data.definitions.find((d) => d.ownerId === index.owner(rel.source))
+        : undefined;
+    if (def) {
+      const details = el(proof, "details");
+      el(details, "summary", "Captured definition");
+      details.open = true;
+      el(details, "pre", def.sql);
+    } else el(proof, "p", "No SQL occurrence captured.", "muted");
+  }
+  const snapshotRevision = hostedRevision;
   for (const rec of records) {
     el(proof, "small", label(rec.ownerId) + " · " + rec.provenance);
     if (rec.snippet) el(proof, "pre", rec.snippet);
@@ -707,9 +755,9 @@ function evidence(parent: Element, rel: Relationship) {
         sql.append(def.sql.slice(rec.end));
       } else sql.textContent = def.sql;
     }
-    if (host && fromHost)
+    if (host && snapshotRevision !== undefined)
       button(proof, "Open SQL in editor", () =>
-        host.postMessage({ type: "openEvidence", evidenceId: rec.id }),
+        host.postMessage({ type: "openEvidence", evidenceId: rec.id, revision: snapshotRevision }),
       );
   }
 }
@@ -764,6 +812,7 @@ function explorer() {
     visibleEndpoint(r.source) && visibleEndpoint(r.target);
   el(main, "small", columnId ? "Column" : objects.get(objectId)?.kind);
   el(main, "h2", label(root), "mono");
+  if (!columnId) objectDetail(main);
   const tools = el(main, "div", undefined, "tools");
   if (visual && !columnId) objectVisibility(tools);
   options(

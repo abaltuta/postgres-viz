@@ -14,7 +14,8 @@
     "release": "node esbuild.mjs && node scripts/build-go.mjs --release && node scripts/package-release.mjs",
     "release:cut": "node scripts/cut-release.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "lint": "oxlint viewer editors/vscode scripts test esbuild.mjs",
+    "lint": "oxlint viewer editors/vscode scripts test esbuild.mjs && pnpm lint:go",
+    "lint:go": "golangci-lint run ./...",
     "smoke": "node esbuild.mjs --smoke && node scripts/build-go.mjs && go test ./... && node scripts/test.mjs",
     "test:db": "pnpm build && node scripts/test-db.mjs",
     "test:ui": "node test/viewer-browser.mjs"

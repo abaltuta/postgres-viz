@@ -5,3 +5,7 @@ Install the VSIX for your operating system and CPU with **Extensions: Install fr
 Open a `.pgviz.json` file to explore its dependency graph offline. Select a column in **Object explorer** to follow its references. Select a relationship to inspect the SQL behind it.
 
 To capture a live database, run **postgres-viz: Capture Database Snapshot** from the Command Palette. Use **postgres-viz: Manage Connections** to configure a connection and **postgres-viz: Refresh Database Snapshot** to update an existing capture. Connection credentials use VS Code's secret storage.
+
+Refresh updates an unchanged local capture in place when it was made in the current VS Code session with the same connection and capture settings and its filesystem supports hard links. For other captures, refresh prompts for a different file.
+
+During an in-place refresh the extension briefly moves the original file aside, verifies its contents, and publishes the replacement only if the original path is still free. If another program creates a file there, refresh keeps that file and reports the backup path. A program that keeps the old file open can still write to that file after verification. Finish such writes before refreshing.

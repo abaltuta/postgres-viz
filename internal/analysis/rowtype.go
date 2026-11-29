@@ -77,33 +77,65 @@ func (a *analyzer) retryRowtype(parseErr error) (any, error) {
 	if offset < 0 || offset != strings.LastIndex(a.r.Definition, body) {
 		return nil, parseErr
 	}
-	raw, err := a.p.run(request{SQL: body, RowVariable: field[1]})
-	if err != nil {
-		return nil, parseErr
-	}
-	decl := obj(raw)
-	schema, table := str(decl, "schema"), str(decl, "table")
-	rel := a.rel(folded(table), folded(schema))
-	if _, hits := a.base(rel).lookup(field[2]); hits != 1 {
-		return nil, parseErr
-	}
-	start, end := num(decl, "start")+offset, num(decl, "end")+offset
 	def := a.r.Definition
-	replacement := "record" + strings.Repeat("\n", strings.Count(def[start:end], "\n"))
-	tree, err := a.p.parse(def[:start]+replacement+def[end:], true)
-	if err != nil {
-		return nil, parseErr
+	type recovered struct {
+		line            int
+		table, relation string
 	}
-	f := child(items(tree)[0], "PLpgSQL_function")
-	for _, v := range items(f["datums"]) {
-		rec := child(v, "PLpgSQL_rec")
-		if str(rec, "refname") == field[1] && num(rec, "lineno") == num(decl, "line") {
-			if schema != "" {
-				table = schema + "." + table
-			}
-			rec["datatype"] = node{"PLpgSQL_type": node{"typname": table + "%ROWTYPE"}}
-			return tree, nil
+	rewritten := map[string]recovered{}
+	for field != nil {
+		name := field[1]
+		if _, tried := rewritten[name]; tried {
+			break
 		}
+		raw, err := a.p.run(request{SQL: body, RowVariable: name})
+		if err != nil {
+			break
+		}
+		decl := obj(raw)
+		schema, table := str(decl, "schema"), str(decl, "table")
+		rel := a.rel(folded(table), folded(schema))
+		if _, hits := a.base(rel).lookup(field[2]); hits != 1 {
+			break
+		}
+		start, end := num(decl, "start")+offset, num(decl, "end")+offset
+		newlines := strings.Count(def[start:end], "\n")
+		replacement := "record" + strings.Repeat("\n", newlines)
+		def = def[:start] + replacement + strings.Repeat(" ", end-start-len(replacement)) + def[end:]
+		if schema != "" {
+			table = schema + "." + table
+		}
+		rewritten[name] = recovered{num(decl, "line"), table, rel}
+		tree, err := a.p.parse(def, true)
+		if err != nil {
+			field = unknownField.FindStringSubmatch(err.Error())
+			continue
+		}
+		datums := items(child(items(tree)[0], "PLpgSQL_function")["datums"])
+		relations := map[int]string{}
+		for i, v := range datums {
+			rec := child(v, "PLpgSQL_rec")
+			name := str(rec, "refname")
+			if decl, ok := rewritten[name]; ok && num(rec, "lineno") == decl.line {
+				rec["datatype"] = node{"PLpgSQL_type": node{"typname": decl.table + "%ROWTYPE"}}
+				relations[i] = decl.relation
+				delete(rewritten, name)
+			}
+		}
+		if len(rewritten) > 0 {
+			break
+		}
+		// A generic record accepts every field. Check all accesses after the
+		// successful parse, including later fields on an earlier declaration.
+		for _, v := range datums {
+			f := child(v, "PLpgSQL_recfield")
+			if rel, ok := relations[num(f, "recparentno")]; f != nil && ok {
+				if _, hits := a.base(rel).lookup(str(f, "fieldname")); hits != 1 {
+					return nil, parseErr
+				}
+			}
+		}
+		return tree, nil
 	}
 	return nil, parseErr
 }

@@ -10,6 +10,7 @@ import (
 
 	pg "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
+	"golang.org/x/text/cases"
 )
 
 const sqlWhitespace = " \t\n\r\f\v"
@@ -113,6 +114,7 @@ type Hop struct {
 	SourceName string              `json:"sourceName"`
 	TargetName string              `json:"targetName"`
 	Evidence   []ReferenceEvidence `json:"evidence"`
+	Definition string              `json:"definition,omitempty"`
 }
 type References struct {
 	Database  string  `json:"database"`
@@ -177,10 +179,11 @@ type Match struct {
 
 func (s *Snapshot) Find(term string) []Match {
 	labels, _ := s.referenceLabels()
-	term = strings.ToLower(term)
+	fold := cases.Fold()
+	term = fold.String(term)
 	var matches []Match
 	add := func(id, kind string) {
-		if label := labels[id]; strings.Contains(strings.ToLower(label), term) {
+		if label := labels[id]; strings.Contains(fold.String(label), term) {
 			matches = append(matches, Match{kind, label})
 		}
 	}
@@ -230,7 +233,9 @@ func (s *Snapshot) QueryReferences(q ReferenceQuery) (References, error) {
 			endpoint, result.Object = o.ID, o
 		}
 	}
+	columnOwners := make(map[string]string, len(s.Columns))
 	for _, c := range s.Columns {
+		columnOwners[c.ID] = c.ObjectID
 		owner := owners[c.ObjectID]
 		if columnNames != nil && owner.Schema == columnNames[0] && owner.Name == columnNames[1] && c.Name == columnNames[2] {
 			endpoint, result.Column = c.ID, c
@@ -260,15 +265,25 @@ func (s *Snapshot) QueryReferences(q ReferenceQuery) (References, error) {
 	}
 	adjacent := map[string][]step{}
 	for _, r := range s.Relationships {
-		ev := evidence[r.ID]
-		if ev == nil {
-			ev = []ReferenceEvidence{}
+		hop := Hop{
+			Relationship: r,
+			SourceName:   labels[r.Source],
+			TargetName:   labels[r.Target],
+			Evidence:     evidence[r.ID],
+		}
+		if hop.Evidence == nil {
+			hop.Evidence = []ReferenceEvidence{}
+			if r.Kind == "selects" {
+				if owner, ok := columnOwners[r.Source]; ok {
+					hop.Definition = defs[owner]
+				}
+			}
 		}
 		from, to := r.Target, r.Source
 		if q.Direction == "outgoing" {
 			from, to = r.Source, r.Target
 		}
-		adjacent[from] = append(adjacent[from], step{to, Hop{r, labels[r.Source], labels[r.Target], ev}})
+		adjacent[from] = append(adjacent[from], step{to, hop})
 	}
 	for _, a := range adjacent[endpoint] {
 		result.Paths = append(result.Paths, []Hop{a.hop})
@@ -306,35 +321,47 @@ func (s *Snapshot) referenceLabels() (map[string]string, map[string]Object) {
 	}
 	return labels, owners
 }
-func (r References) Print(w io.Writer) {
+func (r References) Print(w io.Writer) error {
 	if len(r.Paths) == 0 {
 		direction := r.direction
 		if direction == "" {
 			direction = "incoming"
 		}
-		fmt.Fprintf(w, "No recorded %s references.\n", direction)
-		return
+		_, err := fmt.Fprintf(w, "No recorded %s references.\n", direction)
+		return err
 	}
 	first := r.Paths[0][0]
 	label := first.TargetName
 	if r.direction == "outgoing" {
 		label = first.SourceName
 	}
-	fmt.Fprintln(w, label)
+	if _, err := fmt.Fprintln(w, label); err != nil {
+		return err
+	}
 	for _, p := range r.Paths {
 		var labels []string
 		for _, hop := range p {
 			labels = append(labels, fmt.Sprintf("%s %s %s [%s]", hop.SourceName, hop.Kind, hop.TargetName, hop.Provenance))
 		}
-		fmt.Fprintln(w, strings.Join(labels, "  /  "))
+		if _, err := fmt.Fprintln(w, strings.Join(labels, "  /  ")); err != nil {
+			return err
+		}
 		for _, hop := range p {
+			if hop.Definition != "" {
+				if _, err := fmt.Fprintln(w, "  "+hop.Definition); err != nil {
+					return err
+				}
+			}
 			for _, e := range hop.Evidence {
 				sql := e.Snippet
 				if sql == "" {
 					sql = e.Definition
 				}
-				fmt.Fprintln(w, "  "+sql)
+				if _, err := fmt.Fprintln(w, "  "+sql); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	return nil
 }

@@ -50,10 +50,12 @@ func TestCapturePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture connection failed")
 	}
-	defer db.Close(ctx)
+	defer func() { _ = db.Close(ctx) }()
 	schema := fmt.Sprintf("pgviz_fixture_%d", time.Now().UnixNano())
 	helper := schema + "_helper"
-	defer db.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; DROP SCHEMA IF EXISTS "+helper+" CASCADE")
+	defer func() {
+		_, _ = db.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; DROP SCHEMA IF EXISTS "+helper+" CASCADE")
+	}()
 	sql := `CREATE SCHEMA APP; CREATE SCHEMA AUX; SET search_path=APP;
  CREATE TABLE "Parent.A"(b int,a int,PRIMARY KEY(b,a));
  CREATE TABLE child(x int,y int,unused text, amount int, double_amount int GENERATED ALWAYS AS (amount*2) STORED, CONSTRAINT "paired FK" FOREIGN KEY (x,y) REFERENCES "Parent.A"(b,a));
@@ -125,8 +127,8 @@ func TestCapturePostgres(t *testing.T) {
 		{"reads", policies[child].ID, cols[child+"/x"]}, {"reads", policies[child].ID, cols[child+"/y"]},
 		{"calls", policies[child].ID, objs["is_positive(integer)"]}, {"calls", policies[child].ID, objs["can_insert(integer)"]},
 		{"selects", objs["copies"], amount}, {"calls", objs["summaries"], objs["sum_amount()"]},
-		{"reads", objs["sum_amount()"], amount}, {"calls", objs["sum_amount()"], twice},
-		{"default", cols[child+"/prior"], objs["highest()"]}, {"reads", objs["highest()"], amount},
+		{"depends-on", objs["sum_amount()"], amount}, {"calls", objs["sum_amount()"], twice},
+		{"default", cols[child+"/prior"], objs["highest()"]}, {"depends-on", objs["highest()"], amount},
 		{"default", cols[child+"/double_amount"], amount},
 		{"executes", objs["changed"], objs["before_write()"]}, {"update-of", objs["changed"], amount},
 	}
@@ -227,12 +229,12 @@ func TestCaptureForeignKeyDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture connection failed")
 	}
-	defer db.Close(context.Background())
+	defer func() { _ = db.Close(context.Background()) }()
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(context.Background())
+	defer func() { _ = tx.Rollback(context.Background()) }()
 	var version int
 	if err = tx.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
 		t.Fatal(err)
@@ -288,11 +290,13 @@ func TestCaptureSchemaFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture connection failed")
 	}
-	defer db.Close(ctx)
+	defer func() { _ = db.Close(ctx) }()
 	app := fmt.Sprintf("pgviz_filters_%d", time.Now().UnixNano())
 	dependency := " " + app + " dependency "
 	quoted := pgx.Identifier{dependency}.Sanitize()
-	defer db.Exec(ctx, "DROP SCHEMA IF EXISTS "+app+" CASCADE; DROP SCHEMA IF EXISTS "+quoted+" CASCADE")
+	defer func() {
+		_, _ = db.Exec(ctx, "DROP SCHEMA IF EXISTS "+app+" CASCADE; DROP SCHEMA IF EXISTS "+quoted+" CASCADE")
+	}()
 	if _, err = db.Exec(ctx, "CREATE SCHEMA "+app+"; CREATE SCHEMA "+quoted+
 		"; CREATE TABLE "+quoted+".parent(id int PRIMARY KEY); CREATE TABLE "+app+
 		".child(id int CONSTRAINT parent_fk REFERENCES "+quoted+".parent)"); err != nil {
@@ -352,7 +356,7 @@ func TestCaptureSelfForeignKey(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture connection failed")
 	}
-	defer db.Close(context.Background())
+	defer func() { _ = db.Close(context.Background()) }()
 	schema := fmt.Sprintf("pgviz_self_fk_%d", time.Now().UnixNano())
 	defer func() {
 		if _, err := db.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {

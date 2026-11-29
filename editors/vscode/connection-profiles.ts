@@ -104,10 +104,10 @@ export class ConnectionProfileStore {
     return this.enqueueMutation(async () => {
       // A saved empty list means the user has forgotten their profiles.
       const saved = this.workspaceState.get<Partial<ProfileState>>(STATE_KEY);
-      if (Array.isArray(saved?.profiles)) return;
       const legacy = await this.secrets.get(this.legacySecretKey);
       if (!legacy) return;
-      await this.saveNow(defaultName, legacy);
+      if (!Array.isArray(saved?.profiles)) await this.saveNow(defaultName, legacy);
+      await this.secrets.delete(this.legacySecretKey);
     });
   }
 
@@ -176,19 +176,37 @@ export class ConnectionProfileStore {
   }
 }
 
-export function defaultProfileName(conn: string): string {
+export function parseConnectionUrl(conn: string): URL[] | undefined {
+  const parts = /^(postgres(?:ql)?:\/\/)([^/?#]*)([\s\S]*)$/.exec(conn);
+  if (!parts) return;
+  const scheme = parts[1]!;
+  const authority = parts[2]!;
+  const suffix = parts[3]!;
+  const hostStart = authority.lastIndexOf("@") + 1;
+  const userInfo = authority.slice(0, hostStart);
   try {
-    const url = new URL(conn);
-    let db = url.pathname.slice(1) || "postgres";
-    try {
-      db = decodeURIComponent(db);
-    } catch {
-      // Keep the raw path if the connection string contains malformed escapes.
-    }
-    return `${db}@${url.hostname || "localhost"}`;
+    return authority
+      .slice(hostStart)
+      .split(",")
+      .map((host) => new URL(scheme + userInfo + host + suffix));
   } catch {
-    return "Default";
+    return;
   }
+}
+
+export function defaultProfileName(conn: string): string {
+  const urls = parseConnectionUrl(conn);
+  if (!urls) return "Default";
+  const url = urls[0]!;
+  let db = url.pathname.slice(1) || "postgres";
+  try {
+    db = decodeURIComponent(db);
+  } catch {
+    // Keep the raw path if the connection string contains malformed escapes.
+  }
+  db = url.searchParams.get("dbname") ?? url.searchParams.get("database") ?? db;
+  const host = url.searchParams.get("host") ?? urls.map((entry) => entry.hostname).join(",");
+  return `${db}@${host || "localhost"}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

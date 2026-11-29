@@ -129,6 +129,8 @@ func TestSelectNameResolution(t *testing.T) {
 		name, sql, ref, target, reason string
 	}{
 		{"order alias", "SELECT total AS id FROM orders ORDER BY id", "id", "orders.total", ""},
+		{"quoted star alias", `SELECT 1 AS "*" ORDER BY "*"`, `"*"`, "", ""},
+		{"non-ASCII identifier", "SELECT a🍒 FROM orders", "a🍒", "orders.a🍒", ""},
 		{"collate", `SELECT q.name FROM (SELECT name COLLATE "C" FROM customers) q`, "q.name", "customers.name", ""},
 		{"collate with cast", `SELECT q.name FROM (SELECT (name COLLATE "C")::text FROM customers) q`, "q.name", "customers.name", ""},
 		{"collate unnamed literal", `SELECT q."?column?" FROM (SELECT 'x' COLLATE "C") q`, `q."?column?"`, "", ""},
@@ -144,6 +146,8 @@ func TestSelectNameResolution(t *testing.T) {
 		{"boolean test", `SELECT q."?column?" FROM (SELECT NULL IS UNKNOWN) q`, `q."?column?"`, "", ""},
 		{"boolean test with cast", `SELECT q.bool FROM (SELECT (id = 1 IS NOT TRUE)::boolean FROM orders) q`, "q.bool", "orders.id", ""},
 		{"boolean test in CASE", `SELECT q."case" FROM (SELECT CASE WHEN false THEN true ELSE (id = 1) IS FALSE END FROM orders) q`, `q."case"`, "orders.id", ""},
+		{"implicit boolean expression", `SELECT (SELECT "?column?" FROM (SELECT true AND false) q) FROM t`, `"?column?"`, "", ""},
+		{"boolean expression with cast", `SELECT q.bool FROM (SELECT (id > 0 AND true)::boolean FROM orders) q`, "q.bool", "orders.id", ""},
 		{"JSON object with cast", `SELECT q.json_object FROM (SELECT JSON_OBJECT('key' VALUE id)::text FROM customers) q`, "q.json_object", "customers.id", ""},
 		{"JSON array", `SELECT q.json_array FROM (SELECT JSON_ARRAY(7)) q`, "q.json_array", "", ""},
 		{"JSON array with cast", `SELECT q.json_array FROM (SELECT JSON_ARRAY(id)::text FROM orders) q`, "q.json_array", "orders.id", ""},
@@ -175,6 +179,9 @@ func TestSelectNameResolution(t *testing.T) {
 	s := scopeCatalog()
 	s.Objects = append(s.Objects, snapshot.Object{ID: "billing.orders", Schema: "billing", Name: "orders", Kind: "table"})
 	s.Columns = append(s.Columns, snapshot.Column{ID: "billing.orders.id", ObjectID: "billing.orders", Name: "id", Position: 1})
+	s.Objects = append(s.Objects, snapshot.Object{ID: "t", Schema: "public", Name: "t", Kind: "table"})
+	s.Columns = append(s.Columns, snapshot.Column{ID: "t.?column?", ObjectID: "t", Name: "?column?", Position: 1})
+	s.Columns = append(s.Columns, snapshot.Column{ID: "orders.a🍒", ObjectID: "orders", Name: "a🍒", Position: 5})
 	var routines []snapshot.Routine
 	for _, tc := range cases {
 		routines = append(routines, snapshot.Routine{ID: tc.name, Schema: "public", SearchPath: []string{"public"}, Language: "sql", Body: tc.sql})
@@ -197,8 +204,8 @@ func TestSelectNameResolution(t *testing.T) {
 			if !slices.Equal(diagnostics, want) {
 				t.Errorf("diagnostics %v, want %v", diagnostics, want)
 			}
-			start := strings.LastIndex(tc.sql, tc.ref)
-			end := start + len(tc.ref)
+			start := units(tc.sql[:strings.LastIndex(tc.sql, tc.ref)])
+			end := start + units(tc.ref)
 			var edges []string
 			for _, e := range s.Evidence {
 				if e.OwnerID == tc.name && e.Start != nil && e.End != nil && *e.Start == start && *e.End == end {
@@ -309,14 +316,12 @@ func TestTriggerAssignmentsAndVariableConflict(t *testing.T) {
 
 func TestFallbackAndQuotedNames(t *testing.T) {
 	s := scopeCatalog()
-	for _, o := range []snapshot.Object{
+	s.Objects = append(s.Objects, []snapshot.Object{
 		{ID: "rd", Kind: "table", Schema: "sales.eu", Name: "orders"},
 		{ID: "rw", Kind: "table", Schema: "sales", Name: "eu.orders"},
 		{ID: "fd", Kind: "function", Schema: "sales.eu", Name: "audit()"},
 		{ID: "fw", Kind: "function", Schema: "sales", Name: "eu.audit()"},
-	} {
-		s.Objects = append(s.Objects, o)
-	}
+	}...)
 	body := `SELECT "sales.eu".audit() FROM sales."eu.orders";`
 	routines := []snapshot.Routine{
 		{ID: "fd", Schema: "sales.eu", Name: "audit"}, {ID: "fw", Schema: "sales", Name: "eu.audit"},

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFile, stat, writeFile } from "node:fs/promises";
+import * as disk from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, posix } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -150,6 +153,7 @@ assert.deepEqual(manifest.contributes.customEditors, [
 ]);
 
 const sent = [];
+let delaySnapshot;
 const panel = {
   webview: {
     asWebviewUri: (local) => `webview:${local.path}`,
@@ -157,6 +161,7 @@ const panel = {
     onDidReceiveMessage: (fn) => subscribe("message", fn),
     async postMessage(message) {
       sent.push(message);
+      if (message.type === "snapshot") await delaySnapshot?.();
       return true;
     },
   },
@@ -172,27 +177,33 @@ assert.match(panel.webview.html, /webview:\/extension\/dist\/viewer\/style\.css/
 assert.deepEqual(sent, []);
 
 await listeners.get("message")({ type: "ready" });
-assert.deepEqual(sent, [{ type: "snapshot", snapshot, preserveSelection: true }]);
-await listeners.get("message")({ type: "openEvidence", evidenceId: "proof" });
+const originalRevision = sent[0].revision;
+assert(Number.isInteger(originalRevision));
+assert.deepEqual(sent, [
+  { type: "snapshot", snapshot, preserveSelection: true, revision: originalRevision },
+]);
+const clickEvidence = (evidenceId, revision = originalRevision) =>
+  listeners.get("message")({ type: "openEvidence", evidenceId, revision });
+await clickEvidence("proof");
 assert.equal(shown[0].document.uri, workspaceSource);
 assert.equal(shown[0].options.selection.start, "-- migration\n".length + evidence.start);
-await listeners.get("message")({ type: "openEvidence", evidenceId: definitionEvidence.id });
+await clickEvidence(definitionEvidence.id);
 assert.equal(shown[1].document.uri, workspaceSource);
 assert.deepEqual(
   shown[1].options.selection,
   new vscode.Range("-- migration\n".length, "-- migration\n".length + sql.length),
 );
 files.set(workspaceSource.path, "-- unrelated migration");
-await listeners.get("message")({ type: "openEvidence", evidenceId: "proof" });
+await clickEvidence("proof");
 assert.equal(shown[2].document.getText(), sql);
 assert.equal(shown[2].options.selection.start, evidence.start);
-await listeners.get("message")({ type: "openEvidence", evidenceId: definitionEvidence.id });
+await clickEvidence(definitionEvidence.id);
 assert.equal(shown[3].document.getText(), sql);
 assert.deepEqual(shown[3].options.selection, new vscode.Range(0, sql.length));
 
 async function expectCapturedEvidence(context) {
   const count = shown.length;
-  await listeners.get("message")({ type: "openEvidence", evidenceId: evidence.id });
+  await clickEvidence(evidence.id);
   assert.equal(shown.length, count + 1, context);
   assert.equal(shown.at(-1).document.uri.path, "/untitled", context);
   assert.equal(shown.at(-1).document.getText(), sql);
@@ -228,13 +239,33 @@ vscode.workspace.findFiles = findFiles;
 
 files.delete(file.path);
 listeners.get("delete")(file);
-files.set(file.path, JSON.stringify({ ...snapshot, database: "regenerated" }));
+const published = Promise.withResolvers();
+const delivered = Promise.withResolvers();
+delaySnapshot = () => {
+  published.resolve();
+  return delivered.promise;
+};
+const updatedSQL = sql + " -- recaptured";
+files.set(file.path, JSON.stringify({
+  ...snapshot,
+  database: "regenerated",
+  definitions: [{ ownerId: "inventory", sql: updatedSQL }],
+}));
 listeners.get("create")(file);
 listeners.get("change")(uri("/space folder/unrelated"));
-await setTimeout(150);
+await published.promise;
 assert.equal(sent.length, 2);
 assert.equal(sent[1].snapshot.database, "regenerated");
 assert.equal(sent[1].preserveSelection, true);
+assert(Number.isInteger(sent[1].revision));
+assert.notEqual(sent[1].revision, originalRevision);
+const beforeStaleClick = shown.length;
+await clickEvidence(evidence.id);
+assert.equal(shown.length, beforeStaleClick, "Delayed refresh should ignore stale evidence");
+delivered.resolve();
+delaySnapshot = undefined;
+await clickEvidence(evidence.id, sent[1].revision);
+assert.equal(shown.at(-1).document.getText(), updatedSQL);
 
 files.set(file.path, JSON.stringify({ ...snapshot, version: 2 }));
 listeners.get("change")(file);
@@ -360,6 +391,8 @@ const errors = [];
 const renames = [];
 const subscription = { dispose() {} };
 const exportFile = uri("/space folder/export.pgviz.json");
+const refreshedFile = uri("/space folder/refresh.pgviz.json");
+const importedFile = uri("/space folder/imported.pgviz.json");
 const workspaceFolder = uri("/space folder");
 const workspaceState = new Map();
 const key = "postgresViz.connectionString:" + workspaceFolder.toString();
@@ -368,6 +401,22 @@ let output = file;
 let cancellation;
 let cancelProgress;
 let cancellationDisposed;
+let saveDialogs = 0;
+let inputValues = [];
+let quickPickLabels = [];
+const settings = { schemas: ["configured"], excludeSchemas: [], includeForeignKeys: false };
+const diskRoot = await disk.mkdtemp(posix.join(tmpdir(), "postgres-viz-refresh-test-"));
+process.on("exit", () => rmSync(diskRoot, { recursive: true, force: true }));
+const onDisk = (target) =>
+  Object.assign(target, {
+    scheme: "file",
+    fsPath: posix.join(diskRoot, posix.basename(target.path)),
+  });
+for (const target of [file, refreshedFile, importedFile, exportFile]) onDisk(target);
+vscode.Uri.joinPath = (base, ...parts) => onDisk(uri(posix.join(base.path, ...parts)));
+let afterDisplace;
+let allowHardLinks = true;
+let failPublish = false;
 
 class TabInputCustom {
   uri = file;
@@ -387,7 +436,15 @@ Object.assign(vscode, {
 Object.assign(vscode.window, {
   registerCustomEditorProvider: () => subscription,
   tabGroups: { activeTabGroup: { activeTab: { input: new TabInputCustom() } } },
-  showSaveDialog: async () => output,
+  showSaveDialog: async () => {
+    saveDialogs++;
+    return output;
+  },
+  showInputBox: async () => inputValues.shift(),
+  showQuickPick: async (items) => {
+    const label = quickPickLabels.shift();
+    return items.find((item) => (item.label ?? item) === label);
+  },
   showErrorMessage: async (message) => errors.push(message),
   showInformationMessage: async () => {},
   async withProgress(_options, task) {
@@ -410,30 +467,38 @@ Object.assign(vscode.window, {
 Object.assign(vscode.workspace, {
   workspaceFolders: [{ uri: workspaceFolder }],
   getConfiguration: (_section, scope) => {
-    assert.equal(scope, file);
-    return {
-      get: (name) =>
-        ({ schemas: ["configured"], excludeSchemas: [], includeForeignKeys: false })[name],
-    };
+    assert.ok([file, refreshedFile, importedFile].includes(scope));
+    return { get: (name) => settings[name] };
   },
 });
 Object.assign(vscode.workspace.fs, {
+  readFile: (target) => readFile(target.fsPath),
   async writeFile(target, bytes) {
-    files.set(target.path, new TextDecoder().decode(bytes));
+    await writeFile(target.fsPath, bytes);
   },
   async rename(from, to, options) {
     renames.push({ from, to, options });
-    files.set(to.path, files.get(from.path));
-    files.delete(from.path);
+    await disk.rename(from.fsPath, to.fsPath);
   },
   async delete(target) {
-    files.delete(target.path);
+    await disk.unlink(target.fsPath);
   },
 });
 
 const { activate } = await loadEditorModule("editors/vscode/extension.ts", {
   vscode,
   "node:child_process": childProcess,
+  "node:fs/promises": {
+    ...disk,
+    async rename(from, to) {
+      await disk.rename(from, to);
+      if (from === file.fsPath) await afterDisplace?.(to);
+    },
+    async link(from, to) {
+      if (!allowHardLinks || (failPublish && from.endsWith(".tmp"))) throw new Error("link failed");
+      await disk.link(from, to);
+    },
+  },
 });
 activate({
   extensionUri: uri("/extension with spaces"),
@@ -446,8 +511,23 @@ activate({
   secrets: {
     get: async (id) => secrets.get(id),
     store: async (id, value) => secrets.set(id, value),
+    delete: async (id) => secrets.delete(id),
   },
 });
+
+quickPickLabels = ["Add connection"];
+const savedInputBox = vscode.window.showInputBox;
+let validateConnection;
+vscode.window.showInputBox = async (options) => {
+  validateConnection = options.validateInput;
+};
+await commands.get("postgresViz.connectionMenu")();
+vscode.window.showInputBox = savedInputBox;
+assert.equal(validateConnection("postgresql://localhost:5432,localhost:5433/shop"), undefined);
+assert.equal(validateConnection("postgres://db/shop"), undefined);
+for (const invalid of ["POSTGRESQL://db/shop", "postgres://db:bad/shop", "not a URL"]) {
+  assert.match(validateConnection(invalid), /connection URL/);
+}
 
 behavior = async (child, destination) => {
   await writeFile(destination, JSON.stringify(snapshot));
@@ -464,7 +544,8 @@ assert.equal(renames.length, 1);
 assert.equal(posix.dirname(renames[0].from.path), workspaceFolder.path);
 assert.deepEqual(renames[0].options, { overwrite: true });
 assert.equal(cancellationDisposed, true);
-assert.deepEqual(JSON.parse(files.get(file.path)), snapshot);
+const snapshotText = (target) => readFile(target.fsPath, "utf8");
+assert.deepEqual(JSON.parse(await snapshotText(file)), snapshot);
 
 behavior = (child, _destination, { signal }) => {
   signal.addEventListener("abort", () => child.emit("close", null, "SIGTERM"), { once: true });
@@ -480,13 +561,154 @@ behavior = (child) => queueMicrotask(() => child.emit("close", 1));
 await commands.get("postgresViz.refreshGraph")();
 assert.match(errors[0], /exit code 1/);
 assert.equal(renames.length, 1);
-assert.deepEqual(JSON.parse(files.get(file.path)), snapshot);
+assert.deepEqual(JSON.parse(await snapshotText(file)), snapshot);
 
 output = exportFile;
 await commands.get("postgresViz.exportGraphJson")();
 assert.equal(renames.length, 2);
-assert.deepEqual(JSON.parse(files.get(exportFile.path)), snapshot);
+assert.deepEqual(JSON.parse(await snapshotText(exportFile)), snapshot);
+
+const refresh = commands.get("postgresViz.refreshGraph");
+const newCapture = { ...snapshot, capturedAt: "2026-01-02T00:00:00Z" };
+const completeCapture = async (child, destination) => {
+  await writeFile(destination, JSON.stringify(newCapture));
+  child.emit("close", 0);
+};
+behavior = completeCapture;
+await refresh();
+assert.equal(saveDialogs, 2);
+assert.deepEqual(JSON.parse(await snapshotText(file)), newCapture);
+assert.equal(executed.length, 1);
+const originalBytes = await snapshotText(file);
+
+const filesystem = vscode.workspace.fs;
+const readSnapshotFile = filesystem.readFile.bind(filesystem);
+let reads = 0;
+const edited = "concurrent editor bytes";
+filesystem.readFile = async (target) => {
+  const result = await readSnapshotFile(target);
+  if (target.path === file.path && ++reads === 2) await writeFile(target.fsPath, edited);
+  return result;
+};
+await refresh();
+filesystem.readFile = readSnapshotFile;
+assert.equal(await snapshotText(file), edited, "refresh preserves an edit after the digest read");
+await writeFile(file.fsPath, originalBytes);
+
+let backup;
+afterDisplace = async (path) => {
+  backup = path;
+  await writeFile(file.fsPath, edited);
+};
+await refresh();
+assert.equal(await snapshotText(file), edited);
+assert.equal(await readFile(backup, "utf8"), originalBytes);
+assert.ok(errors.at(-1).includes(backup), "the error identifies the retained backup");
+await disk.unlink(backup);
+await disk.rmdir(dirname(backup));
+await writeFile(file.fsPath, originalBytes);
+// Resolve the current progress listener after displacement.
+afterDisplace = () => cancelProgress();
+const beforeCancellation = errors.length;
+await refresh();
+assert.equal(errors.length, beforeCancellation);
+assert.equal(await snapshotText(file), originalBytes);
+afterDisplace = undefined;
+failPublish = true;
+await refresh();
+assert.match(errors.at(-1), /link failed/);
+assert.equal(await snapshotText(file), originalBytes);
+failPublish = false;
+
+quickPickLabels = ["Add connection"];
+const otherConnection = "postgresql://user:other-password@another-host/database";
+inputValues = [otherConnection, "Other connection"];
+await commands.get("postgresViz.connectionMenu")();
+output = refreshedFile;
+await refresh();
+assert.equal(saveDialogs, 3, "switching profiles must open Save As even when database names match");
+assert.equal(launches.at(-1).options.env.DATABASE_URL, otherConnection);
+assert.equal(renames.at(-1).to, refreshedFile);
+assert.deepEqual(executed.at(-1), ["vscode.openWith", refreshedFile, PRISM_EDITOR]);
+assert.equal(await snapshotText(file), originalBytes);
+assert.equal(await snapshotText(refreshedFile), originalBytes);
+
+quickPickLabels = ["Default", "Use connection"];
+await commands.get("postgresViz.connectionMenu")();
+settings.excludeSchemas = ["private"];
+await refresh();
+assert.equal(saveDialogs, 4, "changing capture settings must open Save As");
+assert.equal(renames.at(-1).to, refreshedFile);
+assert.deepEqual(launches.at(-1).args.slice(3), [
+  "--schema",
+  "configured",
+  "--exclude-schema",
+  "private",
+  "--no-fks",
+]);
+assert.equal(await snapshotText(file), originalBytes);
+
+const launchCount = launches.length;
+output = file;
+await refresh();
+assert.equal(saveDialogs, 5);
+assert.equal(launches.length, launchCount, "Save As must reject the original URI");
+assert.match(errors.at(-1), /different file/i);
+assert.equal(await snapshotText(file), originalBytes);
+
+output = undefined;
+await refresh();
+assert.equal(saveDialogs, 6);
+assert.equal(launches.length, launchCount);
+assert.equal(await snapshotText(file), originalBytes);
+
+output = refreshedFile;
+behavior = (child) => queueMicrotask(() => child.emit("close", 1));
+const renameCount = renames.length;
+await refresh();
+assert.equal(saveDialogs, 7);
+assert.match(errors.at(-1), /exit code 1/);
+assert.equal(renames.length, renameCount);
+assert.equal(await snapshotText(file), originalBytes);
+
+behavior = completeCapture;
+settings.excludeSchemas = [];
+const structuralBytes = JSON.stringify({ ...newCapture, definitions: [], evidence: [] });
+await writeFile(file.fsPath, structuralBytes);
+await refresh();
+assert.equal(saveDialogs, 8, "replacing a known capture with a structural copy must open Save As");
+assert.equal(await snapshotText(file), structuralBytes);
+
+vscode.window.tabGroups.activeTabGroup.activeTab.input.uri = importedFile;
+await writeFile(importedFile.fsPath, structuralBytes);
+await refresh();
+assert.equal(saveDialogs, 9, "an imported structural snapshot must open Save As");
+assert.equal(await snapshotText(importedFile), structuralBytes);
+
+vscode.window.tabGroups.activeTabGroup.activeTab.input.uri = file;
+await writeFile(file.fsPath, originalBytes);
+behavior = async (child, destination) => {
+  await writeFile(file.fsPath, structuralBytes);
+  return completeCapture(child, destination);
+};
+const beforeReplacement = renames.length;
+await refresh();
+assert.match(errors.at(-1), /snapshot changed during capture/i);
+assert.equal(renames.length, beforeReplacement);
+assert.equal(await snapshotText(file), structuralBytes);
+assert.deepEqual(
+  (await disk.readdir(diskRoot)).filter((name) => name.startsWith(".pgviz-")),
+  [],
+);
+
+await writeFile(file.fsPath, originalBytes);
+allowHardLinks = false;
+behavior = completeCapture;
+await refresh();
+assert.equal(saveDialogs, 10, "filesystems without hard links use Save As");
+assert.equal(await snapshotText(file), originalBytes);
+assert.deepEqual(executed.at(-1), ["vscode.openWith", refreshedFile, PRISM_EDITOR]);
 
 console.log(
-  "VS Code capture commands mapped secret storage and settings, committed snapshots atomically, and preserved exports after failure",
+  "VS Code capture commands refreshed matching files in place and preserved concurrent edits",
 );

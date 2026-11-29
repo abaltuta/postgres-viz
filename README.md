@@ -57,7 +57,7 @@ postgres-viz scan 'postgresql://user@host:5432/database' --out database.pgviz.js
 postgres-viz open database.pgviz.json
 ```
 
-The default scan covers all eligible schemas. Repeat `--schema NAME` to select schemas or `--exclude-schema NAME` to skip them. Use `--no-fks` to omit foreign-key links. If a scan fails, your previous snapshot is preserved.
+The default scan covers all eligible schemas. Repeat `--schema NAME` to select schemas. The scanner also follows catalog dependencies to routines in other schemas. Use `--exclude-schema NAME` to skip a schema and its routine bodies. An explicit inclusion of the same schema takes precedence. Use `--no-fks` to omit foreign-key links. If a scan fails, your previous snapshot is preserved.
 
 ## Share and query offline
 
@@ -72,6 +72,8 @@ postgres-viz export-structure database.pgviz.json --out shared.pgviz.json
 ```
 
 From the terminal, use `find` to search object and column names in a full or structural snapshot. It matches a literal substring anywhere in the qualified label, ignoring case. The first field gives the kind. Copy the second field into `refs --column` for a column or `refs --object` for an object, including the argument signature for an overloaded routine.
+
+If a label contains a tab or line break, `find` prints it as an escaped selector beginning with `@"`. Pass the whole second field, including the `@` and quotes, as one argument to `refs`.
 
 ```sh
 postgres-viz find --file examples/commerce/commerce.pgviz.json invoices.total
@@ -132,7 +134,9 @@ For unqualified names, the analyzer honors a routine's `SET search_path`. A call
 | Old and new target-row columns in DML `RETURNING`, including `WITH (OLD AS ..., NEW AS ...)` aliases | - | - | Yes | Yes |
 | Conflict-target, predicate and returned-column reads in `INSERT ... ON CONFLICT (...) DO SELECT ... RETURNING` | - | - | - | Yes |
 
-The catalog also supplies dependencies for views, materialized views, indexes, constraints and row-level security policies. Inspect a policy to see which columns and functions its `USING` and `WITH CHECK` expressions depend on. A view's call to a function may be recorded for the whole view. Check the endpoint before attributing the call to an output column.
+The catalog also supplies dependencies for views, materialized views, indexes, constraints and row-level security policies. Inspect a policy to see which columns and functions its `USING` and `WITH CHECK` expressions depend on. For triggers, `update-of` identifies columns in the event list and `reads` identifies columns used in the `WHEN` predicate.
+
+For views and materialized views, a new scan can trace a projected column through a second view when the parser can match each output to its source columns and the catalog confirms the dependencies. Filters and routine calls can still apply to the whole view. In SQL-standard routine bodies, a `depends-on` edge records a catalog dependency whose operation the parser could not classify.
 
 On PostgreSQL 18 and 19, snapshots also include virtual generated-column dependencies, additional `NOT NULL` constraint objects and foreign-key details such as `PERIOD` and `NOT ENFORCED`. [Parser tests](internal/analysis) · [Live PostgreSQL fixtures](internal/integration/version_features_test.go)
 
@@ -164,6 +168,8 @@ mise exec -- pnpm build
 ```
 
 Run the local checks with the pinned toolchain active.
+
+`pnpm lint` runs Oxlint and golangci-lint. Run `mise exec -- pnpm lint:go` for just the Go checks, including Staticcheck and QF1003.
 
 | Check | Command |
 | --- | --- |

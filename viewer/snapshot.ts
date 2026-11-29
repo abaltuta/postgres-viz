@@ -14,7 +14,8 @@ export type EdgeKind =
   | "fk"
   | "constrains"
   | "indexes"
-  | "default";
+  | "default"
+  | "depends-on";
 
 export type Provenance = "catalog" | "parsed" | "fallback";
 export interface SnapshotObject {
@@ -105,6 +106,7 @@ const edges = [
   "constrains",
   "indexes",
   "default",
+  "depends-on",
 ];
 const provenance = ["catalog", "fallback", "parsed"];
 

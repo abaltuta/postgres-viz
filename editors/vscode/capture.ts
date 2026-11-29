@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readSnapshot, type Snapshot } from "../../viewer/snapshot";
 
-interface CaptureConfiguration {
+export interface CaptureConfiguration {
   schemas: readonly string[];
   excludeSchemas: readonly string[];
   includeFks: boolean;

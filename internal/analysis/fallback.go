@@ -109,7 +109,7 @@ func (a *analyzer) fallback() {
 	tokens := fallbackTokens.FindAllString(maskSQL(a.r.Body), -1)
 	for i, tok := range tokens {
 		if tok[0] != '"' {
-			tokens[i] = strings.ToLower(tok)
+			tokens[i] = asciiLower(tok)
 		}
 	}
 	for i := 0; i < len(tokens); i++ {

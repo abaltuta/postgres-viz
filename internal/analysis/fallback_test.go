@@ -35,3 +35,23 @@ func TestFallbackMasksCommentsAndLiterals(t *testing.T) {
 		})
 	}
 }
+
+func TestFallbackIdentifierFolding(t *testing.T) {
+	s := &snapshot.Snapshot{Objects: []snapshot.Object{
+		{ID: "upper", Name: "Ä", Schema: "public", Kind: "table"},
+		{ID: "lower", Name: "ä", Schema: "public", Kind: "table"},
+	}}
+	r := snapshot.Routine{ID: "routine", Schema: "public", Language: "plpgsql", Definition: "invalid",
+		Body: `BEGIN PERFORM x FROM PUBLIC.Ä; PERFORM x FROM "public"."ä"; END;`}
+	if err := Analyze(context.Background(), s, []snapshot.Routine{r}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, edge := range s.Relationships {
+		got = append(got, edge.Kind+" "+edge.Target+" "+edge.Provenance)
+	}
+	slices.Sort(got)
+	if want := []string{"reads lower fallback", "reads upper fallback"}; !slices.Equal(got, want) {
+		t.Errorf("relationships = %v, want %v", got, want)
+	}
+}

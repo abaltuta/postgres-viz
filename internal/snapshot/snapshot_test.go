@@ -43,6 +43,22 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCatalogDependencyKind(t *testing.T) {
+	s := evidenceSnapshot()
+	s.Relationships[0].Kind = "depends-on"
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Relationships[0].Kind != "depends-on" {
+		t.Fatalf("got %+v", got.Relationships[0])
+	}
+}
+
 func TestWriteRejectsUnsafeIntegerPositions(t *testing.T) {
 	unsafePosition, err := strconv.Atoi("9007199254740992")
 	if err != nil {

@@ -56,6 +56,14 @@ assert.throws(
   /FK.*position/i,
 );
 const index = new SnapshotIndex(fixture);
+const dependency = readSnapshot({
+  ...fixture,
+  relationships: [
+    ...fixture.relationships,
+    { id: "dependency", source: "f", target: "a", kind: "depends-on", provenance: "catalog" },
+  ],
+});
+assert.equal(dependency.relationships.at(-1)?.kind, "depends-on");
 const policy = readSnapshot({
   ...fixture,
   objects: [

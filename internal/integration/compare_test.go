@@ -202,6 +202,30 @@ func expectCurrentParser(t *testing.T, expected, actual *snapshot.Snapshot) {
 		e.Snippet, e.Provenance = call.snippet, "parsed"
 		e.Start, e.End = &call.start, &call.end
 	}
+	columnID := func(owner, name string) string {
+		t.Helper()
+		for _, c := range expected.Columns {
+			if c.ObjectID == owner && c.Name == name {
+				return c.ID
+			}
+		}
+		t.Fatalf("frozen fixture lacks %s column on %s", name, owner)
+		return ""
+	}
+	customers, orders := objectID("public", "table", "customers"), objectID("public", "table", "orders")
+	customerOrders, orderStats := objectID("public", "view", "customer_orders"), objectID("public", "matview", "order_stats")
+	for _, projection := range []struct{ view, output, relation, input string }{
+		{customerOrders, "name", customers, "name"},
+		{customerOrders, "total", orders, "total"},
+		{orderStats, "customer_id", orders, "customer_id"},
+		{orderStats, "sum_total", orders, "total"},
+		{objectID("public", "view", "rule_view"), "id", objectID("public", "table", "rule_target"), "id"},
+	} {
+		source, target := columnID(projection.view, projection.output), columnID(projection.relation, projection.input)
+		expected.Relationships = append(expected.Relationships, snapshot.Relationship{
+			ID: "selects|" + source + "|" + target, Source: source, Target: target, Kind: "selects", Provenance: "parsed",
+		})
+	}
 	// The old grammar also fell back for the generic updated_at trigger. Require
 	// both the exact old aggregate warnings and the exact new result.
 	old := []string{"1 routines required fallback analysis", "4 unresolved SQL references"}

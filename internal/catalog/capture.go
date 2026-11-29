@@ -47,12 +47,12 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 	if err != nil {
 		return nil, nil, stageError(ctx, "cannot connect to PostgreSQL; check DATABASE_URL and server availability", err)
 	}
-	defer db.Close(context.Background())
+	defer func() { _ = db.Close(context.Background()) }()
 	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, nil, stageError(ctx, "cannot start catalog snapshot", err)
 	}
-	defer tx.Rollback(context.Background())
+	defer func() { _ = tx.Rollback(context.Background()) }()
 	var database string
 	var version int
 	if err = tx.QueryRow(ctx, "SELECT current_database(),current_setting('server_version_num')::int").Scan(&database, &version); err != nil {
@@ -60,11 +60,12 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 	}
 
 	include = schemaNames(include)
-	exclude = schemaNames(exclude)
-	if len(include) > 0 || exclude == nil {
+	exclude = slices.DeleteFunc(schemaNames(exclude), func(name string) bool { return slices.Contains(include, name) })
+	if exclude == nil {
 		exclude = []string{}
 	}
 	s := snapshot.New(database, include, exclude)
+	s.VisibleRelations = map[string]string{}
 	hasBody := "false"
 	if version >= 140000 {
 		hasBody = "p.prosqlbody IS NOT NULL"
@@ -78,6 +79,12 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 	var routines []snapshot.Routine
 	_, err = pgx.ForEachRow(rows, []any{&category, &data}, func() error {
 		switch category {
+		case "visible_relation":
+			var r struct{ ID, Name string }
+			if err := json.Unmarshal(data, &r); err != nil {
+				return err
+			}
+			s.VisibleRelations[r.Name] = r.ID
 		case "object":
 			var row struct {
 				snapshot.Object

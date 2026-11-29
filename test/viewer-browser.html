@@ -74,10 +74,27 @@
     assert(headings("aside h3") === "Tables,Views,Functions", "Schema catalog group order");
     const functionsToggle = () => doc.querySelector("input[type=checkbox][value=function]");
     assert(functionsToggle()?.checked, "Functions should be visible by default");
+    const schemaCell = () => doc.querySelector('button[aria-label^="public depends on public,"]');
+    assert(schemaCell()?.textContent === "3", "Schema dependency count before filtering");
+    schemaCell().click();
+    assert(
+      doc.querySelectorAll("aside .entry").length === 3,
+      "Schema dependencies before filtering",
+    );
+    doc.querySelector(".cards .card").click();
     functionsToggle().click();
     assert(
       headings("aside h3").includes("Functions"),
       "Filtered functions disappeared from details",
+    );
+    assert(schemaCell()?.textContent === "0", "Schema dependency count after filtering");
+    schemaCell().click();
+    assert(
+      !doc.querySelector("aside .entry") &&
+        doc
+          .querySelector("aside")
+          .textContent.includes("No direct dependencies in this direction."),
+      "Schema dependency details still show hidden relationships",
     );
     doc.querySelectorAll("nav button")[1].click();
     assert(
@@ -554,7 +571,30 @@
         "public.orders.total → public.orders.total,public.orders.created → public.orders.created",
       "Foreign key columns should be shown in constraint position order",
     );
+    const checkDetail = "CHECK (total >= 0)";
+    await pick({
+      ...base,
+      objects: [
+        ...base.objects,
+        {
+          id: "check",
+          name: "orders_total_check",
+          schema: "public",
+          kind: "constraint",
+          parentId: "t",
+          detail: checkDetail,
+        },
+      ],
+    });
+    nav(5);
+    clickText(".catalog button", "public.orders.orders_total_check");
+    assert(
+      headings("aside pre") === checkDetail,
+      "Constraint details should show captured CHECK SQL",
+    );
     const host = document.createElement("iframe");
+    host.width = "1200";
+    host.height = "1200";
     const markup = await (await fetch("../dist/viewer/index.html")).text();
     host.srcdoc = markup.replace(
       "<head>",
@@ -566,9 +606,12 @@
     const hw = host.contentWindow,
       hd = host.contentDocument;
     assert(hw.lastMessage.type === "ready", "Missing host handshake");
+    let hostedRevision = 0;
     const publish = (snapshot, preserveSelection) =>
       hw.dispatchEvent(
-        new MessageEvent("message", { data: { type: "snapshot", snapshot, preserveSelection } }),
+        new MessageEvent("message", {
+          data: { type: "snapshot", snapshot, preserveSelection, revision: ++hostedRevision },
+        }),
       );
     publish(base);
     [...hd.querySelectorAll("nav button")].find((b) => b.textContent === "Object explorer").click();
@@ -604,8 +647,10 @@
       .find((b) => b.textContent === "Open SQL in editor")
       .click();
     assert(
-      hw.lastMessage.type === "openEvidence" && hw.lastMessage.evidenceId === "ef-current",
-      "Host opened the wrong evidence",
+      hw.lastMessage.type === "openEvidence" &&
+        hw.lastMessage.evidenceId === "ef-current" &&
+        hw.lastMessage.revision === hostedRevision,
+      "Host request should identify the displayed evidence and snapshot revision",
     );
     publish({
       ...renamed,
@@ -710,8 +755,141 @@
     publish({ ...base, database: "another database" });
     hd.querySelectorAll("nav button")[1].click();
     assert(!hd.querySelector("aside > .proof"), "A different database inherited pair evidence");
+    const reciprocal = {
+      ...base,
+      objects: [
+        { id: "a", schema: "alpha", name: "even", kind: "function" },
+        { id: "b", schema: "beta", name: "odd", kind: "function" },
+      ],
+      columns: [],
+      relationships: [
+        { id: "ab", source: "a", target: "b", kind: "calls", provenance: "parsed" },
+        { id: "ba", source: "b", target: "a", kind: "calls", provenance: "parsed" },
+      ],
+      definitions: [],
+      evidence: [],
+    };
+    publish(reciprocal, false);
+    const selectSchemaPair = () =>
+      hd.querySelector('[aria-label="alpha depends on beta, 1 links"]').click();
+    const hostedHeading = () => hd.querySelector("aside h2").textContent;
+    selectSchemaPair();
+    publish(reciprocal);
+    assert(hostedHeading() === "alpha → beta", "Visible schema dependency should survive refresh");
+    publish({ ...reciprocal, relationships: reciprocal.relationships.slice(1) });
+    assert(hostedHeading() === "alpha", "Removed schema dependency should reset on refresh");
+    publish(reciprocal);
+    selectSchemaPair();
+    hd.querySelector("#visibility input[value=function]").click();
+    publish(reciprocal);
+    assert(hostedHeading() === "alpha", "Hidden schema dependency should reset on refresh");
+    publish(reciprocal, false);
+    hd.querySelectorAll("nav button")[1].click();
+    for (const direction of ["alpha.even → beta.odd", "beta.odd → alpha.even"]) {
+      const line = hd.querySelector(`svg [aria-label="${direction}"] .hit`);
+      const point = line.getPointAtLength(line.getTotalLength() * 0.4);
+      const { x, y } = new DOMPoint(point.x, point.y).matrixTransform(line.getScreenCTM());
+      const target = hd.elementFromPoint(x, y);
+      assert(
+        target?.closest("[role=button]")?.getAttribute("aria-label") === direction,
+        "Reciprocal orbital hit target should select " + direction,
+      );
+      target?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      assert(
+        hostedHeading() === direction,
+        "Orbital click should show the directed dependency " + direction,
+      );
+    }
+    publish({
+      ...reciprocal,
+      objects: Array.from({ length: 100 }, (_, i) => ({
+        id: "table-" + i,
+        schema: "public",
+        name: "table_" + i,
+        kind: "table",
+      })),
+      relationships: [],
+    }, false);
+    hd.querySelectorAll("nav button")[2].click();
+    const matrixPanel = () => hd.querySelector(".pan");
+    assert(
+      matrixPanel().scrollWidth > matrixPanel().clientWidth,
+      "Large matrix should start wider than its panel",
+    );
+    const zoomButton = (label) =>
+      [...hd.querySelectorAll("button")].find((b) => b.textContent === label);
+    zoomButton("Fit").click();
+    const fitted = matrixPanel();
+    const dimensions = fitted.querySelector("svg").getBoundingClientRect();
+    assert(
+      dimensions.width <= fitted.clientWidth &&
+        dimensions.height <= Math.ceil(parseFloat(hw.getComputedStyle(fitted).maxHeight)),
+      "Fit should show the whole dependency matrix within the panel",
+    );
+    host.height = "650";
+    const resized = fitted.querySelector("svg").getBoundingClientRect();
+    assert(
+      resized.height < dimensions.height &&
+        resized.height <= Math.ceil(parseFloat(hw.getComputedStyle(fitted).maxHeight)),
+      "Fitted matrix should stay within the panel when its height shrinks",
+    );
+    zoomButton("Zoom in").click();
+    assert(
+      matrixPanel().querySelector("svg").getBoundingClientRect().width > resized.width,
+      "Zoom in should enlarge the fitted matrix",
+    );
     publish(empty);
     assert(!hd.body.textContent.includes("orders"), "Host retained old object");
+    await pick({
+      ...base,
+      objects: [
+        base.objects[0],
+        { id: "inner", schema: "public", name: "inner_report", kind: "view" },
+        { id: "outer", schema: "public", name: "outer_report", kind: "matview" },
+        { id: "sibling-report", schema: "public", name: "sibling_report", kind: "view" },
+      ],
+      columns: [
+        ...base.columns.slice(0, 2),
+        { id: "gross", objectId: "inner", name: "gross", position: 1, type: "integer" },
+        { id: "joined", objectId: "inner", name: "sibling", position: 2, type: "date" },
+        { id: "net", objectId: "outer", name: "net", position: 1, type: "integer" },
+        { id: "other-date", objectId: "sibling-report", name: "date", position: 1, type: "date" },
+      ],
+      relationships: [
+        { id: "gross-total", source: "gross", target: "c", kind: "selects", provenance: "parsed" },
+        { id: "sibling-created", source: "joined", target: "sibling", kind: "selects", provenance: "parsed" },
+        { id: "net-gross", source: "net", target: "gross", kind: "selects", provenance: "parsed" },
+        { id: "date-created", source: "other-date", target: "joined", kind: "selects", provenance: "parsed" },
+      ],
+      definitions: [
+        { ownerId: "inner", sql: "SELECT total AS gross, created AS sibling FROM orders" },
+        { ownerId: "outer", sql: "SELECT gross AS net FROM inner_report" },
+      ],
+      evidence: [],
+    });
+    nav(5);
+    clickText(".catalog button", "public.orders");
+    clickText(".catalog button", "total");
+    select(0, "incoming");
+    select(1, "2");
+    const columnPath = [...doc.querySelectorAll("aside .path")].find(
+      (row) => row.textContent.includes("public.outer_report.net"),
+    );
+    assert(columnPath?.textContent.includes("public.inner_report.gross"),
+      "Explorer should follow both column-level view hops");
+    assert(![...doc.querySelectorAll("aside .path")].some((row) => row.textContent.includes("sibling")),
+      "Explorer should exclude an unrelated sibling from the path");
+    columnPath.querySelector("button:last-child").click();
+    const viewDefinitions = [...doc.querySelectorAll("aside .proof details pre")].map((node) => node.textContent);
+    assert(viewDefinitions.length === 2 && viewDefinitions[0].includes("SELECT total AS gross") &&
+      viewDefinitions[1].includes("SELECT gross AS net"),
+      "Selected column-level hops should show both captured view definitions");
+    nav(6);
+    select(0, "incoming");
+    assert(doc.querySelector('svg [aria-label="public.inner_report.gross"]') &&
+      doc.querySelector('svg [aria-label="public.outer_report.net"]') &&
+      !doc.querySelector('svg [aria-label="public.sibling_report.date"]'),
+      "Visual neighborhood should follow both column hops and omit the unrelated branch");
     result.textContent = "PASS";
   } catch (error) {
     result.textContent = "FAIL " + error.message;

@@ -1,13 +1,23 @@
 import * as vscode from "vscode";
-import { randomUUID } from "node:crypto";
-import { captureSnapshot } from "./capture";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { link, mkdtemp, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { captureSnapshot, type CaptureConfiguration } from "./capture";
 import {
   ConnectionProfileStore,
   defaultProfileName,
+  parseConnectionUrl,
+  type ActiveConnection,
   type ConnectionProfile,
 } from "./connection-profiles";
 import type { Snapshot } from "../../viewer/snapshot";
 import { PRISM_EDITOR, PrismEditor } from "./prism-editor";
+
+interface CaptureOrigin {
+  connectionId: string;
+  settings: string;
+  digest: string;
+}
 
 export function activate(context: vscode.ExtensionContext): void {
   const workspaceId = vscode.workspace.workspaceFolders?.[0]?.uri.toString() ?? "no-folder";
@@ -17,13 +27,15 @@ export function activate(context: vscode.ExtensionContext): void {
     workspaceId,
     `postgresViz.connectionString:${workspaceId}`,
   );
+  const connectionKey = randomBytes(32);
+  const origins = new Map<string, CaptureOrigin>();
   let latest: Snapshot | undefined;
   let activeCapture: AbortController | undefined;
   const executable = context.asAbsolutePath(
     process.platform === "win32" ? "dist/postgres-viz.exe" : "dist/postgres-viz",
   );
 
-  async function saveProfile(): Promise<string | undefined> {
+  async function saveProfile(): Promise<ActiveConnection | undefined> {
     const input = await vscode.window.showInputBox({
       title: "postgres-viz: Add connection",
       prompt: "PostgreSQL connection URL",
@@ -31,7 +43,7 @@ export function activate(context: vscode.ExtensionContext): void {
       password: true,
       ignoreFocusOut: true,
       validateInput: (value) =>
-        URL.canParse(value.trim()) && /^postgres(ql)?:\/\//i.test(value.trim())
+        parseConnectionUrl(value.trim())
           ? undefined
           : "Enter a postgres:// or postgresql:// connection URL.",
     });
@@ -43,8 +55,8 @@ export function activate(context: vscode.ExtensionContext): void {
       ignoreFocusOut: true,
     });
     if (!name?.trim()) return;
-    await profiles.save(name.trim(), connection);
-    return connection;
+    const profile = await profiles.save(name.trim(), connection);
+    return { profile, conn: connection };
   }
 
   async function manageConnections(): Promise<void> {
@@ -71,7 +83,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (action === "Forget connection") await profiles.delete(selected.profile.id);
   }
 
-  async function capture(destination?: vscode.Uri): Promise<void> {
+  async function capture(original?: vscode.Uri): Promise<void> {
     if (activeCapture) {
       void vscode.window.showInformationMessage(
         "postgres-viz: A database capture is already running.",
@@ -82,14 +94,32 @@ export function activate(context: vscode.ExtensionContext): void {
     activeCapture = controller;
     try {
       await profiles.migrateLegacy();
-      const conn =
-        (await profiles.activeConnection())?.conn ??
-        process.env.DATABASE_URL ??
-        (await saveProfile());
-      if (!conn) return;
-      const output = destination ?? (await chooseOutput());
+      const environmentConnection = process.env.DATABASE_URL;
+      const connection =
+        (await profiles.activeConnection()) ??
+        (environmentConnection === undefined
+          ? await saveProfile()
+          : { conn: environmentConnection, profile: undefined });
+      if (!connection?.conn) return;
+      const connectionId = createHmac("sha256", connectionKey)
+        .update(JSON.stringify([connection.profile?.id, connection.conn]))
+        .digest("hex");
+      const origin = original && origins.get(original.toString());
+      const originalSettings = original && captureSettings(original);
+      const inPlace =
+        original &&
+        origin &&
+        origin.connectionId === connectionId &&
+        origin.settings === JSON.stringify(originalSettings) &&
+        (await matchesSnapshot(original, origin.digest)) &&
+        (await supportsInPlaceRefresh(original));
+      const output = inPlace ? original : await chooseOutput();
       if (!output) return;
-      const config = vscode.workspace.getConfiguration("postgresViz", output);
+      if (!inPlace && original && (await sameFile(original, output))) {
+        throw new Error("Choose a different file to preserve the open snapshot.");
+      }
+      const settings = (inPlace && originalSettings) || captureSettings(output);
+      const settingsKey = JSON.stringify(settings);
       const snapshot = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
@@ -102,15 +132,21 @@ export function activate(context: vscode.ExtensionContext): void {
           try {
             const captured = await captureSnapshot(
               executable,
-              conn,
-              {
-                schemas: config.get<string[]>("schemas") ?? [],
-                excludeSchemas: config.get<string[]>("excludeSchemas") ?? [],
-                includeFks: config.get<boolean>("includeForeignKeys") ?? true,
-              },
+              connection.conn,
+              settings,
               controller.signal,
             );
-            await writeSnapshot(output, captured, controller.signal);
+            const digest = await writeSnapshot(
+              output,
+              captured,
+              controller.signal,
+              inPlace ? origin.digest : undefined,
+            );
+            origins.set(output.toString(), {
+              connectionId,
+              settings: settingsKey,
+              digest,
+            });
             return captured;
           } finally {
             listener.dispose();
@@ -118,10 +154,14 @@ export function activate(context: vscode.ExtensionContext): void {
         },
       );
       latest = snapshot;
-      if (!destination)
-        await vscode.commands.executeCommand("vscode.openWith", output, PRISM_EDITOR);
+      if (!inPlace) await vscode.commands.executeCommand("vscode.openWith", output, PRISM_EDITOR);
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted &&
+        (error === controller.signal.reason ||
+          (error instanceof Error && error.name === "AbortError"))
+      )
+        return;
       throw error;
     } finally {
       activeCapture = undefined;
@@ -167,6 +207,41 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 }
 
+function captureSettings(uri: vscode.Uri): CaptureConfiguration {
+  const config = vscode.workspace.getConfiguration("postgresViz", uri);
+  return {
+    schemas: config.get<string[]>("schemas") ?? [],
+    excludeSchemas: config.get<string[]>("excludeSchemas") ?? [],
+    includeFks: config.get<boolean>("includeForeignKeys") ?? true,
+  };
+}
+
+async function sameFile(first: vscode.Uri, second: vscode.Uri): Promise<boolean> {
+  if (first.toString() === second.toString()) return true;
+  if (first.scheme !== "file" || second.scheme !== "file") return false;
+  try {
+    const [firstPath, secondPath] = await Promise.all([
+      realpath(first.fsPath),
+      realpath(second.fsPath),
+    ]);
+    return firstPath === secondPath;
+  } catch {
+    return false;
+  }
+}
+
+function snapshotDigest(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function matchesSnapshot(uri: vscode.Uri, digest: string): Promise<boolean> {
+  try {
+    return snapshotDigest(await vscode.workspace.fs.readFile(uri)) === digest;
+  } catch {
+    return false;
+  }
+}
+
 async function chooseOutput(): Promise<vscode.Uri | undefined> {
   const workspace = vscode.workspace.workspaceFolders?.[0]?.uri;
   const defaultUri = workspace ? vscode.Uri.joinPath(workspace, "database.pgviz.json") : undefined;
@@ -180,22 +255,80 @@ async function chooseOutput(): Promise<vscode.Uri | undefined> {
   return output;
 }
 
+async function supportsInPlaceRefresh(uri: vscode.Uri): Promise<boolean> {
+  if (uri.scheme !== "file") return false;
+  const probe = join(dirname(uri.fsPath), `.pgviz-${randomUUID()}.probe`);
+  try {
+    await link(uri.fsPath, probe);
+  } catch {
+    return false;
+  }
+  await unlink(probe);
+  return true;
+}
+
+const changedDuringCapture =
+  "The open snapshot changed during capture. Run refresh again to save a new snapshot.";
+
+async function replaceCapture(
+  temporary: string,
+  destination: string,
+  digest: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  // The private, same-filesystem directory gives rename an unused backup name.
+  const directory = await mkdtemp(join(dirname(destination), ".pgviz-refresh-"));
+  const backup = join(directory, "original.pgviz.json");
+  try {
+    await rename(destination, backup);
+    try {
+      if (snapshotDigest(await readFile(backup)) !== digest) throw new Error(changedDuringCapture);
+      signal?.throwIfAborted();
+      // link fails atomically if another writer has recreated destination.
+      await link(temporary, destination);
+    } catch (error) {
+      try {
+        await link(backup, destination);
+      } catch {
+        throw new Error(`Could not restore the open snapshot. Its previous file is at ${backup}.`, {
+          cause: error,
+        });
+      }
+      await unlink(backup);
+      throw error;
+    }
+    await unlink(backup);
+  } finally {
+    // Never remove a retained backup (including after a failed restore).
+    await rmdir(directory).catch(() => {});
+  }
+}
+
 async function writeSnapshot(
   uri: vscode.Uri,
   snapshot: Snapshot,
   signal?: AbortSignal,
-): Promise<void> {
+  expectedDigest?: string,
+): Promise<string> {
   signal?.throwIfAborted();
   const temporary = vscode.Uri.joinPath(uri, "..", `.pgviz-${randomUUID()}.tmp`);
+  const bytes = new TextEncoder().encode(JSON.stringify(snapshot) + "\n");
+  const digest = snapshotDigest(bytes);
   try {
-    await vscode.workspace.fs.writeFile(
-      temporary,
-      new TextEncoder().encode(JSON.stringify(snapshot) + "\n"),
-    );
+    await vscode.workspace.fs.writeFile(temporary, bytes);
+    if (expectedDigest && !(await matchesSnapshot(uri, expectedDigest))) {
+      throw new Error(changedDuringCapture);
+    }
     signal?.throwIfAborted();
-    await vscode.workspace.fs.rename(temporary, uri, { overwrite: true });
+    if (expectedDigest) {
+      await replaceCapture(temporary.fsPath, uri.fsPath, expectedDigest, signal);
+      await vscode.workspace.fs.delete(temporary);
+    } else {
+      await vscode.workspace.fs.rename(temporary, uri, { overwrite: true });
+    }
   } catch (error) {
     await vscode.workspace.fs.delete(temporary).then(undefined, () => undefined);
     throw error;
   }
+  return digest;
 }

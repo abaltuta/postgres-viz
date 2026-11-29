@@ -17,6 +17,7 @@ type request struct {
 	Version     int
 	PL          bool
 	Assignment  bool
+	ScanColumns bool
 	RowVariable string
 	SQL         string
 }
@@ -38,7 +39,9 @@ func Worker() error {
 		}
 		var raw string
 		var err error
-		if req.RowVariable != "" {
+		if req.ScanColumns {
+			raw, err = columnTokens(req.SQL)
+		} else if req.RowVariable != "" {
 			raw, err = rowtypeDeclaration(req.SQL, req.RowVariable)
 		} else if req.Assignment {
 			raw, err = parseAssignment(req.SQL)
@@ -87,12 +90,12 @@ func (p *parser) start() error {
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		in.Close()
+		_ = in.Close()
 		return err
 	}
 	if err := cmd.Start(); err != nil {
-		in.Close()
-		out.Close()
+		_ = in.Close()
+		_ = out.Close()
 		return err
 	}
 	p.cmd, p.in, p.enc, p.dec = cmd, in, json.NewEncoder(in), json.NewDecoder(out)
@@ -107,7 +110,7 @@ func (p *parser) close() {
 	if p.cmd == nil {
 		return
 	}
-	p.in.Close()
+	_ = p.in.Close()
 	_ = p.cmd.Process.Kill()
 	_ = p.cmd.Wait()
 	p.cmd = nil

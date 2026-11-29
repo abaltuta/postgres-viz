@@ -46,7 +46,7 @@ func TestCaptureFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal("cannot connect to fixture administrator database")
 	}
-	defer admin.Close(context.Background())
+	defer func() { _ = admin.Close(context.Background()) }()
 	var version int
 	if err := admin.QueryRow(t.Context(), "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
 		t.Fatalf("read fixture server version: %v", err)
@@ -91,7 +91,7 @@ func TestCaptureFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal("cannot connect to fixture database")
 			}
-			defer db.Close(context.Background())
+			defer func() { _ = db.Close(context.Background()) }()
 			var connected string
 			if err = db.QueryRow(t.Context(), "SELECT current_database()").Scan(&connected); err != nil || connected != dbName {
 				t.Fatal("fixture connection opened the wrong database")
@@ -173,6 +173,8 @@ func TestCaptureFixtures(t *testing.T) {
 				}
 			}
 			if name == "simple" && !t.Failed() {
+				t.Run("catalog_dependencies", func(t *testing.T) { exerciseCatalogDependencies(t, db, scan, read) })
+				exerciseViewLineage(t, db, scan, binary)
 				exerciseLateralValues(t, db, scan, read)
 				exerciseImplicitInserts(t, db, scan, read)
 				exerciseRoutineResolution(t, db, scan, read)

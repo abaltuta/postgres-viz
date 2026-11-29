@@ -249,6 +249,7 @@ async function main(): Promise<void> {
     assert.equal(profiles.list().length, 1, "legacy migration is idempotent");
 
     await profiles.delete(migrated.id);
+    state.values.clear();
     const reopened = store(state, secrets);
     await reopened.migrateLegacy();
     assert.equal(
@@ -256,6 +257,32 @@ async function main(): Promise<void> {
       0,
       "forgetting the last profile does not reimport the legacy connection",
     );
+  }
+
+  {
+    const state = new FakeState();
+    const secrets = new FakeSecrets();
+    const legacy = "postgresql://localhost/legacy";
+    secrets.values.set("legacy-key", legacy);
+    const profiles = store(state, secrets);
+    state.failNextUpdate = true;
+    await assert.rejects(profiles.migrateLegacy(), /state update failed/);
+    assert.deepEqual([...secrets.values], [["legacy-key", legacy]]);
+    const remove = secrets.delete.bind(secrets);
+    secrets.delete = async () => {
+      throw new Error("cleanup failed");
+    };
+    await assert.rejects(profiles.migrateLegacy(), /cleanup failed/);
+    const migratedId = profiles.activeProfile()?.id;
+    assert.ok(migratedId);
+    secrets.delete = remove;
+    await store(state, secrets).migrateLegacy();
+    assert.deepEqual(
+      profiles.list().map((profile) => profile.id),
+      [migratedId],
+    );
+    assert.equal(await profiles.connection(migratedId), legacy);
+    assert.equal(await secrets.get("legacy-key"), undefined);
   }
 
   assert.equal(defaultProfileName("postgres://u:p@db.example.com/app"), "app@db.example.com");
@@ -269,6 +296,18 @@ async function main(): Promise<void> {
   );
   assert.equal(defaultProfileName("postgres://u:p@db.example.com"), "postgres@db.example.com");
   assert.equal(defaultProfileName("not a url"), "Default");
+  assert.equal(
+    defaultProfileName("postgresql://u:p,word@db:5432,[::1]:5433/orders"),
+    "orders@db,[::1]",
+  );
+  assert.equal(
+    defaultProfileName("postgresql:///orders?host=cluster.example.org"),
+    "orders@cluster.example.org",
+  );
+  assert.equal(
+    defaultProfileName("postgresql://user@local/old?host=actual&dbname=bill%20db"),
+    "bill db@actual",
+  );
 
   console.log("connection-profiles OK - save, switch, delete, migrate legacy");
 }
