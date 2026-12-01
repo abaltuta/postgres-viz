@@ -59,6 +59,10 @@ Snapshots contain schema names and captured SQL. Use `postgres-viz export-struct
 
 Try a saved snapshot from [Commerce](examples/commerce/commerce.pgviz.json), [Simple ledger](examples/simple/simple.pgviz.json), or [Ledger routines](examples/routines/routines.pgviz.json). Editor setup is available for [VS Code](editors/vscode), [Zed](editors/zed/README.md), and [Vim](editors/vim/README.md).
 
+## About this project
+
+I built postgres-viz for personal use, with AI assistance on roughly 90% of the work. I share it as-is, with no guarantees about code quality or reliability.
+
 ## Development
 
 ```sh
