@@ -7,11 +7,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
 	declaredType      = regexp.MustCompile(`(?i)^(` + ident + `)(?:\s*\.\s*(` + ident + `))?(?:%ROWTYPE)?$`)
-	conflictDirective = regexp.MustCompile(`(?im)^\s*#variable_conflict\s+(use_variable|use_column|error)\b`)
+	conflictDirective = regexp.MustCompile(`(?im)(?:^|\r)\s*#variable_conflict\s+(use_variable|use_column|error)\b`)
 )
 
 func folded(s string) string {
@@ -19,6 +20,20 @@ func folded(s string) string {
 		return strings.ReplaceAll(s[1:len(s)-1], "\"\"", "\"")
 	}
 	return asciiLower(s)
+}
+
+// The parser worker uses PostgreSQL's default NAMEDATALEN in UTF-8.
+func workerIdentifier(s string) string {
+	s = folded(s)
+	const maxBytes = 63
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 // PostgreSQL folds only ASCII letters in unquoted UTF-8 identifiers.
@@ -61,19 +76,34 @@ func (a *analyzer) parameters() {
 
 func (a *analyzer) bindParameters(f node) {
 	count := 0
-	for _, v := range items(f["parameters"]) {
+	if a.r.ArgTypes != nil && a.r.Language == "sql" {
+		a.parameterTypes = map[variableName]string{}
+	}
+	for i, v := range items(f["parameters"]) {
 		p := child(v, "FunctionParameter")
-		typ := child(p, "argType")
-		parts := names(typ["names"])
 		var rows []string
-		if len(parts) > 0 && len(items(typ["arrayBounds"])) == 0 {
-			id := a.matches(a.relations, parts)
-			if len(id) == 1 {
-				rows = id
+		if a.r.ArgRelations != nil {
+			if i < len(a.r.ArgRelations) && a.r.ArgRelations[i] != "" {
+				rows = []string{a.r.ArgRelations[i]}
+			}
+		} else {
+			typ := child(p, "argType")
+			if parts := names(typ["names"]); len(parts) > 0 && len(items(typ["arrayBounds"])) == 0 {
+				if ids := a.matches(a.relations, parts); len(ids) == 1 {
+					rows = ids
+				}
+			}
+		}
+		var oid string
+		if a.parameterTypes != nil && i < len(a.r.ArgTypes) {
+			oid = a.r.ArgTypes[i]
+			if relation := a.typeShape(oid).Relation; relation != "" {
+				rows = []string{relation}
 			}
 		}
 		if name := str(p, "name"); name != "" {
 			a.variables.bind(a.r.Name, name, rows)
+			a.bindParameterType(name, oid)
 		}
 		mode := str(p, "mode")
 		// PL/pgSQL numbers every declared parameter, including output variables.
@@ -81,25 +111,59 @@ func (a *analyzer) bindParameters(f node) {
 			continue
 		}
 		count++
-		a.variables.bind(a.r.Name, fmt.Sprintf("$%d", count), rows)
+		name := fmt.Sprintf("$%d", count)
+		a.variables.bind(a.r.Name, name, rows)
+		a.bindParameterType(name, oid)
+	}
+}
+
+func (a *analyzer) bindParameterType(name, oid string) {
+	if oid != "" {
+		a.parameterTypes[variableName{name: name}] = oid
+		a.parameterTypes[variableName{label: a.r.Name, name: name}] = oid
 	}
 }
 
 type plDeclaration struct {
-	name, alias string
+	name, label string
+	alias       variableName
 	datum       node
 	rowtype     *rowtypeDecl
+	rowRelation string
+	initializer [2]int
+	record      bool
 }
 
 type plWalker struct {
 	*analyzer
 	// The JSON omits block.initvarnos. Match declarations to their BEGIN
 	// and consume blocks in source order, including blocks sharing a line.
-	blocks map[int][][]*plDeclaration
-	datums []any
+	blocks            map[int][][]*plDeclaration
+	datums            []any
+	triggerRows       map[variableName]string
+	bodyOffset, depth int
 }
 
-var plToken = regexp.MustCompile(ident + `|\$\d+|<<|>>|\S`)
+func (w *plWalker) bind(label, name string, rows []string, triggerRow string) {
+	w.variables.bind(label, name, rows)
+	for _, key := range []variableName{{name: name}, {label: label, name: name}} {
+		if triggerRow != "" {
+			if w.triggerRows == nil {
+				w.triggerRows = map[variableName]string{}
+			}
+			w.triggerRows[key] = triggerRow
+		} else {
+			delete(w.triggerRows, key)
+		}
+	}
+}
+
+const plIdentifier = quotedIdent + `|` + scanIdentStart + `(?:` + scanIdentContinue + `|\$)*`
+
+var (
+	plToken     = regexp.MustCompile(plIdentifier + `|\$\d+|<<|>>|\S`)
+	plTypeIdent = regexp.MustCompile(`^(?:` + plIdentifier + `)$`)
+)
 
 type datumKey struct {
 	name string
@@ -117,18 +181,26 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 	}
 	var declarations []*plDeclaration
 	declaring := false
-	line, previous, directive := 1, 0, 0
+	line, previous := 1, 0
+	directive := false
 	start := true
 	command := ""
+	label := ""
 	sqlCases := 0
 	for i, t := range tokens {
-		line += strings.Count(masked[previous:t[0]], "\n")
+		gap := masked[previous:t[0]]
+		// The PL parser counts LF for datum and block lines. A directive
+		// also ends at a bare CR, without advancing that line number.
+		line += strings.Count(gap, "\n")
+		if directive && strings.ContainsAny(gap, "\r\n") {
+			directive = false
+		}
 		previous = t[0]
 		token := asciiLower(word(i))
 		if token == "#" && start {
-			directive = line
+			directive = true
 		}
-		if directive == line {
+		if directive {
 			continue
 		}
 		atStart := start
@@ -163,7 +235,19 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 		if !atStart {
 			continue
 		}
+		if !declaring {
+			switch token {
+			case "for", "while", "foreach", "loop":
+				label = ""
+			case "perform", "call":
+				w.plCallSites[line] = append(w.plCallSites[line], t[0])
+			}
+		}
 		switch token {
+		case "<<":
+			if word(i+2) == ">>" {
+				label = workerIdentifier(word(i + 1))
+			}
 		case "exception":
 			// The parser creates both handler datums at EXCEPTION, in
 			// declaration order, but omits their numbers from the block JSON.
@@ -176,7 +260,7 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 			// declaration order even if another block reuses its name and line.
 			for j := i + 2; j < len(tokens) && word(j) != ";" && !strings.EqualFold(word(j), "loop"); j++ {
 				if word(j) == "." && word(j+1) == "." && tokens[j][1] == tokens[j+1][0] {
-					key := datumKey{folded(word(i + 1)), line + strings.Count(masked[t[0]:tokens[i+1][0]], "\n")}
+					key := datumKey{workerIdentifier(word(i + 1)), line + strings.Count(masked[t[0]:tokens[i+1][0]], "\n")}
 					byName[key] = append(byName[key], &plDeclaration{})
 					break
 				}
@@ -187,15 +271,20 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 			w.blocks[line] = append(w.blocks[line], declarations)
 			declarations = nil
 			declaring = false
+			label = ""
 		default:
 			if !declaring || (word(i-1) != ";" && !strings.EqualFold(word(i-1), "declare")) {
 				continue
 			}
-			d := &plDeclaration{name: folded(word(i))}
+			d := &plDeclaration{name: workerIdentifier(word(i)), label: label}
 			if strings.EqualFold(word(i+1), "alias") && strings.EqualFold(word(i+2), "for") {
-				d.alias = folded(word(i + 3))
+				d.alias.name = workerIdentifier(word(i + 3))
+				if word(i+4) == "." {
+					d.alias.label, d.alias.name = d.alias.name, workerIdentifier(word(i+5))
+				}
 			} else {
 				d.rowtype = declaredRowtype(tokens, word, i+1)
+				d.initializer = recordInitializer(tokens, word, i+1)
 				key := datumKey{d.name, line}
 				byName[key] = append(byName[key], d)
 			}
@@ -205,9 +294,47 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 	return byName
 }
 
+// The parser worker omits defaults on RECORD datums. Keep the original value
+// range from the matching declaration, where literals and comments are masked.
+func recordInitializer(tokens [][]int, word func(int) string, i int) [2]int {
+	if strings.EqualFold(word(i), "constant") {
+		i++
+	}
+	if workerIdentifier(word(i)) == "pg_catalog" && word(i+1) == "." {
+		i += 2
+	}
+	if workerIdentifier(word(i)) != "record" {
+		return [2]int{}
+	}
+	i++
+	if strings.EqualFold(word(i), "not") && strings.EqualFold(word(i+1), "null") {
+		i += 2
+	}
+	start := 0
+	switch {
+	case word(i) == "=" || strings.EqualFold(word(i), "default"):
+		start = tokens[i][1]
+	case word(i) == ":" && word(i+1) == "=" && tokens[i][1] == tokens[i+1][0]:
+		i++
+		start = tokens[i][1]
+	default:
+		return [2]int{}
+	}
+	for i++; i < len(tokens); i++ {
+		if word(i) == ";" {
+			return [2]int{start, tokens[i][0]}
+		}
+	}
+	return [2]int{}
+}
+
 func (w *plWalker) localVariables(f node, masked string, byName map[datumKey][]*plDeclaration) {
 	a := w.analyzer
 	a.conflict = "error"
+	switch setting := asciiLower(a.r.VariableConflict); setting {
+	case "use_variable", "use_column":
+		a.conflict = setting
+	}
 	if m := conflictDirective.FindStringSubmatch(masked); m != nil {
 		a.conflict = strings.ToLower(m[1])
 	}
@@ -227,9 +354,10 @@ func (w *plWalker) localVariables(f node, masked string, byName map[datumKey][]*
 		if scoped[i] {
 			continue
 		}
-		v := child(d, "PLpgSQL_var")
-		if v == nil {
-			v = child(d, "PLpgSQL_rec")
+		v := child(d, "PLpgSQL_rec")
+		record := v != nil
+		if !record {
+			v = child(d, "PLpgSQL_var")
 		}
 		if v == nil {
 			continue
@@ -241,15 +369,16 @@ func (w *plWalker) localVariables(f node, masked string, byName map[datumKey][]*
 			continue
 		}
 		if len(a.triggerRels) > 0 && line == 0 && (i == num(f, "new_varno") || i == num(f, "old_varno")) {
-			a.variables.bind(a.r.Name, name, a.triggerRels)
+			w.bind(a.r.Name, name, a.triggerRels, name)
 			continue
 		}
 		key := datumKey{name, line}
 		if group := byName[key]; len(group) > 0 {
 			group[0].datum = v
+			group[0].record = record
 			byName[key] = group[1:]
 		} else {
-			a.variables.bind("", name, a.declarationRows(v))
+			w.bind("", name, a.declarationRows(v), "")
 			w.fragments(v, false)
 		}
 	}
@@ -280,6 +409,20 @@ func (a *analyzer) declarationRows(v node) []string {
 	}
 	return nil
 }
+
+func (a *analyzer) localDeclarationRows(d *plDeclaration) []string {
+	if d.rowtype == nil {
+		return a.declarationRows(d.datum)
+	}
+	id := d.rowRelation
+	if id == "" {
+		id = a.declaredRowRelation(d.rowtype)
+	}
+	if id != "" {
+		return []string{id}
+	}
+	return nil
+}
 func (a *analyzer) analyze() error {
 	a.parameters()
 	if a.r.Language == "sql" {
@@ -296,17 +439,11 @@ func (a *analyzer) analyze() error {
 	}
 	masked := maskSQL(a.r.Body)
 	a.plCallSites = make(map[int][]int)
-	line, previous := 1, 0
-	for _, span := range callIdentifier.FindAllStringIndex(masked, -1) {
-		token := masked[span[0]:span[1]]
-		if !strings.EqualFold(token, "perform") && !strings.EqualFold(token, "call") {
-			continue
-		}
-		line += strings.Count(masked[previous:span[0]], "\n")
-		a.plCallSites[line] = append(a.plCallSites[line], span[0])
-		previous = span[0]
+	bodyOffset := strings.Index(a.r.Definition, a.r.Body)
+	if bodyOffset != strings.LastIndex(a.r.Definition, a.r.Body) {
+		bodyOffset = -1
 	}
-	w := &plWalker{analyzer: a, blocks: map[int][][]*plDeclaration{}}
+	w := &plWalker{analyzer: a, blocks: map[int][][]*plDeclaration{}, bodyOffset: bodyOffset}
 	byName := w.declarations(masked)
 	tree, err := a.p.parse(a.r.Definition, true)
 	var recovered map[*plDeclaration]string
@@ -334,28 +471,57 @@ func (a *analyzer) analyze() error {
 }
 
 func (a *plWalker) triggerWrites(f node) {
-	datums := items(f["datums"])
+	newVar, oldVar := num(f, "new_varno"), num(f, "old_varno")
+	write := func(target node, key string) {
+		if no, ok := target[key].(float64); ok {
+			a.triggerDatumWrite(int(no), newVar, oldVar)
+		}
+	}
+	writeTarget := func(target node) {
+		write(child(target, "PLpgSQL_rec"), "dno")
+		for _, field := range items(child(target, "PLpgSQL_row")["fields"]) {
+			write(obj(field), "varno")
+		}
+	}
 	visitDMLTree(f["action"], func(n node) {
-		stmt := child(n, "PLpgSQL_stmt_assign")
-		if stmt == nil {
-			return
+		for kind, value := range n {
+			stmt := obj(value)
+			switch kind {
+			case "PLpgSQL_stmt_assign", "PLpgSQL_stmt_foreach_a":
+				write(stmt, "varno")
+			case "PLpgSQL_stmt_execsql", "PLpgSQL_stmt_dynexecute", "PLpgSQL_stmt_fetch":
+				writeTarget(child(stmt, "target"))
+			case "PLpgSQL_stmt_fors", "PLpgSQL_stmt_dynfors":
+				writeTarget(child(stmt, "var"))
+			case "PLpgSQL_stmt_getdiag":
+				for _, item := range items(stmt["diag_items"]) {
+					write(child(item, "PLpgSQL_diag_item"), "target")
+				}
+			}
 		}
-		field := child(datums[num(stmt, "varno")], "PLpgSQL_recfield")
-		if field == nil {
-			return
-		}
-		parent := num(field, "recparentno")
-		if parent != num(f, "new_varno") && parent != num(f, "old_varno") {
-			return
-		}
-		a.triggerFieldWrite(str(field, "fieldname"))
 	})
-	block := child(f, "action", "PLpgSQL_stmt_block")
-	groups := a.blocks[num(block, "lineno")]
-	if len(groups) == 0 {
+}
+
+func (a *plWalker) triggerDatumWrite(target, newVar, oldVar int) {
+	if target == newVar {
+		a.triggerRowWrite()
 		return
 	}
-	a.returnedTriggerCopy(datums, groups[0], items(block["body"]))
+	if field := child(a.datums[target], "PLpgSQL_recfield"); field != nil {
+		parent := num(field, "recparentno")
+		if parent == newVar || parent == oldVar {
+			a.triggerFieldWrite(str(field, "fieldname"))
+		}
+	}
+}
+
+func (a *analyzer) triggerRowWrite() {
+	// Replacing NEW can change any column of the returned row.
+	for _, rel := range a.triggerRels {
+		for _, column := range a.cols[rel] {
+			a.addEdge("modifies", column.ID, "fallback")
+		}
+	}
 }
 
 func (a *analyzer) triggerFieldWrite(name string) {
@@ -374,14 +540,14 @@ var recordCopy = regexp.MustCompile(`^\s*(` + ident + `)\s*:?=\s*(` + ident + `)
 // A before-row trigger can return a modified local copy. Track a straight
 // line of assignments in its outer block. Another statement can overwrite
 // the record (including through INTO) or transfer control.
-func (a *analyzer) returnedTriggerCopy(datums []any, declarations []*plDeclaration, body []any) {
+func (a *plWalker) returnedTriggerCopy(body []any, initialCopies map[int]bool) {
 	copyNo := -1
 	var fields []string
 	for _, v := range body {
 		if ret := child(v, "PLpgSQL_stmt_return"); ret != nil {
 			if copyNo >= 0 {
 				expr := strings.TrimSpace(str(child(ret, "expr", "PLpgSQL_expr"), "query"))
-				if fallbackIdentifier.MatchString(expr) && folded(expr) == str(child(datums[copyNo], "PLpgSQL_rec"), "refname") {
+				if plTypeIdent.MatchString(expr) && workerIdentifier(expr) == str(child(a.datums[copyNo], "PLpgSQL_rec"), "refname") {
 					for _, field := range fields {
 						a.triggerFieldWrite(field)
 					}
@@ -392,27 +558,31 @@ func (a *analyzer) returnedTriggerCopy(datums []any, declarations []*plDeclarati
 		stmt := child(v, "PLpgSQL_stmt_assign")
 		if stmt != nil {
 			target := num(stmt, "varno")
-			field := child(datums[target], "PLpgSQL_recfield")
-			if field != nil && num(field, "recparentno") == copyNo {
-				fields = append(fields, str(field, "fieldname"))
-				continue
+			if field := child(a.datums[target], "PLpgSQL_recfield"); field != nil {
+				parent := num(field, "recparentno")
+				if parent == copyNo || initialCopies[parent] {
+					initialCopies = nil
+					copyNo = parent
+					fields = append(fields, str(field, "fieldname"))
+					continue
+				}
 			}
 		}
 		copyNo, fields = -1, nil
+		initialCopies = nil
 		if stmt == nil {
 			continue
 		}
 		target := num(stmt, "varno")
-		rec := child(datums[target], "PLpgSQL_rec")
+		rec := child(a.datums[target], "PLpgSQL_rec")
 		if rec == nil || num(rec, "lineno") == 0 {
 			continue
 		}
 		m := recordCopy.FindStringSubmatch(maskSQL(str(child(stmt, "expr", "PLpgSQL_expr"), "query")))
-		if m == nil || folded(m[1]) != str(rec, "refname") {
+		if m == nil || workerIdentifier(m[1]) != str(rec, "refname") {
 			continue
 		}
-		source := folded(m[2])
-		if (source == "new" || source == "old") && !slices.ContainsFunc(declarations, func(d *plDeclaration) bool { return d.name == source }) {
+		if a.triggerRows[variableName{name: workerIdentifier(m[2])}] != "" {
 			copyNo = target
 		}
 	}
@@ -445,7 +615,7 @@ func (a *plWalker) fragments(v any, dynamic bool) {
 			return
 		}
 		if e := child(n, "PLpgSQL_expr"); e != nil {
-			a.fragment(str(e, "query"), num(e, "parseMode"), dynamic, 0, "")
+			a.fragment(str(e, "query"), num(e, "parseMode"), dynamic, 0, "", -1)
 			return
 		}
 		for _, k := range slices.Sorted(maps.Keys(n)) {
@@ -456,18 +626,21 @@ func (a *plWalker) fragments(v any, dynamic bool) {
 					a.fragments(stmt[key], false)
 				}
 				outer := a.variables
+				outerTriggerRows := a.triggerRows
 				a.variables = maps.Clone(outer)
+				a.triggerRows = maps.Clone(outerTriggerRows)
 				v := child(stmt, "var", "PLpgSQL_var")
 				if k == "PLpgSQL_stmt_forc" {
 					v = child(stmt, "var", "PLpgSQL_rec")
 				}
-				a.variables.bind(str(stmt, "label"), str(v, "refname"), nil)
+				a.bind(str(stmt, "label"), str(v, "refname"), nil, "")
 				a.fragments(stmt["body"], false)
 				a.variables = outer
+				a.triggerRows = outerTriggerRows
 			case "PLpgSQL_stmt_perform", "PLpgSQL_stmt_call":
 				stmt := obj(n[k])
 				expr := child(stmt, "expr", "PLpgSQL_expr")
-				a.fragment(str(expr, "query"), num(expr, "parseMode"), false, num(stmt, "lineno"), strings.TrimPrefix(k, "PLpgSQL_stmt_"))
+				a.fragment(str(expr, "query"), num(expr, "parseMode"), false, num(stmt, "lineno"), strings.TrimPrefix(k, "PLpgSQL_stmt_"), -1)
 			case "PLpgSQL_stmt_dynexecute", "PLpgSQL_stmt_dynfors":
 				stmt := obj(n[k])
 				for _, key := range slices.Sorted(maps.Keys(stmt)) {
@@ -483,45 +656,75 @@ func (a *plWalker) fragments(v any, dynamic bool) {
 func (a *plWalker) block(block node) {
 	line := num(block, "lineno")
 	outer := a.variables
+	outerTriggerRows := a.triggerRows
+	var initialCopies map[int]bool
 	if groups := a.blocks[line]; len(groups) > 0 {
 		a.blocks[line] = groups[1:]
 		if len(groups[0]) > 0 {
 			a.variables = maps.Clone(outer)
+			a.triggerRows = maps.Clone(outerTriggerRows)
 		}
 		for _, d := range groups[0] {
-			if d.alias != "" {
-				if rows, ok := a.variables[variableName{name: d.alias}]; ok {
-					a.variables.bind(str(block, "label"), d.name, rows)
+			if d.alias.name != "" {
+				if rows, ok := a.variables[d.alias]; ok {
+					a.bind(str(block, "label"), d.name, rows, a.triggerRows[d.alias])
 				}
 			} else if d.datum != nil {
 				blockVars := a.variables
+				blockTriggerRows := a.triggerRows
 				if fields := a.cursorFields(d.datum); len(fields) > 0 {
 					a.variables = maps.Clone(blockVars)
+					a.triggerRows = maps.Clone(blockTriggerRows)
 					for _, field := range fields {
-						a.variables.bind("", str(obj(field), "name"), nil)
+						a.bind("", str(obj(field), "name"), nil, "")
 					}
 				}
 				a.fragments(d.datum, false)
+				if d.record {
+					initializer := str(child(d.datum, "default_val", "PLpgSQL_expr"), "query")
+					if start, end := d.initializer[0], d.initializer[1]; initializer == "" && end > start {
+						initializer = a.r.Body[start:end]
+						offset := -1
+						if a.bodyOffset >= 0 {
+							offset = a.bodyOffset + start
+						}
+						a.fragment(initializer, 2, false, 0, "", offset)
+					}
+					ref := strings.TrimSpace(maskSQL(initializer))
+					if a.depth == 0 && len(a.triggerRows) > 0 && plTypeIdent.MatchString(ref) && a.triggerRows[variableName{name: workerIdentifier(ref)}] != "" {
+						if initialCopies == nil {
+							initialCopies = map[int]bool{}
+						}
+						initialCopies[num(d.datum, "dno")] = true
+					}
+				}
 				a.variables = blockVars
-				a.variables.bind(str(block, "label"), d.name, a.declarationRows(d.datum))
+				a.triggerRows = blockTriggerRows
+				a.bind(str(block, "label"), d.name, a.localDeclarationRows(d), "")
 			}
 		}
 	}
+	if a.depth == 0 && len(a.triggerRels) > 0 {
+		a.returnedTriggerCopy(items(block["body"]), initialCopies)
+	}
+	a.depth++
 	a.fragments(block["body"], false)
 	if exceptions := block["exceptions"]; exceptions != nil {
 		a.variables = maps.Clone(a.variables)
-		a.variables.bind("", "sqlstate", nil)
-		a.variables.bind("", "sqlerrm", nil)
+		a.triggerRows = maps.Clone(a.triggerRows)
+		a.bind("", "sqlstate", nil, "")
+		a.bind("", "sqlerrm", nil, "")
 		a.fragments(exceptions, false)
 	}
+	a.depth--
 	a.variables = outer
+	a.triggerRows = outerTriggerRows
 }
 
 // The PL parser rewrites PERFORM to SELECT and gives statements line numbers.
 // Match their actual argument text on that line, consuming each occurrence
 // once so repeated calls on the same line can be distinguished.
-func (a *analyzer) callStatementSource(sql string, line int, command string) {
-	const sqlWhitespace = " \t\n\r\f\v"
+func (a *plWalker) callStatementSource(sql string, line int, command string) {
 	prefix := len(command)
 	if command == "perform" {
 		prefix = len("SELECT")
@@ -530,8 +733,7 @@ func (a *analyzer) callStatementSource(sql string, line int, command string) {
 		return
 	}
 	tail := strings.TrimLeft(sql[prefix:], sqlWhitespace)
-	bodyStart := strings.Index(a.r.Definition, a.r.Body)
-	if tail == "" || bodyStart < 0 || bodyStart != strings.LastIndex(a.r.Definition, a.r.Body) {
+	if tail == "" || a.bodyOffset < 0 {
 		return
 	}
 	for i, start := range a.plCallSites[line] {
@@ -541,18 +743,18 @@ func (a *analyzer) callStatementSource(sql string, line int, command string) {
 		}
 		args := strings.TrimLeft(body[len(command):], sqlWhitespace)
 		after, match := strings.CutPrefix(args, tail)
-		if !match || !strings.HasPrefix(strings.TrimLeft(after, sqlWhitespace), ";") {
+		if !match || !strings.HasPrefix(trimSQLTrivia(after), ";") {
 			continue
 		}
 		a.sql = tail
 		a.delta = -(len(sql) - len(tail))
-		a.offset = bodyStart + start + len(body) - len(args)
+		a.offset = a.bodyOffset + start + len(body) - len(args)
 		a.plCallSites[line] = slices.Delete(a.plCallSites[line], i, i+1)
 		return
 	}
 }
 
-func (a *analyzer) fragment(sql string, mode int, dynamic bool, line int, command string) {
+func (a *plWalker) fragment(sql string, mode int, dynamic bool, line int, command string, offset int) {
 	if mode >= 3 {
 		if err := a.assignment(sql); err != nil {
 			a.diagnostic("missing", "PL/pgSQL expression", clip(sql, 240), nil)
@@ -567,9 +769,19 @@ func (a *analyzer) fragment(sql string, mode int, dynamic bool, line int, comman
 	}
 	tree, err := a.p.parse(input, false)
 	if err == nil {
-		a.source(sql, delta, true)
+		a.source(sql, delta, command != "perform")
+		if offset >= 0 {
+			a.offset = offset
+		}
 		if command != "" {
 			a.callStatementSource(sql, line, command)
+		}
+		stmts := statements(tree)
+		if command == "call" && len(stmts) == 1 {
+			if f := child(stmts[0], "stmt", "CallStmt", "funccall"); f != nil {
+				a.call(f)
+				return
+			}
 		}
 		a.query(tree)
 		if !dynamic || a.literalCommand(tree, sql) {

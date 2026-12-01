@@ -49,6 +49,54 @@ func TestCallSiteOccurrences(t *testing.T) {
 	}
 }
 
+func TestMultiAssignmentEvidenceSites(t *testing.T) {
+	const sql = `UPDATE public.orders SET (total, customer_id) = (SELECT public.f(id), id FROM public.customers),
+		(amounts[id], "Display Name") = (SELECT public.f(id), name FROM public.customers);`
+	for _, mode := range []string{"string body", "catalog body"} {
+		t.Run(mode, func(t *testing.T) {
+			s := scopeCatalog()
+			s.Objects = append(s.Objects, snapshot.Object{ID: "f", Schema: "public", Kind: "function"})
+			s.Columns = append(s.Columns, snapshot.Column{ID: "orders.amounts", ObjectID: "orders", Name: "amounts", Position: 5})
+			caller := snapshot.Routine{ID: "caller", Schema: "public", Language: "sql", Body: sql, Definition: sql}
+			if mode == "catalog body" {
+				caller.HasSQLBody = true
+				caller.Definition = "CREATE FUNCTION caller() RETURNS void LANGUAGE sql BEGIN ATOMIC " + sql + " END"
+				s.Relationships = append(s.Relationships, snapshot.Relationship{ID: "calls|caller|f", Source: "caller", Target: "f", Kind: "calls", Provenance: "catalog"})
+				for _, col := range []string{"orders.total", "orders.customer_id", "orders.amounts", "orders.Display Name", "orders.id", "customers.id", "customers.name"} {
+					s.Relationships = append(s.Relationships, snapshot.Relationship{ID: "depends-on|caller|" + col, Source: "caller", Target: col, Kind: "depends-on", Provenance: "catalog"})
+				}
+			}
+			callee := snapshot.Routine{ID: "f", Schema: "public", Name: "f"}
+			if err := Analyze(t.Context(), s, []snapshot.Routine{caller, callee}); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string][]int{
+				"calls|caller|f":                     {strings.Index(caller.Definition, "public.f(id)"), strings.LastIndex(caller.Definition, "public.f(id)")},
+				"updates|caller|orders.total":        {strings.Index(caller.Definition, "total,")},
+				"updates|caller|orders.customer_id":  {strings.Index(caller.Definition, "customer_id)")},
+				"updates|caller|orders.amounts":      {strings.Index(caller.Definition, "amounts[")},
+				"updates|caller|orders.Display Name": {strings.Index(caller.Definition, `"Display Name"`)},
+			}
+			if !caller.HasSQLBody {
+				want["reads|caller|customers.id"] = []int{
+					strings.Index(caller.Definition, "id), id"), strings.Index(caller.Definition, "id FROM"), strings.Index(caller.Definition, "id), name"),
+				}
+				want["reads|caller|customers.name"] = []int{strings.Index(caller.Definition, "name FROM")}
+				want["reads|caller|orders.id"] = []int{strings.Index(caller.Definition, "id]")}
+			}
+			got := map[string][]int{}
+			for _, e := range s.Evidence {
+				if e.Start != nil {
+					got[e.RelationshipID] = append(got[e.RelationshipID], *e.Start)
+				}
+			}
+			if !maps.EqualFunc(got, want, slices.Equal) {
+				t.Fatalf("evidence sites = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestRepeatedPLCallLocations(t *testing.T) {
 	body := "\nBEGIN\n  /* PERFORM public.f(); */ PERFORM public.f(); PERFORM public.f();\n  CALL public.p();\n  CALL public.p();\nEND"
 	def := "CREATE PROCEDURE public.caller() LANGUAGE plpgsql AS $$" + body + "$$"
@@ -73,6 +121,30 @@ func TestRepeatedPLCallLocations(t *testing.T) {
 			t.Fatalf("occurrence %d: %+v", i, e)
 		}
 		lastEnd = *e.End
+	}
+}
+
+func TestCallSpanLexicalTrivia(t *testing.T) {
+	const sql = `SELECT '🍒', public /* qualification */ . "call label" /* call */ (41),
+public.U&"call!0020label" UESCAPE '!' (41), public."call label"(41)`
+	s := snapshot.Snapshot{Objects: []snapshot.Object{{ID: "f", Schema: "public", Kind: "function"}}}
+	routines := []snapshot.Routine{
+		{ID: "f", Schema: "public", Name: "call label"},
+		{ID: "caller", Schema: "public", Language: "sql", Body: sql, Definition: sql},
+	}
+	if err := Analyze(t.Context(), &s, routines); err != nil {
+		t.Fatal(err)
+	}
+	chars := utf16.Encode([]rune(sql))
+	var got []string
+	for _, e := range s.Evidence {
+		if e.RelationshipID == "calls|caller|f" && e.Start != nil && e.End != nil {
+			got = append(got, string(utf16.Decode(chars[*e.Start:*e.End])))
+		}
+	}
+	want := []string{`public /* qualification */ . "call label"`, `public.U&"call!0020label" UESCAPE '!'`, `public."call label"`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("call spans = %q, want %q", got, want)
 	}
 }
 

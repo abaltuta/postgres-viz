@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"regexp"
@@ -108,34 +109,111 @@ func unicodeIdentifier(text string) (string, int) {
 	return target.Val.GetAConst().GetSval().GetSval(), int(end)
 }
 
+// PostgreSQL's default NAMEDATALEN is 64 including the trailing NUL.
+const defaultIdentifierLimit = 63
+
 func clipIdentifier(name string) string {
-	// PostgreSQL's default NAMEDATALEN is 64 including the trailing NUL.
-	const limit = 63
-	if len(name) <= limit {
+	if len(name) <= defaultIdentifierLimit {
 		return name
 	}
-	end := limit
+	end := defaultIdentifierLimit
 	for !utf8.RuneStart(name[end]) {
 		end--
 	}
 	return name[:end]
 }
 
-func (s *Snapshot) referenceRelation(schema, table string) (string, string) {
-	// A snapshot can come from a server compiled with a longer identifier limit.
-	clippedSchema := clipIdentifier(schema)
-	if schema != clippedSchema && !slices.ContainsFunc(s.Objects, func(o Object) bool {
-		return o.Schema == schema
-	}) {
-		schema = clippedSchema
+func (s *Snapshot) hasLongPhysicalIdentifier() bool {
+	if len(s.Database) > defaultIdentifierLimit {
+		return true
 	}
-	clippedTable := clipIdentifier(table)
-	if table != clippedTable && !slices.ContainsFunc(s.Objects, func(o Object) bool {
-		return o.Schema == schema && o.Name == table && slices.Contains([]string{"table", "foreign", "view", "matview"}, o.Kind)
-	}) {
-		table = clippedTable
+	for _, o := range s.Objects {
+		if len(o.Schema) > defaultIdentifierLimit {
+			return true
+		}
+		name := o.Name
+		if o.Kind == "function" || o.Kind == "procedure" {
+			start := routineSignatureStart(name)
+			if len(name[start:]) > defaultIdentifierLimit && hasLongTypeIdentifier(name[start:], true) {
+				return true
+			}
+			name = name[:start]
+		}
+		if len(name) > defaultIdentifierLimit {
+			return true
+		}
 	}
-	return schema, table
+	return slices.ContainsFunc(s.Columns, func(c Column) bool {
+		return len(c.Name) > defaultIdentifierLimit ||
+			len(c.Type) > defaultIdentifierLimit && hasLongTypeIdentifier(c.Type, false)
+	})
+}
+
+func hasLongTypeIdentifier(spelling string, signature bool) bool {
+	sql := "SELECT CAST(NULL AS " + spelling + ")"
+	if signature {
+		sql = "CREATE FUNCTION f" + spelling + " RETURNS integer LANGUAGE sql AS 'SELECT 1'"
+	}
+	tree, err := pgquery.Parse(sql)
+	if err != nil || len(tree.Stmts) != 1 {
+		return false
+	}
+	stmt := tree.Stmts[0].Stmt
+	var names []*pg.TypeName
+	if signature {
+		for _, arg := range stmt.GetCreateFunctionStmt().GetParameters() {
+			names = append(names, arg.GetFunctionParameter().GetArgType())
+		}
+	} else if targets := stmt.GetSelectStmt().GetTargetList(); len(targets) == 1 {
+		names = append(names, targets[0].GetResTarget().GetVal().GetTypeCast().GetTypeName())
+	}
+	if len(names) == 0 {
+		return false
+	}
+	scan, err := pgquery.Scan(sql)
+	if err != nil {
+		return false
+	}
+	// Use the parse tree for each type's position and the original token bytes
+	// for length. Parsed names have already been truncated by the default lexer.
+	tokens := scan.Tokens
+	for _, name := range names {
+		if name == nil || name.PctType {
+			continue
+		}
+		i, found := slices.BinarySearchFunc(tokens, name.Location, func(token *pg.ScanToken, location int32) int {
+			return cmp.Compare(token.Start, location)
+		})
+		for found && i < len(tokens) {
+			token := tokens[i]
+			raw := sql[token.Start:token.End]
+			i++
+			switch token.Token {
+			case pg.Token_IDENT:
+				if len(raw) > defaultIdentifierLimit {
+					if raw[0] == '"' {
+						raw = strings.ReplaceAll(raw[1:len(raw)-1], `""`, `"`)
+					}
+					if len(raw) > defaultIdentifierLimit {
+						return true
+					}
+				}
+			case pg.Token_UIDENT:
+				decoded, end := unicodeIdentifier(sql[token.Start:])
+				if len(decoded) > defaultIdentifierLimit {
+					return true
+				}
+				for i < len(tokens) && int(tokens[i].Start-token.Start) < end {
+					i++
+				}
+			}
+			if i >= len(tokens) || sql[tokens[i].Start:tokens[i].End] != "." {
+				break
+			}
+			i++
+		}
+	}
+	return false
 }
 
 type ReferenceEvidence struct {
@@ -167,27 +245,35 @@ func referenceIdentifier(name string) string {
 }
 
 func routineReferenceName(name string) string {
+	start := routineSignatureStart(name)
+	return referenceIdentifier(name[:start]) + name[start:]
+}
+
+func routineSignatureStart(name string) int {
 	// Snapshots store the raw name followed by SQL-formatted identity arguments.
 	// Walk back from the closing parenthesis because the raw name can contain any character.
 	if !strings.HasSuffix(name, ")") {
-		return referenceIdentifier(name)
+		return len(name)
 	}
 	depth := 1
-	quoted := false
+	var quote byte
 	for i := len(name) - 2; i >= 0; i-- {
 		switch {
-		case name[i] == '"':
-			quoted = !quoted
-		case !quoted && name[i] == ')':
+		case name[i] == quote:
+			quote = 0
+		case quote != 0:
+		case name[i] == '"' || name[i] == '\'':
+			quote = name[i]
+		case name[i] == ')':
 			depth++
-		case !quoted && name[i] == '(':
+		case name[i] == '(':
 			depth--
 			if depth == 0 {
-				return referenceIdentifier(name[:i]) + name[i:]
+				return i
 			}
 		}
 	}
-	return referenceIdentifier(name)
+	return len(name)
 }
 
 type ReferenceQuery struct {
@@ -280,17 +366,17 @@ func (s *Snapshot) QueryReferences(q ReferenceQuery) (References, error) {
 		}
 	}
 	columnOwners := make(map[string]string, len(s.Columns))
-	var schema, table, column, clippedColumn string
+	var schema, table, column string
 	if columnNames != nil {
-		schema, table = s.referenceRelation(columnNames[0], columnNames[1])
-		column = columnNames[2]
-		clippedColumn = clipIdentifier(column)
+		schema, table, column = columnNames[0], columnNames[1], columnNames[2]
+		if slices.ContainsFunc(columnNames, func(name string) bool { return len(name) > defaultIdentifierLimit }) && !s.hasLongPhysicalIdentifier() {
+			schema, table, column = clipIdentifier(schema), clipIdentifier(table), clipIdentifier(column)
+		}
 	}
 	for _, c := range s.Columns {
 		columnOwners[c.ID] = c.ObjectID
 		owner := owners[c.ObjectID]
-		if columnNames != nil && owner.Schema == schema && owner.Name == table &&
-			(c.Name == column || c.Name == clippedColumn && result.Column.Name != column) {
+		if columnNames != nil && owner.Schema == schema && owner.Name == table && c.Name == column {
 			endpoint, result.Column = c.ID, c
 		}
 	}

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isIPv6 } from "node:net";
 
 const STATE_KEY = "postgresViz.connectionProfiles";
 
@@ -37,8 +38,8 @@ export class ConnectionProfileStore {
     private readonly workspaceState: WorkspaceStateLike,
     private readonly secrets: SecretStorageLike,
     private readonly workspaceId: string,
-    private readonly legacySecretKey: string,
-    private readonly previousWorkspaceIds: string[] = [],
+    private readonly legacySecretKey: string | undefined,
+    private readonly previousWorkspaceIds: () => string[] = () => [],
   ) {}
 
   list(): ConnectionProfile[] {
@@ -103,8 +104,9 @@ export class ConnectionProfileStore {
 
   async migrateLegacy(defaultName = "Default"): Promise<void> {
     return this.enqueueMutation(async () => {
+      const previousWorkspaceIds = this.previousWorkspaceIds();
       for (const { id } of this.state().profiles) {
-        for (const folder of this.previousWorkspaceIds) {
+        for (const folder of previousWorkspaceIds) {
           const oldKey = this.secretKey(id, folder);
           const connection = await this.secrets.get(oldKey);
           if (connection === undefined) continue;
@@ -114,13 +116,35 @@ export class ConnectionProfileStore {
           await this.secrets.delete(oldKey);
         }
       }
+      if (!this.legacySecretKey) return;
       // A saved empty list means the user has forgotten their profiles.
-      const saved = this.workspaceState.get<Partial<ProfileState>>(STATE_KEY);
       const legacy = await this.secrets.get(this.legacySecretKey);
       if (!legacy) return;
-      if (!Array.isArray(saved?.profiles)) await this.saveNow(defaultName, legacy);
+      if (!this.hasSavedProfiles()) await this.saveNow(defaultName, legacy);
       await this.secrets.delete(this.legacySecretKey);
     });
+  }
+
+  async legacyFolders(folderIds: string[]): Promise<string[]> {
+    if (this.hasSavedProfiles()) return [];
+    const available = await Promise.all(
+      folderIds.map(async (id) => ((await this.secrets.get(legacyConnectionKey(id))) ? id : "")),
+    );
+    return available.filter(Boolean);
+  }
+
+  async copyLegacyConnection(folderId: string): Promise<ActiveConnection | undefined> {
+    return this.enqueueMutation(async () => {
+      if (this.hasSavedProfiles()) return this.activeConnection();
+      const conn = await this.secrets.get(legacyConnectionKey(folderId));
+      if (!conn) return undefined;
+      const profile = await this.saveNow("Default", conn);
+      return { profile, conn };
+    });
+  }
+
+  private hasSavedProfiles(): boolean {
+    return Array.isArray(this.workspaceState.get<Partial<ProfileState>>(STATE_KEY)?.profiles);
   }
 
   private async saveNow(
@@ -188,36 +212,74 @@ export class ConnectionProfileStore {
   }
 }
 
+export function legacyConnectionKey(folderId: string): string {
+  return "postgresViz.connectionString:" + folderId;
+}
+
+function decodeConnectionComponent(raw: string): string {
+  const trimmed = raw.replace(/^ +| +$/g, "");
+  if (/ |%00|%(?![\da-f]{2})/i.test(trimmed)) throw new Error("Invalid URL component");
+  return trimmed.replace(/(?:%[\da-f]{2})+/gi, (escaped) =>
+    Buffer.from(escaped.replaceAll("%", ""), "hex").toString("utf8"),
+  );
+}
+
 export function parseConnectionUrl(conn: string) {
-  const parts = /^(postgres(?:ql)?:\/\/)([^/?#]*)([^?#]*)(\?[^#]*)?(?:#[\s\S]*)?$/.exec(conn);
-  if (!parts) return;
-  const scheme = parts[1]!;
-  const authority = parts[2]!;
-  const hostStart = authority.lastIndexOf("@") + 1;
-  const userInfo = authority.slice(0, hostStart);
-  const path = parts[3]!;
-  const malformedEscape = /%(?![\da-f]{2})/i;
-  if (malformedEscape.test(path) || malformedEscape.test(userInfo)) return;
+  const scheme = /^postgres(?:ql)?:\/\//.exec(conn);
+  if (!scheme || conn.includes("\0")) return;
+  let url = conn.slice(scheme[0].length);
   try {
-    const hosts = authority
-      .slice(hostStart)
-      .split(",")
-      .map((host) => {
-        if (!host) return "";
-        if (host.startsWith(":")) {
-          // An omitted host selects the driver's default Unix socket.
-          new URL(scheme + userInfo + "localhost" + host);
-          return "";
-        }
-        // WHATWG URLs reject IPv6 zones. Validate the address and port without the zone.
-        const zone = /^(\[[^\]]+)%25([^\]]+)(\](?::\d+)?)$/.exec(host);
-        if (zone) {
-          new URL(scheme + userInfo + zone[1] + zone[3]);
-          return zone[1] + "%" + decodeURIComponent(zone[2]!) + "]";
-        }
-        return new URL(scheme + userInfo + host).hostname;
-      });
-    return { hosts, path, query: new URLSearchParams(parts[4]) };
+    // As in pgx, only a slash ends the search for a userinfo terminator.
+    const userInfo = /^[^@/]*@/.exec(url);
+    if (userInfo) {
+      const credentials = userInfo[0].slice(0, -1);
+      const separator = credentials.indexOf(":");
+      decodeConnectionComponent(separator < 0 ? credentials : credentials.slice(0, separator));
+      if (separator >= 0) decodeConnectionComponent(credentials.slice(separator + 1));
+      url = url.slice(userInfo[0].length);
+    }
+    // Brackets delimit a nonempty host without requiring a valid IPv6 address.
+    const endpoint = /(?:\[([^\]]+)\]|((?!\[)[^:/?,]*))(?::([^/?,]*))?(?=$|[,/?])/y;
+    const rawHosts: string[] = [];
+    const rawPorts: string[] = [];
+    for (;;) {
+      const parts = endpoint.exec(url);
+      if (!parts) return;
+      const [, bracketedHost, hostname, port = ""] = parts;
+      rawHosts.push(bracketedHost ?? hostname ?? "");
+      rawPorts.push(port);
+      if (url[endpoint.lastIndex] !== ",") break;
+      endpoint.lastIndex++;
+    }
+    // pgx treats hashes as ordinary component data.
+    const [, path, query = ""] = /^(?:\/([^?]*))?(?:\?([\s\S]*))?$/.exec(
+      url.slice(endpoint.lastIndex),
+    )!;
+    let hostList = decodeConnectionComponent(rawHosts.join(","));
+    let portList = decodeConnectionComponent(rawPorts.join(","));
+    let database = path ? decodeConnectionComponent(path) : undefined;
+    // pgx treats "+" literally, permits a trailing "&", and uses the last query value.
+    const pairs = query.split("&");
+    if (pairs.at(-1) === "") pairs.pop();
+    for (const pair of pairs) {
+      const separator = pair.indexOf("=");
+      if (separator < 0 || pair.indexOf("=", separator + 1) >= 0) return;
+      const key = decodeConnectionComponent(pair.slice(0, separator));
+      const value = decodeConnectionComponent(pair.slice(separator + 1));
+      if (key === "host") hostList = value;
+      else if (key === "port") portList = value;
+      else if (key === "database" || key === "dbname") database = value;
+    }
+    const hosts = hostList.split(",");
+    const ports = portList.split(",");
+    if (ports.length > 1 && ports.length !== hosts.length) return;
+    if (
+      ports.some(
+        (port) => port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535),
+      )
+    )
+      return;
+    return { hosts, database };
   } catch {
     return;
   }
@@ -226,16 +288,8 @@ export function parseConnectionUrl(conn: string) {
 export function defaultProfileName(conn: string): string {
   const url = parseConnectionUrl(conn);
   if (!url) return "Default";
-  let db = url.path;
-  try {
-    db = decodeURIComponent(db);
-  } catch {
-    // PostgreSQL paths may contain percent-encoded bytes outside UTF-8.
-  }
-  db =
-    url.query.get("dbname") ?? url.query.get("database") ?? (db.replace(/^\/+/, "") || "postgres");
-  const host = url.query.get("host") ?? url.hosts.join(",");
-  return `${db}@${host || "localhost"}`;
+  const hosts = url.hosts.map((host) => (isIPv6(host) ? `[${host}]` : host)).join(",");
+  return `${url.database ?? "postgres"}@${hosts || "localhost"}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -22,6 +22,17 @@ func TestViewOutputLineage(t *testing.T) {
 		{"exists SRF", `SELECT EXISTS(SELECT pg_catalog.generate_series(1,total) FROM orders)`, []int{1}, []string{"output1 orders.total"}},
 		{"exists intersect", `SELECT EXISTS(SELECT total FROM orders INTERSECT SELECT id FROM orders)`, []int{1}, []string{"output1 orders.id", "output1 orders.total"}},
 		{"lateral series and ordinality", `SELECT seq.v,seq.n FROM orders, LATERAL pg_catalog.generate_series(id,total) WITH ORDINALITY AS seq(v,n)`, []int{1, 2}, []string{"output1 orders.id", "output1 orders.total"}},
+		{"paired series and ordinality", `SELECT seq.v,seq.w,seq.n FROM orders o, LATERAL ROWS FROM (pg_catalog.generate_series(o.id,o.total),pg_catalog.generate_series(o.customer_id,o.customer_id)) WITH ORDINALITY AS seq(v,w,n)`, []int{1, 2, 3}, []string{"output1 orders.id", "output1 orders.total", "output2 orders.customer_id"}},
+		{"series after explicit output definitions", `SELECT seq.v,seq.w,seq.n FROM orders o, LATERAL ROWS FROM (custom(o.id) AS (a int,b int),pg_catalog.generate_series(o.total,o.total)) WITH ORDINALITY AS seq(u,v,w,n)`, []int{1, 2, 3}, []string{"output2 orders.total"}},
+		{"series after unknown width", `SELECT seq.v,seq.w,seq.n FROM orders o, LATERAL ROWS FROM (custom(o.id),pg_catalog.generate_series(o.total,o.total)) WITH ORDINALITY AS seq(v,w,n)`, []int{1, 2, 3}, nil},
+		{"series before unknown width", `SELECT seq.v,seq.w,seq.ordinality FROM orders o, LATERAL ROWS FROM (pg_catalog.generate_series(o.id,o.total),custom(o.customer_id)) WITH ORDINALITY AS seq(v,w)`, []int{1, 2, 3}, []string{"output1 orders.id", "output1 orders.total"}},
+		{"xmltable value lineage", `SELECT x.value, x.seq FROM orders o, XMLTABLE('/r' PASSING (o.total::text::xml)
+			COLUMNS value int PATH (o."Display Name") DEFAULT o.customer_id, seq FOR ORDINALITY, sibling int DEFAULT o.id) x`,
+			[]int{1, 2}, []string{"output1 orders.customer_id", "output1 orders.total"}},
+		{"json_table nested value lineage", `SELECT j.value, j.seq FROM orders o, JSON_TABLE(to_jsonb(o.total), '$'
+			PASSING o.customer_id AS arg COLUMNS (sibling int DEFAULT 3 ON EMPTY,
+				NESTED PATH '$' COLUMNS (value int PATH '$ ? (@ > $arg)' DEFAULT 4 ON ERROR, seq FOR ORDINALITY))) j WHERE o.id > 0`,
+			[]int{1, 2}, []string{"output1 orders.customer_id", "output1 orders.total"}},
 		{"except", `SELECT total FROM orders EXCEPT SELECT id FROM orders`, []int{1}, []string{"output1 orders.total"}},
 		{"except all", `SELECT total FROM orders EXCEPT ALL SELECT id FROM orders`, []int{1}, []string{"output1 orders.total"}},
 		{"known star", `SELECT q.* FROM (SELECT o.total, o.id FROM orders o) q`, []int{1, 2}, []string{"output1 orders.total", "output2 orders.id"}},
@@ -34,7 +45,7 @@ func TestViewOutputLineage(t *testing.T) {
 			s := scopeCatalog()
 			s.Objects = append(s.Objects, snapshot.Object{ID: "visible", Name: "visible", Schema: "public", Kind: "view"})
 			for i := len(tc.positions) - 1; i >= 0; i-- {
-				name := []string{"output1", "output2"}[i]
+				name := []string{"output1", "output2", "output3"}[i]
 				s.Columns = append(s.Columns, snapshot.Column{ID: name, ObjectID: "visible", Name: name, Position: tc.positions[i]})
 			}
 			s.Definitions = []snapshot.Definition{{OwnerID: "visible", SQL: tc.sql}}
@@ -46,7 +57,7 @@ func TestViewOutputLineage(t *testing.T) {
 			}
 			var got []string
 			for _, e := range s.Relationships {
-				if e.Source == "output1" || e.Source == "output2" {
+				if e.Source == "output1" || e.Source == "output2" || e.Source == "output3" {
 					if e.Kind != "selects" || e.Provenance != "parsed" {
 						t.Errorf("unexpected output relationship: %+v", e)
 					}
@@ -58,6 +69,38 @@ func TestViewOutputLineage(t *testing.T) {
 				t.Fatalf("output lineage = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuiltinSeriesProof(t *testing.T) {
+	call := func(schema string, named ...string) node {
+		parts := []any{node{"String": node{"sval": "generate_series"}}}
+		if schema != "" {
+			parts = append([]any{node{"String": node{"sval": schema}}}, parts...)
+		}
+		args := make([]any, len(named))
+		for i, arg := range named {
+			if arg != "" {
+				args[i] = node{"NamedArgExpr": node{"name": arg}}
+			}
+		}
+		return node{"funcname": parts, "args": args}
+	}
+	s := scopeCatalog()
+	a := &analyzer{catalog: &catalog{s: s}, r: snapshot.Routine{ID: "v"}}
+	if a.builtinSeries(call("", "", "")) || !a.builtinSeries(call("pg_catalog", "", "")) {
+		t.Fatal("qualification must establish the builtin when there is no native capture")
+	}
+	s.SeriesOverloadViews = map[string][]snapshot.SeriesOverload{"v": {{Schema: "other", Parameters: []snapshot.CallParameter{{Name: "lo"}, {Name: "hi"}, {Defaulted: true}}}}}
+	if a.builtinSeries(call("", "", "")) || !a.builtinSeries(call("pg_catalog", "", "")) {
+		t.Fatal("only unqualified calls can match the recorded overload in another schema")
+	}
+	s.SeriesOverloadViews["v"][0].Schema = "pg_catalog"
+	if a.builtinSeries(call("pg_catalog", "", "")) || a.builtinSeries(call("pg_catalog", "lo", "hi")) {
+		t.Fatal("the pg_catalog custom overload accepts this positional or named call")
+	}
+	if !a.builtinSeries(call("pg_catalog", "start", "stop")) {
+		t.Fatal("the named arguments rule out the recorded overload")
 	}
 }
 

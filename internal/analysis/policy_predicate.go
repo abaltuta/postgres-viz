@@ -7,16 +7,21 @@ func (c *catalog) policyPredicate(p *parser, policy snapshot.Object, def snapsho
 	if err != nil {
 		return
 	}
-	a := analyzer{catalog: c, p: p, r: snapshot.Routine{ID: policy.ID}, policyParent: policy.ParentID,
-		whole: map[string]bool{}, uncertain: map[string]bool{}}
-	parent := c.objs[policy.ParentID]
-	row := a.base(parent.ID)
-	s := newScope(nil)
-	s.sources = []binding{row}
-	s.names = []rangeName{{name: parent.Name, schema: parent.Schema, columns: row}}
+	a, s := c.ownerRowAnalyzer(p, policy)
 	for _, stmt := range statements(tree) {
 		create := child(stmt, "stmt", "CreatePolicyStmt")
 		a.expr(create["qual"], s)
 		a.expr(create["with_check"], s)
 	}
+}
+
+func (c *catalog) ownerRowAnalyzer(p *parser, owner snapshot.Object) (analyzer, *scope) {
+	a := analyzer{catalog: c, p: p, r: snapshot.Routine{ID: owner.ID}, wholeRowParent: owner.ParentID,
+		whole: map[string]bool{}, uncertain: map[string]bool{}}
+	parent := c.objs[owner.ParentID]
+	row := a.base(parent.ID)
+	s := newScope(nil)
+	s.sources = []binding{row}
+	s.names = []rangeName{{name: parent.Name, schema: parent.Schema, columns: row}}
+	return a, s
 }

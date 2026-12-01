@@ -4,10 +4,13 @@ import {
   constants,
   copyFile,
   link,
+  lstat,
   mkdtemp,
+  readlink,
   realpath,
   rename,
   rmdir,
+  symlink,
   unlink,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -15,6 +18,7 @@ import { captureSnapshot, type CaptureConfiguration } from "./capture";
 import {
   ConnectionProfileStore,
   defaultProfileName,
+  legacyConnectionKey,
   parseConnectionUrl,
   type ActiveConnection,
   type ConnectionProfile,
@@ -29,15 +33,18 @@ interface CaptureOrigin {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const folders = vscode.workspace.workspaceFolders?.map((folder) => folder.uri.toString()) ?? [];
-  const firstFolder = folders[0] ?? "no-folder";
-  const workspaceId = vscode.workspace.workspaceFile?.toString() ?? firstFolder;
+  const firstFolder = vscode.workspace.workspaceFolders?.[0]?.uri.toString() ?? "no-folder";
+  const workspaceFile = vscode.workspace.workspaceFile;
+  const workspaceId = workspaceFile?.toString() ?? firstFolder;
   const profiles = new ConnectionProfileStore(
     context.workspaceState,
     context.secrets,
     workspaceId,
-    `postgresViz.connectionString:${firstFolder}`,
-    folders.filter((folder) => folder !== workspaceId),
+    workspaceFile ? undefined : legacyConnectionKey(firstFolder),
+    () =>
+      (vscode.workspace.workspaceFolders ?? [])
+        .map((folder) => folder.uri.toString())
+        .filter((folder) => folder !== workspaceId),
   );
   const connectionKey = randomBytes(32);
   const origins = new Map<string, CaptureOrigin>();
@@ -95,6 +102,55 @@ export function activate(context: vscode.ExtensionContext): void {
     if (action === "Forget connection") await profiles.delete(selected.profile.id);
   }
 
+  async function captureConnection(): Promise<
+    { conn: string; profile?: ConnectionProfile } | undefined
+  > {
+    await profiles.migrateLegacy();
+    const profile = profiles.activeProfile();
+    if (profile) {
+      const conn = await profiles.connection(profile.id);
+      if (!conn) {
+        throw new Error(
+          "The saved profile has no connection credentials. Use Manage Connections to select or add a connection.",
+        );
+      }
+      return { conn, profile };
+    }
+    const environment = process.env.DATABASE_URL;
+    const workspaceFolders = (vscode.workspace.workspaceFolders ?? []).map(({ name, uri }) => ({
+      name,
+      path: uri.path,
+      id: uri.toString(),
+    }));
+    const legacy = workspaceFile
+      ? await profiles.legacyFolders(workspaceFolders.map((folder) => folder.id))
+      : [];
+    if (!legacy.length) return environment ? { conn: environment } : saveProfile();
+
+    const options: (vscode.QuickPickItem & { folderId?: string; environment?: boolean })[] = [];
+    for (const folder of workspaceFolders) {
+      if (legacy.includes(folder.id)) {
+        options.push({
+          label: `Use connection from ${folder.name}`,
+          description: folder.path,
+          folderId: folder.id,
+        });
+      }
+    }
+    if (environment) options.push({ label: "Use DATABASE_URL", environment: true });
+    options.push({ label: "Cancel" });
+    const selected = await vscode.window.showQuickPick(options, {
+      title: "postgres-viz: Choose a database connection",
+    });
+    if (
+      selected?.folderId &&
+      vscode.workspace.workspaceFolders?.some((folder) => folder.uri.toString() === selected.folderId)
+    ) {
+      return profiles.copyLegacyConnection(selected.folderId);
+    }
+    if (selected?.environment && environment) return { conn: environment };
+  }
+
   async function capture(original?: vscode.Uri): Promise<void> {
     if (activeCapture) {
       void vscode.window.showInformationMessage(
@@ -105,13 +161,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const controller = new AbortController();
     activeCapture = controller;
     try {
-      await profiles.migrateLegacy();
-      const environmentConnection = process.env.DATABASE_URL;
-      const connection =
-        (await profiles.activeConnection()) ??
-        (environmentConnection
-          ? { conn: environmentConnection, profile: undefined }
-          : await saveProfile());
+      const connection = await captureConnection();
       if (!connection?.conn) return;
       const connectionId = createHmac("sha256", connectionKey)
         .update(JSON.stringify([connection.profile?.id, connection.conn]))
@@ -266,6 +316,7 @@ async function chooseOutput(): Promise<{ uri: vscode.Uri; digest?: string } | un
     throw new Error("Choose a file name ending in .pgviz.json.");
   }
   if (!output) return;
+  await rejectSymlinkOutput(output);
   try {
     const bytes = await vscode.workspace.fs.readFile(output);
     return { uri: output, digest: snapshotDigest(bytes) };
@@ -275,8 +326,22 @@ async function chooseOutput(): Promise<{ uri: vscode.Uri; digest?: string } | un
   }
 }
 
-async function supportsInPlaceRefresh(uri: vscode.Uri): Promise<boolean> {
+const symlinkDestination = "The snapshot destination is a symbolic link. Choose a different file.";
+
+async function isSymlinkOutput(uri: vscode.Uri): Promise<boolean> {
   if (uri.scheme !== "file") return false;
+  const stat = await lstat(uri.fsPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  return stat?.isSymbolicLink() ?? false;
+}
+
+async function rejectSymlinkOutput(uri: vscode.Uri): Promise<void> {
+  if (await isSymlinkOutput(uri)) throw new Error(symlinkDestination);
+}
+
+async function supportsInPlaceRefresh(uri: vscode.Uri): Promise<boolean> {
+  if (uri.scheme !== "file" || (await isSymlinkOutput(uri))) return false;
   const probe = join(dirname(uri.fsPath), `.pgviz-${randomUUID()}.probe`);
   try {
     await link(uri.fsPath, probe);
@@ -325,15 +390,26 @@ async function replaceCapture(
     ? vscode.Uri.file(join(directory, "original.pgviz.json"))
     : vscode.Uri.joinPath(destination, "..", `.pgviz-${randomUUID()}.backup`);
   try {
-    if (directory) await rename(destination.fsPath, backup.fsPath);
-    else await vscode.workspace.fs.rename(destination, backup, { overwrite: false });
+    if (directory) {
+      await rejectSymlinkOutput(destination);
+      await rename(destination.fsPath, backup.fsPath);
+    } else await vscode.workspace.fs.rename(destination, backup, { overwrite: false });
+    let displacedLink: string | undefined;
     try {
+      if (directory && (await lstat(backup.fsPath)).isSymbolicLink()) {
+        // The destination may have changed between lstat and rename.
+        displacedLink = await readlink(backup.fsPath);
+        throw new Error(symlinkDestination);
+      }
       if (!(await matchesSnapshot(backup, digest))) throw new Error(changedDuringCapture);
       signal?.throwIfAborted();
       await moveNew(temporary, destination);
     } catch (error) {
       try {
-        await moveNew(backup, destination);
+        if (displacedLink !== undefined) {
+          await symlink(displacedLink, destination.fsPath);
+          await unlink(backup.fsPath);
+        } else await moveNew(backup, destination);
       } catch {
         const path = directory ? backup.fsPath : backup.toString();
         throw new Error(`Could not restore the open snapshot. Its previous file is at ${path}.`, {

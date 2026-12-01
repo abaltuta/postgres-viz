@@ -8,7 +8,7 @@ rels AS (
     AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
 ),
 cols AS (
-  SELECT a.attrelid,a.attnum,a.attname,format_type(a.atttypid,a.atttypmod) AS typename
+  SELECT a.attrelid,a.attnum,a.attname,a.atttypid,format_type(a.atttypid,a.atttypmod) AS typename
   FROM pg_attribute a JOIN rels r ON r.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped
 ),
 cons AS (
@@ -124,6 +124,32 @@ procs AS (
   SELECT p.*,n.nspname,l.lanname,/*HAS_SQL_BODY*/ AS has_body
   FROM routine_ids r JOIN pg_proc p ON p.oid=r.oid JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
 ),
+shape_roots AS (
+  SELECT atttypid AS oid FROM cols
+  UNION SELECT unnest(coalesce(proallargtypes,proargtypes::oid[])) FROM procs WHERE lanname='sql'
+),
+shape_types(oid) AS (
+  SELECT oid FROM shape_roots
+  UNION
+  SELECT CASE WHEN t.typtype='d' THEN t.typbasetype ELSE element.oid END
+  FROM shape_types s JOIN pg_type t ON t.oid=s.oid
+  LEFT JOIN pg_type element ON element.oid=t.typelem AND element.typarray=t.oid
+  WHERE t.typtype='d' OR element.oid IS NOT NULL
+),
+trigger_contexts AS (
+  SELECT t.tgfoid,t.tgoldtable,t.tgnewtable,r.oid AS rel,count(*) OVER (PARTITION BY t.tgfoid) AS attachments
+  FROM pg_trigger t JOIN procs p ON p.oid=t.tgfoid LEFT JOIN rels r ON r.oid=t.tgrelid
+),
+transition_aliases AS (
+  -- Keep an unresolved name when any attachment lacks the alias or its owner is unknown.
+  SELECT t.tgfoid,a.name,CASE WHEN count(*)=max(t.attachments) AND count(t.rel)=count(*) AND count(DISTINCT t.rel)=1
+      THEN 'r'||min(t.rel) ELSE '' END AS relation
+  FROM trigger_contexts t CROSS JOIN LATERAL (VALUES (t.tgoldtable),(t.tgnewtable)) a(name)
+  WHERE a.name IS NOT NULL GROUP BY t.tgfoid,a.name
+),
+transition_relations AS (
+  SELECT tgfoid,jsonb_object_agg(name,relation) AS aliases FROM transition_aliases GROUP BY tgfoid
+),
 -- Only retain catalog names and argument types that can compete with a
 -- captured name. These records never enter the exported inventory.
 catalog_overloads AS (
@@ -169,6 +195,8 @@ edges(kind,source,target) AS (
   UNION SELECT 'default','c'||a.adrelid||'_'||a.adnum,CASE WHEN a.refobjsubid>0 THEN 'c'||r.oid||'_'||a.refobjsubid ELSE 'r'||r.oid END
     FROM defaults a JOIN rels r ON r.oid=a.refobjid WHERE a.refclassid='pg_class'::regclass
   UNION SELECT 'constrains','k'||k.oid,'c'||k.conrelid||'_'||att FROM cons k CROSS JOIN LATERAL unnest(k.conkey) att WHERE k.contype<>'f' AND att>0
+  UNION SELECT 'constrains','k'||k.oid,'c'||c.attrelid||'_'||c.attnum FROM cons k
+    JOIN cols c ON c.attrelid=k.conrelid WHERE k.contype='c' AND 0=ANY(k.conkey)
   UNION SELECT 'depends-on','k'||k.oid,'c'||k.conrelid||'_'||c.att FROM cons k
     JOIN pg_index i ON i.indexrelid=k.conindid CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS c(att,pos)
     WHERE k.contype IN ('p','u','x') AND c.pos>i.indnkeyatts AND c.att>0
@@ -202,8 +230,13 @@ objects(id,schema,name,kind,parent,detail,sql) AS (
       CASE WHEN tgtype&1<>0 THEN 'ROW' ELSE 'STATEMENT' END),CASE WHEN tgqual IS NOT NULL THEN pg_get_triggerdef(oid) END FROM trg
 )
 SELECT 'object' AS category, jsonb_build_object('id',id,'schema',schema,'name',name,'kind',kind,'parentId',parent,'detail',detail,'sql',sql) AS data FROM objects
-UNION ALL SELECT 'catalog_relation',to_jsonb(c.relname) FROM pg_class c WHERE c.relnamespace='pg_catalog'::regnamespace
-  AND c.relname IN (SELECT relname FROM rels) AND c.oid NOT IN (SELECT oid FROM rels)
+UNION ALL SELECT DISTINCT CASE WHEN c.relnamespace='pg_catalog'::regnamespace THEN 'catalog_relation' ELSE 'hidden_relation' END,
+  to_jsonb(c.relname) FROM pg_class c
+  WHERE c.relname IN (SELECT relname FROM rels) AND NOT EXISTS(SELECT FROM rels r WHERE r.oid=c.oid)
+UNION ALL SELECT 'rowtype_relation',jsonb_build_object('name',t.typname,'schema',n.nspname,'relation',coalesce('r'||r.oid,''))
+  FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
+  LEFT JOIN rels r ON r.oid=t.typrelid AND t.typtype='c'
+  WHERE t.typname IN (SELECT relname FROM rels)
 UNION ALL SELECT 'catalog_overload',jsonb_build_object('id','f'||oid,'schema',nspname,'name',proname,'kind',prokind,'visible',pg_function_is_visible(oid),
   'inputTypes',proargtypes::text,'inputCount',pronargs,'defaultCount',pronargdefaults,'argModes',proargmodes,'argNames',proargnames)
   FROM catalog_overloads
@@ -212,18 +245,38 @@ UNION ALL SELECT 'call_type',jsonb_build_object('schema',n.nspname,'name',t.typn
 UNION ALL SELECT 'visible_relation', jsonb_build_object('id','r'||oid,'name',relname) FROM rels WHERE pg_table_is_visible(oid)
 -- Built-in generate_series overloads are pinned, so a recorded routine
 -- dependency with this name can explain a non-builtin call in the view.
-UNION ALL SELECT DISTINCT 'series_overload_view', to_jsonb('r'||d.ev_class)
+UNION ALL SELECT DISTINCT 'series_overload_view',jsonb_build_object('id','r'||d.ev_class,'schema',n.nspname,
+  'inputCount',p.pronargs,'defaultCount',p.pronargdefaults,'argModes',p.proargmodes,'argNames',p.proargnames)
   FROM vdeps d JOIN pg_proc p ON d.refclassid='pg_proc'::regclass AND d.refobjid=p.oid
+  JOIN pg_namespace n ON n.oid=p.pronamespace
   WHERE p.proname='generate_series'
-UNION ALL SELECT 'column',jsonb_build_object('id','c'||attrelid||'_'||attnum,'objectId','r'||attrelid,'name',attname,'type',typename,'position',attnum) FROM cols
+UNION ALL SELECT 'type_shape',jsonb_build_object('oid',t.oid::text,'relation','r'||r.oid,'element',element.oid::text,'base',nullif(t.typbasetype,0)::text)
+  FROM shape_types s JOIN pg_type t ON t.oid=s.oid LEFT JOIN rels r ON r.oid=t.typrelid
+  LEFT JOIN pg_type element ON element.oid=t.typelem AND element.typarray=t.oid
+  WHERE r.oid IS NOT NULL OR element.oid IS NOT NULL OR t.typtype='d'
+UNION ALL SELECT 'column',jsonb_build_object('id','c'||attrelid||'_'||attnum,'objectId','r'||attrelid,'name',attname,'type',typename,'typeOID',atttypid::text,'position',attnum) FROM cols
+UNION ALL SELECT 'constraint_index',jsonb_build_object('id','k'||k.oid,'sql',pg_get_indexdef(i.indexrelid,0,true))
+  FROM cons k JOIN pg_index i ON i.indexrelid=k.conindid
+  WHERE k.contype='x' AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL)
 UNION ALL SELECT 'routine',jsonb_build_object('id','f'||oid,'schema',nspname,'name',proname,'args',pg_get_function_identity_arguments(oid),
   'inputCount',pronargs,'defaultCount',pronargdefaults,'argModes',proargmodes,'argNames',proargnames,
+  'argRelations',ARRAY(
+    SELECT coalesce('r'||r.oid,'')
+    FROM unnest(coalesce(proallargtypes,proargtypes::oid[])) WITH ORDINALITY AS arg(oid,pos)
+    JOIN pg_type t ON t.oid=arg.oid LEFT JOIN rels r ON r.oid=t.typrelid ORDER BY arg.pos
+  ),
+  'argTypes',CASE WHEN lanname='sql' THEN ARRAY(
+    SELECT arg.oid::text FROM unnest(coalesce(proallargtypes,proargtypes::oid[])) WITH ORDINALITY AS arg(oid,pos) ORDER BY arg.pos
+  ) END,
+  'transitionRelations',(SELECT a.aliases FROM transition_relations a WHERE a.tgfoid=procs.oid),
   'inputTypes',proargtypes::text,'visible',pg_function_is_visible(oid),
   'searchPath',(SELECT ARRAY(
     SELECT CASE WHEN m[1] IS NULL THEN lower(m[2]) ELSE replace(m[1],'""','"') END
     FROM regexp_matches(o.option_value,'"((?:[^"]|"")*)"|([^",[:space:]]+)','g') WITH ORDINALITY AS token(m,pos)
     ORDER BY pos
   ) FROM pg_options_to_table(proconfig) o WHERE o.option_name='search_path'),
+  'variableConflict',(SELECT o.option_value FROM pg_options_to_table(proconfig) o
+    WHERE lower(o.option_name COLLATE pg_catalog."C")='plpgsql.variable_conflict'),
   'returns',format_type(prorettype,NULL),'body',prosrc,'language',lanname,'kind',prokind,'hasSQLBody',has_body,
   'definition',CASE WHEN lanname IN ('sql','plpgsql') THEN pg_get_functiondef(oid) END) FROM procs
 UNION ALL SELECT 'edge',jsonb_build_object('id',kind||'|'||source||'|'||target,'kind',kind,'source',source,'target',target,'provenance','catalog') FROM edges

@@ -625,6 +625,27 @@
       hd.querySelector("aside h2").textContent === "public.orders",
       "Reused column ID transferred selection to another column",
     );
+    const activeSearch = () => hd.querySelector("input[type=search]");
+    activeSearch().focus();
+    assert(hd.execCommand("insertText", false, "ordXXs"), "Search input should accept typing");
+    activeSearch().setSelectionRange(3, 5, "backward");
+    publish(renamed);
+    assert(
+      hd.activeElement === activeSearch() && activeSearch().value === "ordXXs" &&
+        activeSearch().selectionStart === 3 && activeSearch().selectionEnd === 5 &&
+        activeSearch().selectionDirection === "backward",
+      "Hosted refresh should preserve focused Explorer search and its text selection",
+    );
+    assert(
+      hd.execCommand("insertText", false, "er") && activeSearch().value === "orders" &&
+        hd.querySelector(".catalog button")?.textContent === "public.orders",
+      "Typing after hosted refresh should replace the selected text and update the catalog",
+    );
+    hostNav.focus();
+    publish(renamed);
+    assert(hd.activeElement === hostNav, "Refreshing a populated Explorer search should retain navigation focus");
+    activeSearch().value = "";
+    activeSearch().dispatchEvent(new hw.Event("input"));
     [...hd.querySelectorAll(".catalog button")].find((b) => b.textContent.startsWith("amount")).click();
     publish(renamed);
     assert(hd.querySelector("aside h2").textContent === "public.orders.amount",
@@ -884,7 +905,7 @@
       hostedHeading() === "alpha.even → beta.odd" && hd.activeElement === indexEntry(),
       "Keyboard activation should keep focus on the selected Reference index link",
     );
-    publish({
+    const matrixSnapshot = {
       ...reciprocal,
       objects: Array.from({ length: 100 }, (_, i) => ({
         id: "table-" + i,
@@ -892,14 +913,66 @@
         name: "table_" + i,
         kind: "table",
       })),
-      relationships: [],
-    }, false);
+      relationships: [
+        { id: "last-pair", source: "table-98", target: "table-99", kind: "reads", provenance: "parsed" },
+      ],
+    };
+    publish(matrixSnapshot, false);
     hd.querySelectorAll("nav button")[2].click();
     const matrixPanel = () => hd.querySelector(".pan");
     assert(
       matrixPanel().scrollWidth > matrixPanel().clientWidth,
       "Large matrix should start wider than its panel",
     );
+    const scrollMatrixToEnd = () => {
+      const panel = matrixPanel();
+      panel.scrollTo(panel.scrollWidth, panel.scrollHeight);
+    };
+    scrollMatrixToEnd();
+    const { scrollLeft, scrollTop } = matrixPanel();
+    assert(scrollLeft > 0 && scrollTop > 0, "Large matrix should scroll on both axes");
+    const lastPair = "public.table_98 → public.table_99";
+    const cell = matrixPanel().querySelector(`[aria-label="${lastPair}"] rect`);
+    const { x, y, width, height } = cell.getBoundingClientRect();
+    const target = hd.elementFromPoint(x + width / 2, y + height / 2);
+    assert(target === cell, "Scrolled matrix cell should be under the pointer");
+    target.dispatchEvent(new hw.MouseEvent("click", { bubbles: true, detail: 1 }));
+    assert(hostedHeading() === lastPair, "Pointer selection should open the matrix cell's dependency");
+    assert(
+      matrixPanel().scrollLeft === scrollLeft && matrixPanel().scrollTop === scrollTop,
+      "Matrix cell selection should preserve scroll on both axes",
+    );
+    const viewportFailures = [];
+    const checkViewport = (test, message) => {
+      if (!test) viewportFailures.push(message);
+    };
+    const matrixCell = (label) => matrixPanel().querySelector(`[aria-label="${label}"]`);
+    matrixCell(lastPair).focus({ preventScroll: true });
+    publish(matrixSnapshot);
+    checkViewport(
+      matrixPanel().scrollLeft === scrollLeft && matrixPanel().scrollTop === scrollTop &&
+        hd.activeElement === matrixCell(lastPair) && hostedHeading() === lastPair,
+      "Matrix refresh should preserve both scroll axes, pair selection and cell focus",
+    );
+    const renamedPair = "public.table_98 → public.table_renamed";
+    matrixCell(lastPair).focus({ preventScroll: true });
+    publish({
+      ...matrixSnapshot,
+      objects: matrixSnapshot.objects.map((o) =>
+        o.id === "table-99" ? { ...o, name: "table_renamed" } : o),
+    });
+    checkViewport(
+      hd.activeElement !== matrixCell(renamedPair) && !hd.querySelector("aside > .proof"),
+      "Matrix refresh should drop a focused pair when its endpoint ID was reused",
+    );
+    publish(matrixSnapshot);
+    hd.querySelectorAll("nav button")[3].click();
+    hd.querySelectorAll("nav button")[2].click();
+    assert(
+      matrixPanel().scrollLeft === 0 && matrixPanel().scrollTop === 0,
+      "Returning to the matrix tab should start at its origin",
+    );
+    scrollMatrixToEnd();
     const zoomButton = (label) =>
       [...hd.querySelectorAll("button")].find((b) => b.textContent === label);
     zoomButton("Fit").focus();
@@ -909,7 +982,8 @@
     const dimensions = fitted.querySelector("svg").getBoundingClientRect();
     assert(
       dimensions.width <= fitted.clientWidth &&
-        dimensions.height <= Math.ceil(parseFloat(hw.getComputedStyle(fitted).maxHeight)),
+        dimensions.height <= Math.ceil(parseFloat(hw.getComputedStyle(fitted).maxHeight)) &&
+        fitted.scrollLeft === 0 && fitted.scrollTop === 0,
       "Fit should show the whole dependency matrix within the panel",
     );
     host.height = "650";
@@ -1010,6 +1084,411 @@
     pointerResult.dispatchEvent(new MouseEvent("click", { detail: 1 }));
     assert(hostedHeading() === "public." + longName, "Pointer activation should still select an object");
     assert(!hd.activeElement.closest(".catalog"), "Pointer activation should not move focus into the catalog");
+    const parallelPaths = {
+      ...reciprocal,
+      objects: ["a", "b", "c"].map((id) => ({ id, schema: "public", name: id, kind: "table" })),
+      relationships: [
+        { id: "ab-reads", source: "a", target: "b", kind: "reads", provenance: "parsed" },
+        { id: "ab-depends", source: "a", target: "b", kind: "depends-on", provenance: "catalog" },
+        { id: "bc", source: "b", target: "c", kind: "reads", provenance: "parsed" },
+      ],
+    };
+    publish(parallelPaths, false);
+    const lostFocus = [];
+    function chooseFocusedOption(label, value) {
+      const chooser = () =>
+        [...hd.querySelectorAll(".tools label")]
+          .find((l) => l.firstChild.textContent.trim() === label)
+          .querySelector("select");
+      const select = chooser();
+      select.focus();
+      select.value = value;
+      select.dispatchEvent(new hw.Event("change", { bubbles: true }));
+      assert(chooser().value === value, label + " should change to " + value);
+      if (hd.activeElement !== chooser())
+        lostFocus.push(label + " in " + hd.querySelector("[aria-current=page]").textContent);
+    }
+    hd.querySelectorAll("nav button")[1].click();
+    chooseFocusedOption("Inspect object", "b");
+    assert(hostedHeading() === "public.b", "Inspect object should open the selected object");
+    publish(parallelPaths, false);
+    for (const [tab, depth] of [[5, "1"], [6, "2"]]) {
+      hd.querySelectorAll("nav button")[tab].click();
+      chooseFocusedOption("Direction", "outgoing");
+      chooseFocusedOption("Depth", depth);
+    }
+    const marks = (name) => [...hd.querySelectorAll(`svg [aria-label="${name}"]`)];
+    for (const [name, key] of [["public.c", "Enter"], ["public.b reads public.c", " "]]) {
+      assert(marks(name).length === 2, "Fixture should render two distinct controls for " + name);
+      const mark = marks(name)[1];
+      mark.focus();
+      mark.dispatchEvent(new hw.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      assert(
+        hd.querySelector(".proof small")?.textContent === "catalog · depends-on" &&
+          hd.querySelectorAll(".proof").length === 2,
+        "Neighborhood keyboard activation should show the second two-hop path for " + name,
+      );
+      if (hd.activeElement !== marks(name)[1]) lostFocus.push(name);
+    }
+    const pointerNeighborhood = marks("public.c")[0];
+    pointerNeighborhood.focus();
+    pointerNeighborhood.dispatchEvent(new hw.MouseEvent("click", { bubbles: true, detail: 1 }));
+    assert(
+      hd.querySelector(".proof small")?.textContent === "parsed · reads" &&
+        !hd.activeElement.closest(".pan"),
+      "Neighborhood pointer activation should select its own path without restoring focus",
+    );
+    assert(!lostFocus.length, "Focus should survive redraw for " + lostFocus.join(", "));
+    const firstOccurrence = base.evidence[0];
+    const secondOccurrence = { ...firstOccurrence, id: "ef-second", snippet: "", start: 7, end: 12 };
+    const definitionsSnapshot = {
+      ...base,
+      evidence: [firstOccurrence, secondOccurrence, base.evidence[1]],
+    };
+    const inspectDefinitions = () => {
+      hd.querySelectorAll("nav button")[5].click();
+      catalogButtons().find((b) => b.textContent.startsWith("total")).click();
+      hd.querySelector("aside .path button").click();
+    };
+    const disclosures = () => [...hd.querySelectorAll("aside > .proof details")];
+    const showFirstOccurrence = () => {
+      const [first, second] = disclosures();
+      assert(!first.open && second.open, "Definition occurrences should start with their respective defaults");
+      first.querySelector("summary").click();
+      second.querySelector("summary").click();
+      first.querySelector("summary").focus();
+    };
+    publish(definitionsSnapshot, false);
+    inspectDefinitions();
+    showFirstOccurrence();
+    publish(definitionsSnapshot);
+    checkViewport(
+      disclosures()[0].open && !disclosures()[1].open &&
+        hd.activeElement === disclosures()[0].querySelector("summary"),
+      "Identical hosted refresh should preserve explicitly opened and closed definitions and summary focus",
+    );
+    const reorderedDefinitions = {
+      ...definitionsSnapshot,
+      evidence: [secondOccurrence, firstOccurrence, base.evidence[1]],
+    };
+    publish(reorderedDefinitions);
+    checkViewport(
+      disclosures()[1]?.open && !disclosures()[0].open &&
+        hd.activeElement === disclosures()[1].querySelector("summary"),
+      "Hosted refresh should preserve each unchanged occurrence's disclosure and focus after reordering",
+    );
+    for (const [snapshot, change] of [
+      [{ ...definitionsSnapshot, evidence: [secondOccurrence, base.evidence[1]] }, "removes an occurrence"],
+      [{
+        ...definitionsSnapshot,
+        evidence: [{ ...firstOccurrence, end: firstOccurrence.end - 1 }, secondOccurrence, base.evidence[1]],
+      }, "changes an occurrence range"],
+      [{
+        ...definitionsSnapshot,
+        definitions: [{ ...base.definitions[0], sql: base.definitions[0].sql + ";" }, base.definitions[1]],
+      }, "changes the definition"],
+      [{
+        ...definitionsSnapshot,
+        objects: base.objects.map((o) => o.id === "f" ? { ...o, name: "new_routine" } : o),
+      }, "reuses a relationship endpoint"],
+    ]) {
+      publish(definitionsSnapshot, false);
+      inspectDefinitions();
+      showFirstOccurrence();
+      publish(snapshot);
+      const current = disclosures();
+      checkViewport(
+        !hd.activeElement.matches("aside > .proof summary") &&
+          (current.length === 0 || !current[0].open),
+        "Hosted refresh should discard stale definition disclosure and focus when it " + change,
+      );
+    }
+    publish(definitionsSnapshot, false);
+    inspectDefinitions();
+    showFirstOccurrence();
+    publish(definitionsSnapshot, false);
+    inspectDefinitions();
+    checkViewport(
+      !disclosures()[0].open && disclosures()[1].open,
+      "A fresh hosted load should use default definition disclosure",
+    );
+    const sectionSnapshot = {
+      ...base,
+      relationships: [
+        ...base.relationships,
+        { id: "local", source: "t", target: "c", kind: "reads", provenance: "parsed" },
+      ],
+      diagnostics: { warnings: ["First warning", "Second warning"], unresolved: [] },
+    };
+    for (const [tabNumber, owner, heading, changes] of [
+      [5, "public.sum_orders", "Captured SQL", [
+        { definitions: [{ ...base.definitions[0], sql: base.definitions[0].sql + ";" }, base.definitions[1]] },
+        { objects: base.objects.map((o) => o.id === "f" ? { ...o, name: "replacement" } : o) },
+      ]],
+      [5, "public.orders", "Same-object details (1)", [
+        { relationships: sectionSnapshot.relationships.map((r) =>
+          r.id === "local" ? { ...r, provenance: "catalog" } : r) },
+        { columns: base.columns.map((c) => c.id === "c" ? { ...c, name: "replacement" } : c) },
+      ]],
+      [0, "", "Analysis diagnostics", [
+        { diagnostics: { warnings: ["First warning"], unresolved: [] } },
+        { objects: base.objects.map((o) => ({ ...o, schema: "replacement" })) },
+      ]],
+    ]) {
+      const sectionSummary = () => [...hd.querySelectorAll("aside summary")]
+        .find((summary) => summary.textContent === heading);
+      const selectSection = () => {
+        hd.querySelectorAll("nav button")[tabNumber].click();
+        if (owner) catalogButtons().find((b) => b.textContent === owner).click();
+      };
+      const openSection = () => {
+        const summary = sectionSummary();
+        assert(summary && !summary.parentElement.open, heading + " should start closed");
+        summary.click();
+        summary.focus({ preventScroll: true });
+        assert(hd.activeElement === summary && summary.parentElement.open, heading + " should open and hold focus");
+      };
+      publish(sectionSnapshot, false);
+      selectSection();
+      openSection();
+      publish(sectionSnapshot);
+      checkViewport(
+        sectionSummary().parentElement.open && hd.activeElement === sectionSummary(),
+        "Identical refresh should preserve " + heading + " and its summary focus",
+      );
+      for (const change of changes) {
+        publish(sectionSnapshot, false);
+        selectSection();
+        openSection();
+        publish({ ...sectionSnapshot, ...change });
+        checkViewport(
+          !sectionSummary()?.parentElement.open && !hd.activeElement.matches("aside summary"),
+          "Changed owner or content should drop " + heading + " disclosure and focus",
+        );
+      }
+      publish(sectionSnapshot, false);
+      selectSection();
+      openSection();
+      publish(sectionSnapshot, false);
+      selectSection();
+      checkViewport(
+        !sectionSummary()?.parentElement.open && hd.activeElement !== sectionSummary(),
+        "Fresh hosted load should use default disclosure for " + heading,
+      );
+    }
+    const distantObjects = Array.from({ length: 110 }, (_, i) => ({
+      id: "orders-" + i,
+      schema: "public",
+      name: "orders_" + String(i).padStart(3, "0"),
+      kind: "table",
+    }));
+    const distantSnapshot = {
+      ...reciprocal,
+      objects: distantObjects,
+      columns: [
+        ...Array.from({ length: 8 }, (_, i) => ({
+          id: "earlier-" + i,
+          objectId: "orders-0",
+          name: "column_" + i,
+          position: i + 1,
+          type: "integer",
+        })),
+        { id: "distant-id", objectId: "orders-105", name: "id", position: 1, type: "integer" },
+        { id: "last-id", objectId: "orders-109", name: "id", position: 1, type: "integer" },
+      ],
+      relationships: [
+        { id: "distant-ref", source: "orders-0", target: "last-id", kind: "reads", provenance: "parsed" },
+      ],
+    };
+    const distantIndexSnapshot = {
+      ...distantSnapshot,
+      relationships: [
+        { id: "late-pair", source: "orders-98", target: "orders-99", kind: "reads", provenance: "parsed" },
+      ],
+    };
+    for (const [mapTab, name, selector] of [
+      [2, "Dependency matrix", "text"],
+      [3, "Arc diagram", "circle"],
+    ]) {
+      publish(distantIndexSnapshot, false);
+      hd.querySelectorAll("nav button")[mapTab].click();
+      const mark = () => hd.querySelector('.pan [aria-label="public.orders_098"] ' + selector);
+      const hitMark = () => {
+        const { x, y, width, height } = mark().getBoundingClientRect();
+        return hd.elementFromPoint(x + width / 2, y + height / 2);
+      };
+      mark().scrollIntoView({ block: "center", inline: "center" });
+      const { scrollLeft: left, scrollTop: top } = matrixPanel();
+      const target = hitMark();
+      assert((left > 0 || top > 0) && target === mark(), name + " distant object should be under the pointer");
+      target.dispatchEvent(new hw.MouseEvent("click", { bubbles: true, detail: 1 }));
+      checkViewport(
+        hostedHeading() === "public.orders_098" && matrixPanel().scrollLeft === left &&
+          matrixPanel().scrollTop === top && hitMark() === mark(),
+        name + " object selection should preserve the viewport",
+      );
+      matrixPanel().scrollTo(left, top);
+      const control = () => mark().parentElement;
+      control().focus({ preventScroll: true });
+      control().dispatchEvent(new hw.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      checkViewport(
+        matrixPanel().scrollLeft === left && matrixPanel().scrollTop === top &&
+          hd.activeElement === control(),
+        name + " keyboard selection should preserve the viewport and mark focus",
+      );
+    }
+    for (const [mapTab, name] of [[1, "Orbital map"], [3, "Arc diagram"]]) {
+      publish(distantIndexSnapshot, false);
+      hd.querySelectorAll("nav button")[mapTab].click();
+      if (mapTab === 1) zoomButton("Zoom in").click();
+      scrollMatrixToEnd();
+      const { scrollLeft: left, scrollTop: top } = matrixPanel();
+      assert(left > 0 || top > 0, name + " should scroll in the fixture");
+      publish(distantIndexSnapshot);
+      checkViewport(
+        matrixPanel().scrollLeft === left && matrixPanel().scrollTop === top,
+        name + " refresh should preserve the viewport",
+      );
+    }
+    publish(distantIndexSnapshot, false);
+    hd.querySelectorAll("nav button")[4].click();
+    const indexPanel = () => hd.querySelector(".pan");
+    const distantLink = () =>
+      [...indexPanel().querySelectorAll(".board button")].find((b) => b.textContent === "→ public.orders_099");
+    distantLink().scrollIntoView({ block: "center" });
+    const indexTop = indexPanel().scrollTop;
+    const indexLeft = indexPanel().scrollLeft;
+    const indexY = distantLink().getBoundingClientRect().top;
+    const indexLinkVisible = () => {
+      const { x, y, width, height } = distantLink().getBoundingClientRect();
+      return hd.elementFromPoint(x + width / 2, y + height / 2) === distantLink();
+    };
+    assert(indexTop > 0, "Large Reference index should scroll to the distant dependency");
+    assert(indexLinkVisible(), "Scrolled Reference index dependency should be visible");
+    distantLink().dispatchEvent(new hw.MouseEvent("click", { bubbles: true, detail: 1 }));
+    checkViewport(
+      hostedHeading() === "public.orders_098 → public.orders_099" &&
+        indexPanel().scrollTop === indexTop && indexPanel().scrollLeft === indexLeft &&
+        distantLink().getBoundingClientRect().top === indexY && indexLinkVisible(),
+      "Reference index pointer activation should keep the selected dependency in view",
+    );
+    indexPanel().scrollTo(indexLeft, indexTop);
+    distantLink().focus({ preventScroll: true });
+    distantLink().click();
+    checkViewport(
+      hd.activeElement === distantLink() && indexPanel().scrollTop === indexTop &&
+        indexPanel().scrollLeft === indexLeft,
+      "Reference index keyboard activation should preserve scroll and focus",
+    );
+    indexPanel().scrollTo(indexLeft, indexTop);
+    distantLink().focus({ preventScroll: true });
+    publish(distantIndexSnapshot);
+    checkViewport(
+      hd.activeElement === distantLink() && indexPanel().scrollTop === indexTop &&
+        indexPanel().scrollLeft === indexLeft && hostedHeading() === "public.orders_098 → public.orders_099",
+      "Hosted refresh should preserve Reference index scroll, dependency selection and focus",
+    );
+    publish(distantSnapshot, false);
+    host.height = "650";
+    hd.querySelectorAll("nav button")[5].click();
+    const catalog = () => hd.querySelector(".catalog");
+    const distantEntry = (name) => catalogButtons().find((b) => b.firstChild.textContent === name);
+    const catalogColumn = (name) => distantEntry(name).parentElement.querySelector(".catalog-column");
+    const hitCatalogEntry = (entry) => {
+      const { x, y, width, height } = entry.getBoundingClientRect();
+      return hd.elementFromPoint(x + width / 2, y + height / 2) === entry;
+    };
+    const clickCatalogEntry = (entry) => {
+      assert(hitCatalogEntry(entry), "Explorer result should be visible under the pointer: " + entry.firstChild.textContent);
+      entry.dispatchEvent(new hw.MouseEvent("click", { bubbles: true, detail: 1 }));
+    };
+    const distantName = "public.orders_105";
+    assert(catalogColumn("public.orders_000"), "An earlier Explorer object should start expanded");
+    const entry = distantEntry(distantName);
+    const catalogTop = catalog().getBoundingClientRect().top;
+    catalog().scrollTop = entry.getBoundingClientRect().top - catalogTop - catalog().clientHeight / 2;
+    hw.scrollTo(0, hd.documentElement.scrollHeight);
+    const entryTop = entry.getBoundingClientRect().top;
+    const pageScroll = hw.scrollY;
+    assert(pageScroll > 0, "Explorer fixture should have a scrolled page");
+    clickCatalogEntry(entry);
+    assert(
+      hostedHeading() === distantName && !catalogColumn("public.orders_000") &&
+        Math.abs(distantEntry(distantName).getBoundingClientRect().top - entryTop) < 1 &&
+        hitCatalogEntry(catalogColumn(distantName)),
+      "Explorer pointer selection should anchor the distant result when an earlier object collapses",
+    );
+    clickCatalogEntry(catalogColumn(distantName));
+    assert(hostedHeading() === distantName + ".id", "Visible Explorer column should open its details");
+    catalog().scrollTop = catalog().scrollHeight;
+    const lastName = "public.orders_109";
+    clickCatalogEntry(distantEntry(lastName));
+    assert(
+      hostedHeading() === lastName && hitCatalogEntry(distantEntry(lastName)) &&
+        hitCatalogEntry(catalogColumn(lastName)) && hw.scrollY === pageScroll &&
+        !hd.activeElement.closest(".catalog"),
+      "Explorer pointer selection should reveal expanded columns at the viewport edge without moving page or focus",
+    );
+    clickCatalogEntry(catalogColumn(lastName));
+    const catalogOffset = catalog().scrollTop;
+    const referenceButton = () => hd.querySelector(".path button");
+    referenceButton().focus({ preventScroll: true });
+    referenceButton().click();
+    checkViewport(
+      catalogOffset > 0 && catalog().scrollTop === catalogOffset &&
+        hd.activeElement === referenceButton() && hd.querySelector("aside > .proof"),
+      "Inspecting Explorer evidence should preserve the catalog scroll and reference focus",
+    );
+    publish(distantSnapshot);
+    checkViewport(
+      catalog().scrollTop === catalogOffset && hd.activeElement === referenceButton() &&
+        hd.querySelector("aside > .proof"),
+      "Explorer refresh should preserve a surviving path, reference focus and catalog scroll",
+    );
+    referenceButton().focus({ preventScroll: true });
+    publish({
+      ...distantSnapshot,
+      objects: distantSnapshot.objects.map((o) =>
+        o.id === "orders-0" ? { ...o, name: "orders_changed" } : o),
+    });
+    checkViewport(
+      referenceButton()?.textContent === "public.orders_changed" &&
+        hd.activeElement !== referenceButton() && !hd.querySelector("aside > .proof"),
+      "Explorer refresh should drop reference focus and evidence when a hop endpoint ID was reused",
+    );
+    publish(distantSnapshot);
+    referenceButton().focus({ preventScroll: true });
+    referenceButton().click();
+    publish({ ...distantSnapshot, relationships: [] });
+    checkViewport(
+      catalog().scrollTop === catalogOffset && !referenceButton() &&
+        !hd.activeElement.closest("#workspace") && !hd.querySelector("aside > .proof"),
+      "Explorer refresh should clear a removed reference while preserving catalog scroll",
+    );
+    publish(distantSnapshot);
+    catalog().scrollTop = catalogOffset;
+    chooseFocusedOption("Direction", "outgoing");
+    checkViewport(
+      catalog().scrollTop === catalogOffset,
+      "Changing Explorer direction should preserve catalog scroll",
+    );
+    catalog().scrollTop = catalogOffset;
+    catalogColumn(lastName).focus({ preventScroll: true });
+    publish(distantSnapshot);
+    checkViewport(
+      catalog().scrollTop === catalogOffset && hd.activeElement === catalogColumn(lastName),
+      "Explorer refresh should preserve catalog scroll and surviving focused column",
+    );
+    publish({
+      ...distantSnapshot,
+      columns: distantSnapshot.columns.map((c) => c.id === "last-id" ? { ...c, name: "renamed" } : c),
+    });
+    checkViewport(
+      hostedHeading() === lastName && hd.activeElement !== catalogColumn(lastName),
+      "Explorer refresh should drop selection and focus on a reused column ID",
+    );
+    assert(!viewportFailures.length, viewportFailures.join("; "));
+    host.height = "1200";
     publish(empty);
     assert(!hd.body.textContent.includes("orders"), "Host retained old object");
     await pick({

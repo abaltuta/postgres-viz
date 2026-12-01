@@ -89,13 +89,27 @@ type Snapshot struct {
 	// VisibleRelations records bindings for unqualified names in pg_get_viewdef
 	// under the capture connection's search_path. Used only during analysis.
 	VisibleRelations map[string]string `json:"-"`
-	// Views depending on a non-pinned generate_series overload, including excluded schemas.
-	SeriesOverloadViews map[string]bool              `json:"-"`
+	// Non-pinned generate_series dependencies by view, including excluded schemas.
+	SeriesOverloadViews map[string][]SeriesOverload  `json:"-"`
 	CatalogRelations    map[string]bool              `json:"-"`
+	HiddenRelations     map[string]bool              `json:"-"` // omitted non-catalog relations sharing a captured name
+	RowtypeRelations    map[string]map[string]string `json:"-"` // type name -> schema -> captured relation ID, empty for other types
 	CatalogOverloads    []Routine                    `json:"-"`
 	CallTypes           map[string]map[string]string `json:"-"` // type name -> schema -> OID
 	VisibleCallTypes    map[string]string            `json:"-"` // unqualified casts in deparsed definitions
 	VisibleRoutines     map[string]bool              `json:"-"` // unqualified calls in deparsed definitions
+	ColumnTypes         map[string]string            `json:"-"` // column ID -> type OID
+	TypeShapes          map[string]TypeShape         `json:"-"` // type OID -> composite, array, or domain identity
+	ConstraintIndexSQL  map[string]string            `json:"-"` // exclusion constraint -> backing index definition
+}
+
+type SeriesOverload struct {
+	Schema     string
+	Parameters []CallParameter
+}
+
+type TypeShape struct {
+	Relation, Element, Base string
 }
 
 // Routine contains catalog metadata used during analysis, never connection details.
@@ -105,13 +119,18 @@ type Routine struct {
 	HasSQLBody                                                  bool
 	ServerVersion                                               int
 	CallParameters                                              []CallParameter
-	SearchPath                                                  []string // nil means the caller supplies the search path
-	InputTypes                                                  *string  // pg_proc.proargtypes, used to compare overload identities
+	SearchPath                                                  []string          // nil means the caller supplies the search path
+	VariableConflict                                            string            // function-local plpgsql.variable_conflict
+	InputTypes                                                  *string           // pg_proc.proargtypes, used to compare overload identities
+	ArgRelations                                                []string          // declaration order, including OUT; empty IDs denote uncaptured or scalar types
+	ArgTypes                                                    []string          // type OIDs in declaration order, including OUT
+	TransitionRelations                                         map[string]string // a present empty ID denotes an unresolved transition alias
 }
 
 // CallParameter describes a parameter supplied by the caller. Procedures include OUT slots.
 type CallParameter struct {
 	Name                string
+	Mode                string // pg_proc.proargmodes
 	Defaulted, Variadic bool
 }
 

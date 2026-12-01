@@ -6,7 +6,50 @@ import (
 	"strings"
 )
 
-var maskTokens = regexp.MustCompile(`--[^\n]*|/\*|(?:\b[Ee])?'|\$(?:[a-zA-Z_]\w*)?\$|` + ident)
+// PostgreSQL accepts every high byte in an unquoted identifier or dollar tag.
+const scanIdentStart = `[a-zA-Z_\x{0080}-\x{10FFFF}]`
+const scanIdentContinue = `[a-zA-Z_0-9\x{0080}-\x{10FFFF}]`
+
+var maskTokens = regexp.MustCompile(`--[^\r\n]*|/\*|(?:\b[Ee])?'|\$(?:` +
+	scanIdentStart + scanIdentContinue + `*)?\$|` + quotedIdent + `|` +
+	scanIdentStart + `(?:` + scanIdentContinue + `|\$)*`)
+
+func blockCommentEnd(sql string) int {
+	depth, end := 1, 2
+	for depth > 0 && end < len(sql) {
+		switch {
+		case strings.HasPrefix(sql[end:], "/*"):
+			depth++
+			end += 2
+		case strings.HasPrefix(sql[end:], "*/"):
+			depth--
+			end += 2
+		default:
+			end++
+		}
+	}
+	return end
+}
+
+const sqlWhitespace = " \t\n\r\f\v"
+
+func trimSQLTrivia(sql string) string {
+	for {
+		sql = strings.TrimLeft(sql, sqlWhitespace)
+		switch {
+		case strings.HasPrefix(sql, "/*"):
+			sql = sql[blockCommentEnd(sql):]
+		case strings.HasPrefix(sql, "--"):
+			end := strings.IndexAny(sql, "\r\n")
+			if end < 0 {
+				return ""
+			}
+			sql = sql[end:]
+		default:
+			return sql
+		}
+	}
+}
 
 // maskSQL removes comments and literals from lexical analysis while retaining
 // identifiers. Consuming them whole keeps dollar signs within a name from
@@ -25,19 +68,7 @@ func maskSQL(sql string) string {
 		switch {
 		case strings.HasPrefix(tok, "--"):
 		case tok == "/*":
-			depth := 1
-			for depth > 0 && end < len(sql) {
-				switch {
-				case strings.HasPrefix(sql[end:], "/*"):
-					depth++
-					end += 2
-				case strings.HasPrefix(sql[end:], "*/"):
-					depth--
-					end += 2
-				default:
-					end++
-				}
-			}
+			end = start + blockCommentEnd(sql[start:])
 		case strings.HasSuffix(tok, "'"):
 			for end < len(sql) {
 				c := sql[end]
@@ -67,8 +98,8 @@ func maskSQL(sql string) string {
 		}
 		// Keep byte positions and line numbers usable against the routine body.
 		for i := start; i < end; i++ {
-			if sql[i] == '\n' {
-				out.WriteByte('\n')
+			if sql[i] == '\n' || sql[i] == '\r' {
+				out.WriteByte(sql[i])
 			} else {
 				out.WriteByte(' ')
 			}
@@ -122,7 +153,9 @@ func (a *analyzer) fallback() {
 			i += 2
 			parts = append(parts, folded(tokens[i]))
 		}
-		if kind != "" {
+		_, transition := a.r.TransitionRelations[parts[0]]
+		// Lexical fallback cannot determine whether a CTE shadows a transition alias.
+		if kind != "" && !(kind == "reads" && len(parts) == 1 && transition) {
 			if ids := a.matches(a.relations, parts); len(ids) == 1 {
 				a.addEdge(kind, ids[0], "fallback")
 			}

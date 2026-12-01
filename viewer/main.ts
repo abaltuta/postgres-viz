@@ -1,5 +1,6 @@
 import {
   readSnapshot,
+  type Evidence,
   type Relationship,
   type Snapshot,
   type SnapshotObject,
@@ -25,6 +26,15 @@ const colors = ["#c18da6", "#a99ccb", "#80aca4", "#c3ac75", "#8da8c2", "#c39985"
 const $ = <T extends Element>(selector: string) => document.querySelector<T>(selector)!;
 const workspace = $("#workspace");
 const picker = $<HTMLInputElement>("#file");
+const explorerSearch = '.explorer input[type="search"]';
+const controlEndpoints = new WeakMap<Element, readonly string[]>();
+type Disclosure = {
+  details: HTMLDetailsElement;
+  summary: HTMLElement;
+  endpoints: readonly string[];
+  signature: readonly (string | number | undefined)[];
+};
+let disclosures = new Map<string, Disclosure>();
 let data: Snapshot;
 let index: SnapshotIndex;
 let objects = new Map<string, SnapshotObject>();
@@ -173,7 +183,8 @@ function options(
   const select = el(wrap, "select");
   for (const [id, name] of choices) select.add(new Option(name, id));
   select.value = value;
-  select.onchange = () => change(select.value);
+  select.dataset.workspaceControl = JSON.stringify(["select", label]);
+  select.onchange = () => activateWorkspaceControl(select, true, () => change(select.value), true);
 }
 function label(id: string): string {
   return referenceLabel(id, objects, columns);
@@ -187,15 +198,16 @@ function openEndpoint(id: string, next: Tab = tab) {
   columnId = column?.id ?? "";
   pair = undefined;
   path = [];
+  const preservePane = tab === next && tab !== tabs[5] && tab !== tabs[6];
   tab = next;
-  draw();
+  draw(preservePane);
 }
 function openPair(value: Pair) {
   pair = value;
   objectId = value.source;
   columnId = "";
   path = [];
-  draw();
+  draw(true);
 }
 function error(message: string) {
   const node = $<HTMLElement>("#error");
@@ -206,6 +218,16 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   const next = readSnapshot(value);
   const nextIndex = new SnapshotIndex(next);
   preserve = preserve && data.database === next.database;
+  const search = preserve ? workspace.querySelector<HTMLInputElement>(explorerSearch + ":focus") : null;
+  const searchSelection = search
+    ? ([search.selectionStart, search.selectionEnd, search.selectionDirection ?? undefined] as const)
+    : undefined;
+  const focused = preserve ? document.activeElement : null;
+  const focusedKey =
+    focused instanceof HTMLElement || focused instanceof SVGElement
+      ? focused.dataset.workspaceControl
+      : undefined;
+  const previousDisclosures = disclosures;
   const previousObjects = objects;
   const previousColumns = columns;
   data = next;
@@ -309,7 +331,35 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     columns.size + " columns",
     pairs.filter(crossesOwners).length + " external object links",
   ].join(" / ");
-  draw();
+  draw(preserve);
+  if (searchSelection) {
+    const replacement = workspace.querySelector<HTMLInputElement>(explorerSearch);
+    replacement?.focus({ preventScroll: true });
+    replacement?.setSelectionRange(...searchSelection);
+  } else if (focused && focusedKey && (controlEndpoints.get(focused) ?? []).every(sameEndpoint)) {
+    workspaceControl(focusedKey)?.focus({ preventScroll: true });
+  }
+  if (preserve) {
+    let focus: Disclosure | undefined;
+    for (const [key, current] of disclosures) {
+      const previous = previousDisclosures.get(key);
+      if (
+        !previous ||
+        current.signature.length !== previous.signature.length ||
+        !current.signature.every((value, i) => value === previous.signature[i]) ||
+        current.endpoints.length !== previous.endpoints.length ||
+        !current.endpoints.every((id, i) => id === previous.endpoints[i] && sameEndpoint(id))
+      )
+        continue;
+      current.details.open = previous.details.open;
+      if (focused === previous.summary) focus = current;
+    }
+    if (focus) {
+      const container = focus.details.parentElement?.closest("details");
+      if (container) container.open = true;
+      focus.summary.focus({ preventScroll: true });
+    }
+  }
 }
 function parse(text: string, preserve: boolean, nextHostedRevision?: number) {
   load(JSON.parse(text), preserve, nextHostedRevision);
@@ -361,7 +411,11 @@ if (host) {
     });
 }
 
-function draw() {
+function draw(preservePane = false) {
+  const pane =
+    tab === tabs[0] ? "" : tab === tabs[5] || tab === tabs[6] ? ".catalog" : ".pan";
+  const previousPane = preservePane && pane ? workspace.querySelector(pane) : null;
+  const offsets = previousPane && ([previousPane.scrollLeft, previousPane.scrollTop] as const);
   const nav = $("nav");
   if (!nav.childElementCount)
     for (const title of tabs)
@@ -375,6 +429,7 @@ function draw() {
     else b.removeAttribute("aria-current");
   }
   workspace.replaceChildren();
+  disclosures = new Map();
   $<HTMLDetailsElement>("#visibility").hidden = !objects.size || tab === tabs[5];
   if (!objects.size) {
     el(workspace, "p", "This snapshot contains no objects.", "muted");
@@ -383,6 +438,7 @@ function draw() {
   if (tab === tabs[0]) overview();
   else if (tab === tabs[5] || tab === tabs[6]) explorer();
   else maps();
+  if (offsets) workspace.querySelector(pane)?.scrollTo(...offsets);
 }
 function layout(cls = "") {
   const grid = el(workspace, "div", undefined, "layout " + cls);
@@ -509,10 +565,20 @@ function overview() {
   const diagnostics = data.diagnostics;
   if (diagnostics.warnings.length || diagnostics.unresolved.length) {
     const details = el(aside, "details");
-    el(details, "summary", "Analysis diagnostics");
+    const summary = el(details, "summary", "Analysis diagnostics");
     for (const msg of diagnostics.warnings) el(details, "p", msg);
     for (const ref of diagnostics.unresolved)
       el(details, "p", label(ref.ownerId) + " · " + ref.identifier + " · " + ref.reason);
+    disclosures.set(JSON.stringify(["diagnostics", schema, targetSchema?.name]), {
+      details,
+      summary,
+      endpoints: diagnostics.unresolved.map((ref) => ref.ownerId),
+      signature: [
+        diagnostics.warnings.length,
+        ...diagnostics.warnings,
+        ...diagnostics.unresolved.flatMap((ref) => [ref.ownerId, ref.identifier, ref.reason]),
+      ],
+    });
   }
 }
 
@@ -528,19 +594,30 @@ function svg<K extends keyof SVGElementTagNameMap>(
   parent.append(node);
   return node;
 }
-function activateMapControl(
-  control: HTMLButtonElement | SVGGElement,
-  keyboard: boolean,
-  activate: () => void,
+function workspaceControl(key: string) {
+  return workspace.querySelector<HTMLElement | SVGElement>(
+    `[data-workspace-control="${CSS.escape(key)}"]`,
+  );
+}
+function bindWorkspaceControl(
+  control: HTMLElement | SVGElement,
+  key: string,
+  endpoints: readonly string[],
 ) {
-  const key = control.dataset.mapControl;
-  const restore = key !== undefined && keyboard && document.activeElement === control;
+  control.dataset.workspaceControl = key;
+  controlEndpoints.set(control, endpoints);
+}
+function activateWorkspaceControl(
+  control: HTMLElement | SVGElement,
+  restoreFocus: boolean,
+  activate: () => void,
+  preventScroll = false,
+) {
+  const key = control.dataset.workspaceControl;
+  const restore = key !== undefined && restoreFocus && document.activeElement === control;
   const context = tab;
   activate();
-  if (restore && tab === context)
-    workspace
-      .querySelector<HTMLElement | SVGElement>(`[data-map-control="${CSS.escape(key)}"]`)
-      ?.focus();
+  if (restore && tab === context) workspaceControl(key)?.focus({ preventScroll });
 }
 function mapButton(
   parent: Element,
@@ -549,26 +626,37 @@ function mapButton(
   fn: () => void,
   cls?: string,
   active?: boolean,
+  endpoints: readonly string[] = [],
 ) {
   const control = button(
     parent,
     title,
-    (event) => activateMapControl(control, event.detail === 0, fn),
+    (event) => activateWorkspaceControl(control, event.detail === 0, fn, tab === tabs[4]),
     cls,
     active,
   );
-  control.dataset.mapControl = key;
+  bindWorkspaceControl(control, key, endpoints);
   return control;
 }
-function svgButton(parent: Element, title: string, fn: () => void, cls = "", mapKey?: string) {
+function svgButton(
+  parent: Element,
+  title: string,
+  fn: () => void,
+  cls: string,
+  key: string,
+  endpoints: readonly string[],
+) {
   const g = svg(parent, "g", { role: "button", tabindex: 0, "aria-label": title, class: cls });
-  if (mapKey !== undefined) g.dataset.mapControl = mapKey;
+  bindWorkspaceControl(g, key, endpoints);
   svg(g, "title", {}, title);
-  g.addEventListener("click", (event) => activateMapControl(g, event.detail === 0, fn));
+  const preserveScroll = tab !== tabs[6];
+  g.addEventListener("click", (event) =>
+    activateWorkspaceControl(g, event.detail === 0, fn, preserveScroll),
+  );
   g.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      activateMapControl(g, true, fn);
+      activateWorkspaceControl(g, true, fn, preserveScroll);
     }
   });
   return g;
@@ -622,6 +710,7 @@ function maps() {
           () => openEndpoint(o.id),
           "entry",
           o.id === objectId,
+          [o.id],
         );
         for (const p of shownPairs.filter((p) => p.source === o.id))
           mapButton(
@@ -631,6 +720,7 @@ function maps() {
             () => openPair(p),
             "entry",
             p === pair,
+            [p.source, p.target],
           );
       }
     }
@@ -675,6 +765,7 @@ function maps() {
         () => openEndpoint(o.id),
         "",
         JSON.stringify(["object", o.id]),
+        [o.id],
       );
       const name = objectLabel(o, objects, false);
       if (matrix) {
@@ -720,6 +811,7 @@ function maps() {
         () => openPair(p),
         touches(p) ? "" : "dim",
         JSON.stringify(["pair", p.source, p.target]),
+        [p.source, p.target],
       );
       if (matrix)
         svg(g, "rect", {
@@ -768,7 +860,7 @@ function maps() {
   }
   el(aside, "small", pair ? "Directed dependency" : "Selected object");
   el(aside, "h2", pair ? label(pair.source) + " → " + label(pair.target) : label(objectId));
-  if (pair) for (const rel of pair.relationships) evidence(aside, rel);
+  if (pair) for (const rel of pair.relationships) evidence(aside, rel, "pair");
   else {
     objectDetail(aside);
     button(aside, "Visual neighborhood", () => openEndpoint(objectId, tabs[6]));
@@ -784,7 +876,7 @@ function objectDetail(parent: Element) {
   const detail = objects.get(objectId)?.detail;
   if (detail) el(parent, "pre", detail, "object-detail");
 }
-function evidence(parent: Element, rel: Relationship) {
+function evidence(parent: Element, rel: Relationship, context: string) {
   const proof = el(parent, "section", undefined, "proof");
   el(proof, "small", rel.provenance + " · " + rel.kind);
   el(proof, "h3", label(rel.source) + " → " + label(rel.target));
@@ -797,34 +889,53 @@ function evidence(parent: Element, rel: Relationship) {
         (rel.position === undefined ? "" : " · position " + rel.position),
     );
   const records = data.evidence.filter((e) => e.relationshipId === rel.id);
+  function capturedDefinition(owner: string, sql: string, record?: Evidence) {
+    const details = el(proof, "details");
+    const summary = el(details, "summary", "Captured definition");
+    details.open = !record?.snippet;
+    // A relationship can appear in both a selected path and same-object details.
+    disclosures.set(JSON.stringify(["definition", context, rel.id, record?.id]), {
+      details,
+      summary,
+      endpoints: rel.constraintId
+        ? [rel.source, rel.target, rel.constraintId]
+        : [rel.source, rel.target],
+      signature: [
+        rel.source,
+        rel.target,
+        rel.kind,
+        rel.provenance,
+        rel.constraintId,
+        rel.position,
+        owner,
+        sql,
+        record?.provenance,
+        record?.snippet,
+        record?.start,
+        record?.end,
+      ],
+    });
+    const definition = el(details, "pre");
+    if (record?.start !== undefined && record.end !== undefined) {
+      definition.append(sql.slice(0, record.start));
+      el(definition, "mark", sql.slice(record.start, record.end));
+      definition.append(sql.slice(record.end));
+    } else definition.textContent = sql;
+  }
   if (!records.length) {
     const def =
       rel.kind === "selects" && columns.has(rel.source)
         ? data.definitions.find((d) => d.ownerId === index.owner(rel.source))
         : undefined;
-    if (def) {
-      const details = el(proof, "details");
-      el(details, "summary", "Captured definition");
-      details.open = true;
-      el(details, "pre", def.sql);
-    } else el(proof, "p", "No SQL occurrence captured.", "muted");
+    if (def) capturedDefinition(def.ownerId, def.sql);
+    else el(proof, "p", "No SQL occurrence captured.", "muted");
   }
   const snapshotRevision = hostedRevision;
   for (const rec of records) {
     el(proof, "small", label(rec.ownerId) + " · " + rec.provenance);
     if (rec.snippet) el(proof, "pre", rec.snippet);
     const def = data.definitions.find((d) => d.ownerId === rec.ownerId);
-    if (def) {
-      const details = el(proof, "details");
-      el(details, "summary", "Captured definition");
-      details.open = !rec.snippet;
-      const sql = el(details, "pre");
-      if (rec.start !== undefined && rec.end !== undefined) {
-        sql.append(def.sql.slice(0, rec.start));
-        el(sql, "mark", def.sql.slice(rec.start, rec.end));
-        sql.append(def.sql.slice(rec.end));
-      } else sql.textContent = def.sql;
-    }
+    if (def) capturedDefinition(def.ownerId, def.sql, rec);
     if (host && snapshotRevision !== undefined)
       button(proof, "Open SQL in editor", () =>
         host.postMessage({ type: "openEvidence", evidenceId: rec.id, revision: snapshotRevision }),
@@ -842,10 +953,29 @@ function explorer() {
   search.value = filter;
   const catalog = el(side, "div", undefined, "catalog");
   function selectResult(event: MouseEvent, id: string) {
-    const restoreFocus = event.detail === 0 && document.activeElement === event.currentTarget;
+    const pointer = event.detail > 0;
+    const previous = event.currentTarget as HTMLButtonElement;
+    const restoreFocus = !pointer && document.activeElement === previous;
+    const expands = !filter && id !== objectId && !columns.has(id);
+    const scrollLeft = catalog.scrollLeft;
+    const offset = pointer
+      ? previous.getBoundingClientRect().top - catalog.getBoundingClientRect().top
+      : 0;
     openEndpoint(id);
-    if (restoreFocus)
-      workspace.querySelector<HTMLButtonElement>('.catalog .entry[aria-pressed="true"]')?.focus();
+    const nextCatalog = workspace.querySelector<HTMLElement>(".catalog");
+    const selected = nextCatalog?.querySelector<HTMLButtonElement>('.entry[aria-pressed="true"]');
+    if (restoreFocus) selected?.focus();
+    if (pointer && nextCatalog && selected) {
+      // Earlier rows can collapse, so anchor the selected result and leave room for its first new column.
+      const { top, bottom } = selected.getBoundingClientRect();
+      const firstColumn = expands && selected.parentElement?.querySelector(".catalog-column");
+      const resultBottom = firstColumn ? firstColumn.getBoundingClientRect().bottom : bottom;
+      const visibleOffset = Math.max(0, nextCatalog.clientHeight - (resultBottom - top));
+      nextCatalog.scrollTo(
+        scrollLeft,
+        top - nextCatalog.getBoundingClientRect().top - Math.min(Math.max(0, offset), visibleOffset),
+      );
+    }
   }
   function list() {
     catalog.replaceChildren();
@@ -860,13 +990,14 @@ function explorer() {
       const cols = columnsByObject.get(o.id) ?? [];
       const matches = matchesLabel(o.id);
       const row = el(group, "div", undefined, "list");
-      button(
+      const object = button(
         row,
         label(o.id),
         (event) => selectResult(event, o.id),
         "entry",
         objectId === o.id && !columnId,
       );
+      bindWorkspaceControl(object, JSON.stringify(["catalog", o.id]), [o.id]);
       if (objectId === o.id || term)
         for (const c of cols) {
           if (!matches && !matchesColumn(c)) continue;
@@ -877,6 +1008,7 @@ function explorer() {
             "entry catalog-column",
             columnId === c.id,
           );
+          bindWorkspaceControl(cb, JSON.stringify(["catalog", c.id]), [c.id]);
           el(cb, "small", c.type);
         }
     });
@@ -910,7 +1042,7 @@ function explorer() {
       if (visual) visualDirection = v as typeof visualDirection;
       else direction = v as typeof direction;
       path = [];
-      draw();
+      draw(true);
     },
   );
   options(
@@ -924,7 +1056,7 @@ function explorer() {
     (v) => {
       depth = v === "1" ? 1 : 2;
       path = [];
-      draw();
+      draw(true);
     },
   );
   const members = [
@@ -972,8 +1104,12 @@ function explorer() {
       a.length === b.length && a.every((r, i) => r.id === b[i]?.id);
     const choose = (value: Relationship[]) => {
       path = value;
-      draw();
+      draw(true);
     };
+    const pathKey = (value: Relationship[]) =>
+      value.map((r) => [r.id, r.source, r.target, r.kind, r.constraintId, r.position]);
+    const pathEndpoints = (value: Relationship[]) =>
+      value.flatMap((r) => (r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target]));
     if (visual) {
       const direct = [...new Set(paths.map((p) => p[0]).filter((r): r is Relationship => !!r))];
       const next = paths.filter((p) => p.length === 2);
@@ -1028,6 +1164,14 @@ function explorer() {
             choose(value);
           },
           inactive || (path.length && !active) ? "dim" : "",
+          JSON.stringify([
+            inactive ? "context" : "node",
+            root,
+            direction,
+            id,
+            ...pathKey(value),
+          ]),
+          [root, id, ...pathEndpoints(value)],
         );
         svg(g, "rect", {
           x,
@@ -1073,6 +1217,9 @@ function explorer() {
           wires,
           label(rel.source) + " " + rel.kind + " " + label(rel.target),
           () => choose(value),
+          "",
+          JSON.stringify(["wire", root, direction, ...pathKey(value)]),
+          [root, ...pathEndpoints(value)],
         );
         const active = value.every((r, i) => path[i]?.id === r.id);
         svg(g, "path", {
@@ -1102,12 +1249,18 @@ function explorer() {
         const row = el(main, "div", undefined, "path");
         p.forEach((rel, i) => {
           if (i) el(row, "span", direction === "incoming" ? "←" : "→");
-          button(
+          const value = p.slice(0, i + 1);
+          const control = button(
             row,
             label(endpoint(rel)),
-            () => choose(p.slice(0, i + 1)),
+            (event) => activateWorkspaceControl(control, event.detail === 0, () => choose(value), true),
             "",
-            same(path, p.slice(0, i + 1)),
+            same(path, value),
+          );
+          bindWorkspaceControl(
+            control,
+            JSON.stringify(["path", root, direction, pathKey(p), i]),
+            [root, ...pathEndpoints(p)],
           );
         });
       }
@@ -1121,7 +1274,7 @@ function explorer() {
     el(main, "h3", "Selected path");
     for (const [i, rel] of path.entries()) {
       el(main, "small", "Hop " + (i + 1));
-      evidence(main, rel);
+      evidence(main, rel, "hop " + i);
     }
   }
   const definition = data.definitions.find((d) => d.ownerId === root);
@@ -1137,23 +1290,40 @@ function explorer() {
     }
   }
   if (definition) {
-    const section = el(main, "details");
-    el(section, "summary", "Captured SQL");
-    el(section, "pre", definition.sql);
+    const details = el(main, "details");
+    const summary = el(details, "summary", "Captured SQL");
+    el(details, "pre", definition.sql);
+    disclosures.set(JSON.stringify(["object SQL", root]), {
+      details,
+      summary,
+      endpoints: [root],
+      signature: [definition.sql],
+    });
   }
   const keyPairs = data.relationships
     .filter((r) => r.kind === "fk" && r.constraintId === root)
     .sort((a, b) => a.position! - b.position!);
   if (keyPairs.length) {
     el(main, "h3", "Foreign key columns");
-    for (const rel of keyPairs) evidence(main, rel);
+    for (const rel of keyPairs) evidence(main, rel, "foreign key");
   }
   const locals = (columnId ? index.columnReferences(columnId) : data.relationships).filter(
     (r) => index.owner(r.source) === objectId && index.owner(r.target) === objectId,
   );
   if (locals.length) {
     const details = el(main, "details");
-    el(details, "summary", "Same-object details (" + locals.length + ")");
-    for (const r of locals) evidence(details, r);
+    const summary = el(details, "summary", "Same-object details (" + locals.length + ")");
+    for (const r of locals) evidence(details, r, "same object");
+    disclosures.set(JSON.stringify(["same object", root]), {
+      details,
+      summary,
+      endpoints: [
+        root,
+        ...locals.flatMap((r) =>
+          r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target],
+        ),
+      ],
+      signature: [details.innerHTML, ...locals.map((r) => r.id)],
+    });
   }
 }

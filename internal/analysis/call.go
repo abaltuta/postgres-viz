@@ -2,27 +2,23 @@ package analysis
 
 import (
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 
 	"postgres-viz/internal/snapshot"
 )
 
-func (a *analyzer) parsedCall(f node, kind string) {
-	if a.body != nil || a.policyParent != "" {
-		return // Already handled by the catalog call walk.
+func (a *analyzer) parsedCall(f node, kind string) string {
+	if a.body != nil || a.wholeRowParent != "" {
+		return "" // Already handled by the catalog call walk.
 	}
 	parts := names(f["funcname"])
 	ids := a.functions[last(parts)]
 	if len(ids) == 0 {
-		return
+		return ""
 	}
 	args := items(f["args"])
-	argNames := make([]string, len(args))
-	for i, arg := range args {
-		argNames[i] = str(child(arg, "NamedArgExpr"), "name")
-	}
+	argNames := callArgumentNames(args)
 	var candidates []string
 	for _, id := range ids {
 		if a.objs[id].Kind == kind && acceptsCall(a.signatures[id], argNames, f["func_variadic"] == true) {
@@ -55,21 +51,16 @@ func (a *analyzer) parsedCall(f node, kind string) {
 		label := strings.Join(parts, ".")
 		loc := num(f, "location")
 		pos := loc + a.delta
-		width := 0
-		if loc >= 0 && pos >= 0 && pos < len(a.sql) {
-			text := callText.FindString(a.sql[pos:])
-			tokens := callIdentifier.FindAllString(text, -1)
-			if len(tokens) == len(parts) && strings.HasPrefix(strings.TrimSpace(a.sql[pos+len(text):]), "(") {
-				for i := range tokens {
-					tokens[i] = folded(tokens[i])
-				}
-				if slices.Equal(tokens, parts) {
-					width = len(text)
-				}
-			}
+		left, right := pos, pos
+		if a.offset >= 0 && loc >= 0 && pos >= 0 && pos < len(a.sql) {
+			left, right = a.identifierSpan(pos, parts, true)
 		}
-		a.evidence(edge, loc, label, pos, pos+width)
+		a.evidence(edge, loc, label, left, right)
 	}
+	if len(ids) == 1 && !a.hiddenRoutines[ids[0]] {
+		return ids[0]
+	}
+	return ""
 }
 
 // An exact positional type match wins over candidates requiring coercion.
@@ -132,9 +123,6 @@ func (a *analyzer) exactOverloads(ids []string, args []any) []string {
 	return ids
 }
 
-var callText = regexp.MustCompile(`^(?:` + ident + `|\*)(?:\s*\.\s*(?:` + ident + `|\*))*`)
-var callIdentifier = regexp.MustCompile(ident)
-
 // SQL-standard bodies already have server-resolved call edges. Walk their
 // body for call locations, including occurrences inside utility statements.
 func (a *analyzer) catalogBodyCalls(v any) {
@@ -144,6 +132,9 @@ func (a *analyzer) catalogBodyCalls(v any) {
 			a.catalogBodyCalls(item)
 		}
 	case map[string]any:
+		if num(child(n, "MultiAssignRef"), "colno") > 1 {
+			return
+		}
 		if f := child(n, "FuncCall"); f != nil {
 			a.parsedCall(f, "function")
 		}
@@ -159,7 +150,77 @@ func (a *analyzer) catalogBodyCalls(v any) {
 	}
 }
 
+func callArgumentNames(args []any) []string {
+	names := make([]string, len(args))
+	for i, arg := range args {
+		names[i] = str(child(arg, "NamedArgExpr"), "name")
+	}
+	return names
+}
+
+func (w *plWalker) call(f node) {
+	id := w.parsedCall(f, "procedure")
+	args := items(f["args"])
+	s := newScope(nil)
+	params := w.signatures[id]
+	slots := make([]int, len(args))
+	if params == nil || !mapCallArguments(params, callArgumentNames(args), f["func_variadic"] == true, slots) {
+		w.expr(args, s)
+		return
+	}
+	for i, arg := range args {
+		mode := params[slots[i]].Mode
+		if named := child(arg, "NamedArgExpr"); named != nil {
+			arg = named["arg"]
+		}
+		if mode == "o" || mode == "b" {
+			if w.callOutputTarget(arg) && mode == "o" {
+				continue
+			}
+		}
+		w.expr(arg, s)
+	}
+}
+
+func (w *plWalker) callOutputTarget(arg any) bool {
+	if child(arg, "ParamRef") != nil {
+		return true
+	}
+	if ref := child(arg, "ColumnRef"); ref != nil && !expandsStar(ref["fields"]) {
+		return w.callVariableTarget(names(ref["fields"]))
+	}
+	// PostgreSQL requires a writable variable for each PL CALL output.
+	return false
+}
+
+func (w *plWalker) callVariableTarget(parts []string) bool {
+	if len(parts) == 0 || len(parts) > 3 {
+		return false
+	}
+	key := variableName{name: parts[0]}
+	fields := parts[1:]
+	if len(parts) >= 2 {
+		qualified := variableName{label: parts[0], name: parts[1]}
+		if _, bound := w.variables[qualified]; bound {
+			key, fields = qualified, parts[2:]
+		}
+	}
+	if row := w.triggerRows[key]; row != "" {
+		if len(fields) > 0 {
+			w.triggerFieldWrite(fields[0])
+		} else if row == "new" {
+			w.triggerRowWrite()
+		}
+	}
+	_, bound := w.variables[key]
+	return bound
+}
+
 func acceptsCall(params []snapshot.CallParameter, names []string, explicitVariadic bool) bool {
+	return mapCallArguments(params, names, explicitVariadic, nil)
+}
+
+func mapCallArguments(params []snapshot.CallParameter, names []string, explicitVariadic bool, slots []int) bool {
 	if params == nil {
 		return true // No signature metadata.
 	}
@@ -187,6 +248,11 @@ func acceptsCall(params []snapshot.CallParameter, names []string, explicitVariad
 		}
 		if slot < len(params) {
 			supplied[slot] = true
+		} else {
+			slot = len(params) - 1
+		}
+		if slots != nil {
+			slots[i] = slot
 		}
 	}
 	for i, p := range params {

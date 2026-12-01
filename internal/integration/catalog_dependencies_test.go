@@ -59,6 +59,20 @@ CREATE INDEX repeated_key ON dep.items(id,id);
 CREATE INDEX repeated_partial ON dep.items(id,id) WHERE id>0;
 CREATE INDEX covering ON dep.items(id) INCLUDE(payload);
 CREATE INDEX mixed ON dep.items(id,(id+1)) INCLUDE(payload) WHERE id>0 AND payload<>'';
+CREATE TABLE dep.row_inputs (id int, retired text, payload text, spare text);
+ALTER TABLE dep.row_inputs DROP COLUMN retired;
+ALTER TABLE dep.row_inputs
+ ADD CONSTRAINT constant_check CHECK (true),
+ ADD CONSTRAINT whole_check CHECK (hash_record(row_inputs) IS NOT NULL),
+ ADD CONSTRAINT mixed_check CHECK (id > 0 OR hash_record(row_inputs) IS NOT NULL),
+ ADD CONSTRAINT field_check CHECK ((row_inputs).payload <> '');
+CREATE INDEX whole_key ON dep.row_inputs ((hash_record(row_inputs)));
+CREATE INDEX whole_predicate ON dep.row_inputs (id) INCLUDE (payload) WHERE hash_record(row_inputs) > 0;
+CREATE INDEX whole_mixed ON dep.row_inputs ((id + hash_record(row_inputs)));
+CREATE INDEX scalar_expression ON dep.row_inputs ((length((row_inputs.*).payload)));
+CREATE INDEX constant_expression ON dep.row_inputs ((length('row_inputs.*')));
+CREATE TABLE dep.column_shadow (id int, column_shadow text);
+CREATE INDEX shadowed_row_name ON dep.column_shadow ((length(column_shadow)));
 CREATE FUNCTION shadow.leaf() RETURNS int LANGUAGE sql RETURN 3;
 CREATE FUNCTION shadow.argument_default(v int DEFAULT shadow.leaf()) RETURNS int LANGUAGE sql AS $$ SELECT $1 $$;
 CREATE FUNCTION dep.default_sql(v int DEFAULT shadow.argument_default()) RETURNS int LANGUAGE sql AS $$ SELECT $1 $$;
@@ -276,6 +290,28 @@ ALTER FUNCTION dep.default_sql(integer) SUPPORT shadow.planner;`)
 			has(t, got, edge{owner, "depends-on", "dep.items.payload", "catalog"}, name == "covering" || name == "mixed")
 			has(t, got, edge{owner, "reads", "dep.items.payload", "catalog"}, name == "mixed")
 		}
+	})
+	t.Run("whole_row_checks", func(t *testing.T) {
+		for _, name := range []string{"constant_check", "whole_check", "mixed_check", "field_check"} {
+			for _, col := range []string{"id", "payload", "spare", "retired"} {
+				want := col != "retired" && (name == "whole_check" || name == "mixed_check" || name == "field_check" && col == "payload")
+				has(t, got, edge{"dep.row_inputs." + name, "constrains", "dep.row_inputs." + col, "catalog"}, want)
+			}
+		}
+	})
+	t.Run("whole_row_indexes", func(t *testing.T) {
+		for _, name := range []string{"whole_key", "whole_predicate", "whole_mixed", "scalar_expression", "constant_expression"} {
+			for _, col := range []string{"id", "payload", "spare", "retired"} {
+				want := col != "retired" && (name == "whole_key" || name == "whole_predicate" || name == "whole_mixed" && col != "id")
+				has(t, got, edge{"dep.row_inputs." + name, "reads", "dep.row_inputs." + col, "parsed"}, want)
+			}
+		}
+		has(t, got, edge{"dep.row_inputs.whole_mixed", "reads", "dep.row_inputs.id", "catalog"}, true)
+		has(t, got, edge{"dep.row_inputs.whole_predicate", "indexes", "dep.row_inputs.id", "catalog"}, true)
+		has(t, got, edge{"dep.row_inputs.whole_predicate", "depends-on", "dep.row_inputs.payload", "catalog"}, true)
+		has(t, got, edge{"dep.row_inputs.scalar_expression", "reads", "dep.row_inputs.payload", "catalog"}, true)
+		has(t, got, edge{"dep.column_shadow.shadowed_row_name", "reads", "dep.column_shadow.column_shadow", "catalog"}, true)
+		has(t, got, edge{"dep.column_shadow.shadowed_row_name", "reads", "dep.column_shadow.id", "parsed"}, false)
 	})
 	t.Run("whole_policy_rows", func(t *testing.T) {
 		for _, name := range []string{"whole_policy", "check_whole", "shadow_policy", "field_policy", "constant_policy"} {

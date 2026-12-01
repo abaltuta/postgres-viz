@@ -53,6 +53,10 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 		return nil, nil, stageError(ctx, "cannot start catalog snapshot", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
+	// Compiling the large catalog query can cost more than executing it once.
+	if _, err = tx.Exec(ctx, "SET LOCAL jit = off"); err != nil {
+		return nil, nil, stageError(ctx, "cannot configure catalog snapshot", err)
+	}
 	var database string
 	var version int
 	if err = tx.QueryRow(ctx, "SELECT current_database(),current_setting('server_version_num')::int").Scan(&database, &version); err != nil {
@@ -66,11 +70,15 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 	}
 	s := snapshot.New(database, include, exclude)
 	s.VisibleRelations = map[string]string{}
-	s.SeriesOverloadViews = map[string]bool{}
+	s.SeriesOverloadViews = map[string][]snapshot.SeriesOverload{}
 	s.CatalogRelations = map[string]bool{}
+	s.HiddenRelations = map[string]bool{}
+	s.RowtypeRelations = map[string]map[string]string{}
 	s.CallTypes = map[string]map[string]string{}
 	s.VisibleCallTypes = map[string]string{}
 	s.VisibleRoutines = map[string]bool{}
+	s.ColumnTypes = map[string]string{}
+	s.TypeShapes = map[string]snapshot.TypeShape{}
 	hasBody := "false"
 	if version >= 140000 {
 		hasBody = "p.prosqlbody IS NOT NULL"
@@ -84,12 +92,25 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 	var routines []snapshot.Routine
 	_, err = pgx.ForEachRow(rows, []any{&category, &data}, func() error {
 		switch category {
-		case "catalog_relation":
+		case "catalog_relation", "hidden_relation":
 			var name string
 			if err := json.Unmarshal(data, &name); err != nil {
 				return err
 			}
-			s.CatalogRelations[name] = true
+			if category == "catalog_relation" {
+				s.CatalogRelations[name] = true
+			} else {
+				s.HiddenRelations[name] = true
+			}
+		case "rowtype_relation":
+			var typ struct{ Name, Schema, Relation string }
+			if err := json.Unmarshal(data, &typ); err != nil {
+				return err
+			}
+			if s.RowtypeRelations[typ.Name] == nil {
+				s.RowtypeRelations[typ.Name] = map[string]string{}
+			}
+			s.RowtypeRelations[typ.Name][typ.Schema] = typ.Relation
 		case "call_type":
 			var typ struct {
 				Name, Schema, OID string
@@ -112,11 +133,17 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 			}
 			s.VisibleRelations[r.Name] = r.ID
 		case "series_overload_view":
-			var id string
-			if err := json.Unmarshal(data, &id); err != nil {
+			var row struct {
+				ID, Schema               string
+				InputCount, DefaultCount int
+				ArgNames, ArgModes       []string
+			}
+			if err := json.Unmarshal(data, &row); err != nil {
 				return err
 			}
-			s.SeriesOverloadViews[id] = true
+			s.SeriesOverloadViews[row.ID] = append(s.SeriesOverloadViews[row.ID], snapshot.SeriesOverload{
+				Schema: row.Schema, Parameters: callParameters("f", row.InputCount, row.DefaultCount, row.ArgNames, row.ArgModes),
+			})
 		case "object":
 			var row struct {
 				snapshot.Object
@@ -129,12 +156,34 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 			if row.SQL != "" {
 				s.Definitions = append(s.Definitions, snapshot.Definition{OwnerID: row.ID, SQL: row.SQL})
 			}
-		case "column":
-			var c snapshot.Column
-			if err := json.Unmarshal(data, &c); err != nil {
+		case "type_shape":
+			var row struct {
+				snapshot.TypeShape
+				OID string
+			}
+			if err := json.Unmarshal(data, &row); err != nil {
 				return err
 			}
-			s.Columns = append(s.Columns, c)
+			s.TypeShapes[row.OID] = row.TypeShape
+		case "column":
+			var row struct {
+				snapshot.Column
+				TypeOID string
+			}
+			if err := json.Unmarshal(data, &row); err != nil {
+				return err
+			}
+			s.Columns = append(s.Columns, row.Column)
+			s.ColumnTypes[row.ID] = row.TypeOID
+		case "constraint_index":
+			var row struct{ ID, SQL string }
+			if err := json.Unmarshal(data, &row); err != nil {
+				return err
+			}
+			if s.ConstraintIndexSQL == nil {
+				s.ConstraintIndexSQL = map[string]string{}
+			}
+			s.ConstraintIndexSQL[row.ID] = row.SQL
 		case "routine", "catalog_overload":
 			var row struct {
 				snapshot.Routine
@@ -207,7 +256,7 @@ func callParameters(kind string, inputs, defaults int, names, modes []string) []
 		} else if kind != "p" {
 			continue
 		}
-		p := snapshot.CallParameter{Defaulted: input && seenInputs > inputs-defaults, Variadic: mode == "v"}
+		p := snapshot.CallParameter{Mode: mode, Defaulted: input && seenInputs > inputs-defaults, Variadic: mode == "v"}
 		if len(names) > 0 {
 			p.Name = names[i]
 		}

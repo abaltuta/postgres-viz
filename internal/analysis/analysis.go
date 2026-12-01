@@ -131,19 +131,21 @@ func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 
 type analyzer struct {
 	*catalog
-	p             *parser
-	r             snapshot.Routine
-	variables     plVariables
-	conflict      string
-	triggerRels   []string
-	view          bool
-	lineageOnly   bool // Propagate recursive slot origins without recording intermediate reads.
-	policyParent  string
-	sql           string
-	columnTokens  [][2]int
-	offset, delta int
-	plCallSites   map[int][]int
-	body          *sqlBodyDependencies
+	p              *parser
+	r              snapshot.Routine
+	variables      plVariables
+	parameterTypes map[variableName]string // Catalog argument types for SQL functions.
+	conflict       string
+	triggerRels    []string
+	view           bool
+	lineageOnly    bool // Propagate recursive slot origins without recording intermediate reads.
+	wholeRowParent string
+	wholeRowScope  *scope
+	sql            string
+	columnTokens   [][2]int
+	offset, delta  int
+	plCallSites    map[int][]int
+	body           *sqlBodyDependencies
 	// A known column replaces a relation-wide reference of the same kind.
 	whole, precise, uncertain map[string]bool
 }
@@ -161,6 +163,9 @@ func (a *analyzer) schemaMatches(ids []string, parts []string) []string {
 		}
 		// Routine bodies without SET search_path inherit the caller's settings.
 		if len(ids) > 0 && !a.isRoutine(ids[0]) && a.s.CatalogRelations[parts[0]] {
+			return nil
+		}
+		if len(ids) == 1 && !a.isRoutine(ids[0]) && a.s.HiddenRelations[parts[0]] {
 			return nil
 		}
 		return ids
@@ -256,7 +261,7 @@ func (a *analyzer) sqlRelation(rv node) string {
 	if schema != "" {
 		return a.rel(name, schema)
 	}
-	if (a.view || a.policyParent != "") && a.s.VisibleRelations != nil {
+	if (a.view || a.wholeRowParent != "") && a.s.VisibleRelations != nil {
 		return a.s.VisibleRelations[name]
 	}
 	ids := a.matches(a.relations, []string{name})
@@ -271,9 +276,9 @@ func (a *analyzer) sqlRelation(rv node) string {
 	return ""
 }
 func (a *analyzer) base(id string) binding {
-	b := binding{unknownWidth: id == ""}
+	b := binding{unknownWidth: id == "", baseRow: id != ""}
 	for _, c := range a.cols[id] {
-		b.columns = append(b.columns, output{name: c.Name, ids: []string{c.ID}})
+		b.columns = append(b.columns, output{name: c.Name, columnOrigins: columnOrigins{ids: []string{c.ID}, typ: a.s.ColumnTypes[c.ID]}})
 	}
 	return b
 }
@@ -283,9 +288,12 @@ func (a *analyzer) addEdge(kind, target, origin string) string {
 	}
 	if a.body != nil {
 		origin = a.body.relationOrigin(target, origin)
-		if origin == "" {
-			return ""
-		}
+	}
+	return a.recordEdge(kind, target, origin)
+}
+func (a *analyzer) recordEdge(kind, target, origin string) string {
+	if target == "" || origin == "" || a.lineageOnly {
+		return ""
 	}
 	id := kind + "|" + a.r.ID + "|" + target
 	if !a.edges[id] {
@@ -295,7 +303,7 @@ func (a *analyzer) addEdge(kind, target, origin string) string {
 	return id
 }
 func (a *analyzer) diagnostic(reason, identifier, snippet string, candidates []string) {
-	if a.lineageOnly || a.body != nil || a.policyParent != "" {
+	if a.lineageOnly || a.body != nil || a.wholeRowParent != "" {
 		return
 	}
 	a.s.Diagnostics.Unresolved = append(a.s.Diagnostics.Unresolved, snapshot.Diagnostic{
@@ -327,7 +335,7 @@ func (a *analyzer) finish() {
 		kind, id, _ := strings.Cut(key, "|")
 		if a.uncertain[key] {
 			a.addEdge(kind, id, "fallback")
-		} else if !a.precise[key] {
+		} else if !a.precise[key] || (a.body != nil && kind == "reads" && a.body.wholeRows[id]) {
 			a.addEdge(kind, id, "parsed")
 		}
 	}
@@ -362,33 +370,42 @@ func clip(s string, n int) string {
 	return s
 }
 func (a *analyzer) column(kind, id string, loc int, parts ...string) {
+	a.columnEdge(kind, id, loc, columnProof{}, parts...)
+}
+
+type columnProof struct {
+	whole     bool
+	parameter bool
+}
+
+func (a *analyzer) columnEdge(kind, id string, loc int, proof columnProof, parts ...string) {
 	parent := a.parents[id]
-	if a.policyParent != "" {
-		// pg_get_expr emits range.* for a consumed whole row. Scalar
-		// dependencies are already recorded by PostgreSQL.
-		if parent == a.policyParent && len(parts) >= 2 && last(parts) == "*" {
-			a.addEdge("reads", id, "parsed")
-		}
-		return
-	}
-	if parent == "" {
+	if parent == "" || a.wholeRowParent != "" || a.lineageOnly {
 		return
 	}
 	if a.view {
 		kind = "selects"
 	}
-	edge := a.addEdge(kind, id, "parsed")
+	origin := "parsed"
+	if a.body != nil {
+		if kind == "reads" {
+			origin = a.body.columnReadOrigin(id, parent, proof)
+		} else {
+			origin = a.body.relationOrigin(id, origin)
+		}
+	}
+	edge := a.recordEdge(kind, id, origin)
 	if edge == "" {
 		return
 	}
 	a.precise[kind+"|"+parent] = true
-	if a.body != nil && kind == "reads" {
+	if a.body != nil && kind == "reads" && origin == "catalog" {
 		return // Preserve the catalog evidence for SQL-standard reads.
 	}
 	pos := loc + a.delta
 	left, right := pos, pos
-	if a.offset >= 0 && loc >= 0 && pos >= 0 && pos < len(a.sql) {
-		left, right = a.columnSpan(pos, parts)
+	if len(parts) != 0 && a.offset >= 0 && loc >= 0 && pos >= 0 && pos < len(a.sql) {
+		left, right = a.identifierSpan(pos, parts, false)
 	}
 	a.evidence(edge, loc, strings.Join(parts, "."), left, right)
 }
@@ -437,8 +454,16 @@ func Analyze(ctx context.Context, s *snapshot.Snapshot, routines []snapshot.Rout
 		if o.Kind == "policy" {
 			c.policyPredicate(p, o, d)
 		}
+		if o.Kind == "index" {
+			c.indexExpression(p, o, d.SQL)
+		}
 		if o.Kind == "view" || o.Kind == "matview" {
 			owners = append(owners, snapshot.Routine{ID: o.ID, Schema: o.Schema, Name: o.Name, Language: "sql", Body: d.SQL, Definition: d.SQL})
+		}
+	}
+	for _, o := range s.Objects {
+		if sql := s.ConstraintIndexSQL[o.ID]; sql != "" {
+			c.indexExpression(p, o, sql)
 		}
 	}
 	for _, r := range owners {

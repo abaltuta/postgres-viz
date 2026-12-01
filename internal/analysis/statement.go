@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"slices"
 	"strings"
 
 	"postgres-viz/internal/snapshot"
@@ -223,10 +224,21 @@ func (a *analyzer) viewOutputLineage(out binding) {
 	}
 
 	dependencies := a.viewDependencies[a.r.ID]
+	owners := map[string]bool{}
+	for target := range dependencies {
+		if owner := a.parents[target]; owner != "" {
+			owners[owner] = true
+		} else {
+			owners[target] = true
+		}
+	}
 	for i, column := range columns {
-		for _, target := range out.columns[i].ids {
+		origins := out.columns[i].columnOrigins
+		for _, target := range origins.ids {
 			// A parsed view-wide reference is not catalog corroboration.
-			if a.parents[target] == "" || !dependencies[target] || column.ID == target {
+			owner := a.parents[target]
+			corroborated := dependencies[target] || (owners[owner] && slices.Contains(origins.whole, target))
+			if owner == "" || !corroborated || column.ID == target {
 				continue
 			}
 			id := "selects|" + column.ID + "|" + target

@@ -1,11 +1,16 @@
 package analysis
 
-import "postgres-viz/internal/snapshot"
+import (
+	"slices"
+
+	"postgres-viz/internal/snapshot"
+)
 
 type sqlBodyDependencies struct {
 	targets    map[string]string
 	relations  map[string]bool
 	classified map[string]bool
+	wholeRows  map[string]bool
 }
 
 func sqlBodyEdges(edges []snapshot.Relationship) map[string][]snapshot.Relationship {
@@ -19,7 +24,8 @@ func sqlBodyEdges(edges []snapshot.Relationship) map[string][]snapshot.Relations
 }
 
 func (a *analyzer) analyzeSQLBody(edges []snapshot.Relationship, classified map[string]bool) {
-	if len(edges) == 0 && !a.catalogCalls[a.r.ID] {
+	hasRowParameters := slices.ContainsFunc(a.r.ArgRelations, func(id string) bool { return id != "" })
+	if len(edges) == 0 && !a.catalogCalls[a.r.ID] && !hasRowParameters {
 		return
 	}
 	tree, err := a.p.parse(a.r.Definition, false)
@@ -32,7 +38,7 @@ func (a *analyzer) analyzeSQLBody(edges []snapshot.Relationship, classified map[
 		a.bindParameters(function)
 		body := function["sql_body"]
 		a.catalogBodyCalls(body)
-		if len(edges) == 0 {
+		if len(edges) == 0 && !hasRowParameters {
 			continue
 		}
 		a.body = &sqlBodyDependencies{targets: map[string]string{}, relations: map[string]bool{}, classified: classified}
@@ -91,6 +97,25 @@ func (d *sqlBodyDependencies) relationOrigin(target, origin string) string {
 		// Catalog capture keeps the more specific column dependency. The same
 		// relation can still have a separate table-wide operation such as DELETE.
 		return origin
+	}
+	return ""
+}
+
+func (d *sqlBodyDependencies) columnReadOrigin(target, owner string, proof columnProof) string {
+	if origin := d.relationOrigin(target, "parsed"); origin != "" {
+		return origin
+	}
+	if proof.whole && d.relations[owner] {
+		if d.targets[owner] != "" {
+			if d.wholeRows == nil {
+				d.wholeRows = map[string]bool{}
+			}
+			d.wholeRows[owner] = true
+		}
+		return "parsed"
+	}
+	if proof.parameter {
+		return "parsed"
 	}
 	return ""
 }

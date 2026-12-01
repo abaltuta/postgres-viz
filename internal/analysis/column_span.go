@@ -27,7 +27,7 @@ func columnTokens(sql string) (string, error) {
 	return string(b), err
 }
 
-func (a *analyzer) columnSpan(pos int, parts []string) (int, int) {
+func (a *analyzer) identifierSpan(pos int, parts []string, call bool) (int, int) {
 	if a.columnTokens == nil {
 		tree, _ := a.p.run(request{SQL: a.sql, ScanColumns: true})
 		a.columnTokens = make([][2]int, 0, len(items(tree)))
@@ -50,9 +50,9 @@ func (a *analyzer) columnSpan(pos int, parts []string) (int, int) {
 	start := i
 	for n, part := range parts {
 		if n > 0 {
-			// The raw tree locates (row).field at row. Include matched
-			// parentheses only when they surround that first operand.
-			if n == 1 {
+			// The raw tree locates (row).field and (label.row).field at
+			// their first identifier. Include parentheses around the operand.
+			if !call {
 				for word(i) == ")" && word(start-1) == "(" {
 					start--
 					i++
@@ -71,13 +71,13 @@ func (a *analyzer) columnSpan(pos int, parts []string) (int, int) {
 				i += 2
 			}
 		} else {
-			if raw == "" || folded(raw) != part {
+			if raw == "" || workerIdentifier(raw) != part {
 				return pos, pos
 			}
 			i++
 		}
 	}
-	if i <= start || i > len(ts) {
+	if i <= start || i > len(ts) || (call && word(i) != "(") {
 		return pos, pos
 	}
 	return ts[start][0], ts[i-1][1]

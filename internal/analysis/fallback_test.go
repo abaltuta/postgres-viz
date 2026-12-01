@@ -55,3 +55,22 @@ func TestFallbackIdentifierFolding(t *testing.T) {
 		t.Errorf("relationships = %v, want %v", got, want)
 	}
 }
+
+func TestFallbackLeavesTransitionAliasesUnresolved(t *testing.T) {
+	s := scopeCatalog()
+	r := snapshot.Routine{
+		ID: "routine", Schema: "public", Language: "plpgsql", Definition: "invalid",
+		Body:                `BEGIN PERFORM id FROM orders; PERFORM id FROM audit; PERFORM id FROM public.customers; END;`,
+		TransitionRelations: map[string]string{"orders": "customers", "audit": ""},
+	}
+	if err := Analyze(t.Context(), s, []snapshot.Routine{r}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range s.Relationships {
+		got = append(got, e.Kind+" "+e.Target+" "+e.Provenance)
+	}
+	if want := []string{"reads customers fallback"}; !slices.Equal(got, want) {
+		t.Errorf("relationships = %v, want %v", got, want)
+	}
+}

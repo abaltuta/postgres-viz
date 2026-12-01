@@ -175,9 +175,15 @@ func TestCaptureFixtures(t *testing.T) {
 			if name == "simple" && !t.Failed() {
 				t.Run("catalog_dependencies", func(t *testing.T) { exerciseCatalogDependencies(t, db, scan, read) })
 				exerciseViewLineage(t, db, scan, binary)
+				t.Run("series_lineage", func(t *testing.T) { exerciseSeriesLineage(t, db, scan, read) })
+				t.Run("composite_fields", func(t *testing.T) { exerciseCompositeFields(t, db, scan, read) })
 				exerciseLateralValues(t, db, scan, read)
 				exerciseImplicitInserts(t, db, scan, read)
 				exerciseRoutineResolution(t, db, scan, read)
+				t.Run("plpgsql_variable_conflict", func(t *testing.T) { exercisePLVariableConflict(t, fixture.String(), scan, read) })
+				t.Run("plpgsql_calls_and_defaults", func(t *testing.T) { exercisePLCallsAndDefaults(t, db, scan, read) })
+				t.Run("plpgsql_rowtypes", func(t *testing.T) { exercisePLRowtypes(t, db, scan, read) })
+				t.Run("catalog_bindings", func(t *testing.T) { exerciseCatalogBindings(t, db, scan, read) })
 				exerciseServerFeatures(t, db, major, scan)
 			}
 		})

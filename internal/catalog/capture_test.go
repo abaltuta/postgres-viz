@@ -27,8 +27,8 @@ func TestCallParameters(t *testing.T) {
 		kind string
 		want []snapshot.CallParameter
 	}{
-		{"f", []snapshot.CallParameter{{Name: "start"}, {Name: "scale", Defaulted: true}, {Name: "extras", Variadic: true, Defaulted: true}}},
-		{"p", []snapshot.CallParameter{{Name: "start"}, {Name: "result"}, {Name: "scale", Defaulted: true}, {Name: "extras", Variadic: true, Defaulted: true}}},
+		{"f", []snapshot.CallParameter{{Name: "start", Mode: "i"}, {Name: "scale", Mode: "b", Defaulted: true}, {Name: "extras", Mode: "v", Variadic: true, Defaulted: true}}},
+		{"p", []snapshot.CallParameter{{Name: "start", Mode: "i"}, {Name: "result", Mode: "o"}, {Name: "scale", Mode: "b", Defaulted: true}, {Name: "extras", Mode: "v", Variadic: true, Defaulted: true}}},
 	} {
 		got := callParameters(tc.kind, 3, 2, names, modes)
 		if !slices.Equal(got, tc.want) {
