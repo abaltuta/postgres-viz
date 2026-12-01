@@ -14,7 +14,7 @@ func TestRoutineGeneratedOutputNames(t *testing.T) {
 		name, query string
 		refs        map[string]string
 	}{
-		{"exists", `SELECT q."exists", q.amount FROM (SELECT EXISTS (SELECT id FROM customers), (SELECT total FROM orders LIMIT 1) AS amount) q`, map[string]string{`q."exists"`: "customers.id", "q.amount": "orders.total"}},
+		{"exists", `SELECT q."exists", q.amount FROM (SELECT EXISTS (SELECT id FROM customers), (SELECT total FROM orders LIMIT 1) AS amount) q`, map[string]string{`q."exists"`: "", "q.amount": "orders.total"}},
 		{"scalar subquery", `SELECT q.total FROM (SELECT (SELECT total FROM orders LIMIT 1)) q`, map[string]string{"q.total": "orders.total"}},
 		{"cycle", `WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT n FROM r) CYCLE n SET seen USING path SELECT bool_or(r.seen) FROM r`, nil},
 		{"search and cycle", `WITH RECURSIVE r(n, weight) AS (SELECT id, total FROM orders UNION ALL SELECT r.* FROM r WHERE NOT r.seen)

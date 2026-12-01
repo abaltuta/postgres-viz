@@ -63,6 +63,7 @@ type catalog struct {
 	functions        map[string][]string
 	signatures       map[string][]snapshot.CallParameter
 	inputTypes       map[string]*string
+	hiddenRoutines   map[string]bool
 	cols             map[string][]snapshot.Column
 	parents          map[string]string
 	edges            map[string]bool
@@ -75,9 +76,10 @@ func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 	c := &catalog{
 		s: s, objs: map[string]snapshot.Object{},
 		relations: map[string][]string{}, functions: map[string][]string{},
-		signatures: map[string][]snapshot.CallParameter{},
-		inputTypes: map[string]*string{},
-		cols:       map[string][]snapshot.Column{}, parents: map[string]string{},
+		signatures:     map[string][]snapshot.CallParameter{},
+		inputTypes:     map[string]*string{},
+		hiddenRoutines: map[string]bool{},
+		cols:           map[string][]snapshot.Column{}, parents: map[string]string{},
 		edges: map[string]bool{}, catalogCalls: map[string]bool{}, triggers: map[string][]string{},
 		viewDependencies: map[string]map[string]bool{},
 	}
@@ -92,6 +94,13 @@ func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 		c.functions[r.Name] = append(c.functions[r.Name], r.ID)
 		c.signatures[r.ID] = r.CallParameters
 		c.inputTypes[r.ID] = r.InputTypes
+	}
+	for _, r := range s.CatalogOverloads {
+		c.objs[r.ID] = snapshot.Object{ID: r.ID, Name: r.Name, Schema: r.Schema, Kind: r.Kind}
+		c.functions[r.Name] = append(c.functions[r.Name], r.ID)
+		c.signatures[r.ID] = r.CallParameters
+		c.inputTypes[r.ID] = r.InputTypes
+		c.hiddenRoutines[r.ID] = true
 	}
 	for _, col := range s.Columns {
 		c.cols[col.ObjectID] = append(c.cols[col.ObjectID], col)
@@ -112,7 +121,7 @@ func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 			c.viewDependencies[e.Source][e.Target] = true
 		}
 		if e.Kind == "executes" {
-			if p := c.objs[e.Source].ParentID; p != "" {
+			if p := c.objs[e.Source].ParentID; p != "" && !slices.Contains(c.triggers[e.Target], p) {
 				c.triggers[e.Target] = append(c.triggers[e.Target], p)
 			}
 		}
@@ -124,10 +133,12 @@ type analyzer struct {
 	*catalog
 	p             *parser
 	r             snapshot.Routine
-	variables     map[string]string
+	variables     plVariables
 	conflict      string
 	triggerRels   []string
 	view          bool
+	lineageOnly   bool // Propagate recursive slot origins without recording intermediate reads.
+	policyParent  string
 	sql           string
 	columnTokens  [][2]int
 	offset, delta int
@@ -146,9 +157,12 @@ func (a *analyzer) schemaMatches(ids []string, parts []string) []string {
 		return nil
 	case 1:
 		if a.r.SearchPath != nil {
-			return a.pathMatches(ids)
+			return a.pathMatches(ids, parts[0])
 		}
 		// Routine bodies without SET search_path inherit the caller's settings.
+		if len(ids) > 0 && !a.isRoutine(ids[0]) && a.s.CatalogRelations[parts[0]] {
+			return nil
+		}
 		return ids
 	}
 	schema := parts[len(parts)-2]
@@ -166,23 +180,34 @@ func (a *analyzer) isRoutine(id string) bool {
 	return kind == "function" || kind == "procedure"
 }
 
-func (a *analyzer) pathMatches(ids []string) []string {
+func (a *analyzer) lookupPath() []string {
+	path := a.r.SearchPath
+	if !slices.Contains(path, "pg_catalog") {
+		return append([]string{"pg_catalog"}, path...)
+	}
+	return path
+}
+
+func (a *analyzer) pathMatches(ids []string, name string) []string {
 	if len(ids) == 0 {
 		return nil
 	}
 	routine := a.isRoutine(ids[0])
 	var matches []string
 	seenTypes := map[string]bool{}
-	for _, schema := range a.r.SearchPath {
+	for _, schema := range a.lookupPath() {
 		if routine && schema == "pg_temp" {
 			continue // PostgreSQL searches temporary schemas only for relations and types.
 		}
 		// A runtime-dependent or unscanned schema can shadow a later table or
 		// contribute a better-matching overload. Do not guess across it.
-		if schema == "$user" || schema == "pg_temp" ||
+		if schema == "pg_catalog" && !routine && a.s.CatalogRelations[name] {
+			return nil
+		}
+		if schema != "pg_catalog" && (schema == "$user" || schema == "pg_temp" ||
 			(a.s.Schemas.Include != nil && !slices.Contains(a.s.Schemas.Include, schema)) ||
 			(a.s.Schemas.Include == nil && (slices.Contains(a.s.Schemas.Exclude, schema) ||
-				strings.HasPrefix(schema, "pg_") || schema == "information_schema")) {
+				strings.HasPrefix(schema, "pg_") || schema == "information_schema"))) {
 			return nil
 		}
 		for _, id := range ids {
@@ -231,7 +256,7 @@ func (a *analyzer) sqlRelation(rv node) string {
 	if schema != "" {
 		return a.rel(name, schema)
 	}
-	if a.view && a.s.VisibleRelations != nil {
+	if (a.view || a.policyParent != "") && a.s.VisibleRelations != nil {
 		return a.s.VisibleRelations[name]
 	}
 	ids := a.matches(a.relations, []string{name})
@@ -253,7 +278,7 @@ func (a *analyzer) base(id string) binding {
 	return b
 }
 func (a *analyzer) addEdge(kind, target, origin string) string {
-	if target == "" {
+	if target == "" || a.lineageOnly {
 		return ""
 	}
 	if a.body != nil {
@@ -270,7 +295,7 @@ func (a *analyzer) addEdge(kind, target, origin string) string {
 	return id
 }
 func (a *analyzer) diagnostic(reason, identifier, snippet string, candidates []string) {
-	if a.body != nil {
+	if a.lineageOnly || a.body != nil || a.policyParent != "" {
 		return
 	}
 	a.s.Diagnostics.Unresolved = append(a.s.Diagnostics.Unresolved, snapshot.Diagnostic{
@@ -279,6 +304,9 @@ func (a *analyzer) diagnostic(reason, identifier, snippet string, candidates []s
 	})
 }
 func (a *analyzer) recordCall(parts, ids []string, origin string) string {
+	if slices.ContainsFunc(ids, func(id string) bool { return a.hiddenRoutines[id] }) {
+		return ""
+	}
 	if len(ids) > 1 {
 		label := strings.Join(parts, ".")
 		a.diagnostic("ambiguous", label, label+"(...)", ids)
@@ -290,7 +318,7 @@ func (a *analyzer) recordCall(parts, ids []string, origin string) string {
 	return ""
 }
 func (a *analyzer) table(kind, id string) {
-	if id != "" && !a.view {
+	if id != "" && !a.view && !a.lineageOnly {
 		a.whole[kind+"|"+id] = true
 	}
 }
@@ -335,6 +363,14 @@ func clip(s string, n int) string {
 }
 func (a *analyzer) column(kind, id string, loc int, parts ...string) {
 	parent := a.parents[id]
+	if a.policyParent != "" {
+		// pg_get_expr emits range.* for a consumed whole row. Scalar
+		// dependencies are already recorded by PostgreSQL.
+		if parent == a.policyParent && len(parts) >= 2 && last(parts) == "*" {
+			a.addEdge("reads", id, "parsed")
+		}
+		return
+	}
 	if parent == "" {
 		return
 	}
@@ -398,6 +434,9 @@ func Analyze(ctx context.Context, s *snapshot.Snapshot, routines []snapshot.Rout
 		if o.Kind == "trigger" {
 			c.triggerPredicate(p, o, d)
 		}
+		if o.Kind == "policy" {
+			c.policyPredicate(p, o, d)
+		}
 		if o.Kind == "view" || o.Kind == "matview" {
 			owners = append(owners, snapshot.Routine{ID: o.ID, Schema: o.Schema, Name: o.Name, Language: "sql", Body: d.SQL, Definition: d.SQL})
 		}
@@ -414,7 +453,7 @@ func Analyze(ctx context.Context, s *snapshot.Snapshot, routines []snapshot.Rout
 			r.Definition = r.Body
 		}
 		a := &analyzer{
-			catalog: c, p: p, r: r, variables: map[string]string{},
+			catalog: c, p: p, r: r, variables: plVariables{},
 			triggerRels: c.triggers[r.ID], view: c.objs[r.ID].Kind == "view" || c.objs[r.ID].Kind == "matview",
 			whole: map[string]bool{}, precise: map[string]bool{}, uncertain: map[string]bool{},
 		}

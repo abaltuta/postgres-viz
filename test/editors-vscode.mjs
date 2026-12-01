@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import test from "node:test";
 import { EventEmitter } from "node:events";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import * as disk from "node:fs/promises";
@@ -246,11 +247,14 @@ delaySnapshot = () => {
   return delivered.promise;
 };
 const updatedSQL = sql + " -- recaptured";
-files.set(file.path, JSON.stringify({
-  ...snapshot,
-  database: "regenerated",
-  definitions: [{ ownerId: "inventory", sql: updatedSQL }],
-}));
+files.set(
+  file.path,
+  JSON.stringify({
+    ...snapshot,
+    database: "regenerated",
+    definitions: [{ ownerId: "inventory", sql: updatedSQL }],
+  }),
+);
 listeners.get("create")(file);
 listeners.get("change")(uri("/space folder/unrelated"));
 await published.promise;
@@ -279,7 +283,9 @@ assert.equal(listeners.has("change"), false);
 await setTimeout(150);
 assert.equal(sent.length, 3);
 
-console.log("VS Code provider loaded the viewer, refreshed snapshots, and opened verified evidence");
+console.log(
+  "VS Code provider loaded the viewer, refreshed snapshots, and opened verified evidence",
+);
 
 const launches = [];
 let behavior;
@@ -414,6 +420,7 @@ const onDisk = (target) =>
   });
 for (const target of [file, refreshedFile, importedFile, exportFile]) onDisk(target);
 vscode.Uri.joinPath = (base, ...parts) => onDisk(uri(posix.join(base.path, ...parts)));
+vscode.Uri.file = (path) => ({ ...uri(path), scheme: "file", fsPath: path });
 let afterDisplace;
 let allowHardLinks = true;
 let failPublish = false;
@@ -472,13 +479,24 @@ Object.assign(vscode.workspace, {
   },
 });
 Object.assign(vscode.workspace.fs, {
-  readFile: (target) => readFile(target.fsPath),
+  async readFile(target) {
+    try {
+      return await readFile(target.fsPath);
+    } catch (error) {
+      if (error.code === "ENOENT") error.code = "FileNotFound";
+      throw error;
+    }
+  },
   async writeFile(target, bytes) {
     await writeFile(target.fsPath, bytes);
   },
   async rename(from, to, options) {
     renames.push({ from, to, options });
-    await disk.rename(from.fsPath, to.fsPath);
+    if (options.overwrite) await disk.rename(from.fsPath, to.fsPath);
+    else {
+      await disk.link(from.fsPath, to.fsPath);
+      await disk.unlink(from.fsPath);
+    }
   },
   async delete(target) {
     await disk.unlink(target.fsPath);
@@ -495,12 +513,13 @@ const { activate } = await loadEditorModule("editors/vscode/extension.ts", {
       if (from === file.fsPath) await afterDisplace?.(to);
     },
     async link(from, to) {
-      if (!allowHardLinks || (failPublish && from.endsWith(".tmp"))) throw new Error("link failed");
+      if (!allowHardLinks) throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
+      if (failPublish && from.endsWith(".tmp")) throw new Error("link failed");
       await disk.link(from, to);
     },
   },
 });
-activate({
+const extensionContext = {
   extensionUri: uri("/extension with spaces"),
   asAbsolutePath: (relative) => "/extension with spaces/" + relative,
   subscriptions: [],
@@ -513,7 +532,8 @@ activate({
     store: async (id, value) => secrets.set(id, value),
     delete: async (id) => secrets.delete(id),
   },
-});
+};
+activate(extensionContext);
 
 quickPickLabels = ["Add connection"];
 const savedInputBox = vscode.window.showInputBox;
@@ -540,9 +560,7 @@ assert.equal(launches.at(-1).executable, "/extension with spaces/dist/" + name);
 assert.equal(launches.at(-1).options.env.DATABASE_URL, connection);
 assert.deepEqual(launches.at(-1).args.slice(3), ["--schema", "configured", "--no-fks"]);
 assert.deepEqual(executed, [["vscode.openWith", file, PRISM_EDITOR]]);
-assert.equal(renames.length, 1);
-assert.equal(posix.dirname(renames[0].from.path), workspaceFolder.path);
-assert.deepEqual(renames[0].options, { overwrite: true });
+assert.equal(renames.length, 0);
 assert.equal(cancellationDisposed, true);
 const snapshotText = (target) => readFile(target.fsPath, "utf8");
 assert.deepEqual(JSON.parse(await snapshotText(file)), snapshot);
@@ -555,17 +573,17 @@ await commands.get("postgresViz.refreshGraph")();
 assert.equal(launches.at(-1).options.signal.aborted, true);
 assert.equal(cancellationDisposed, true);
 assert.deepEqual(errors, []);
-assert.equal(renames.length, 1);
+assert.equal(renames.length, 0);
 
 behavior = (child) => queueMicrotask(() => child.emit("close", 1));
 await commands.get("postgresViz.refreshGraph")();
 assert.match(errors[0], /exit code 1/);
-assert.equal(renames.length, 1);
+assert.equal(renames.length, 0);
 assert.deepEqual(JSON.parse(await snapshotText(file)), snapshot);
 
 output = exportFile;
 await commands.get("postgresViz.exportGraphJson")();
-assert.equal(renames.length, 2);
+assert.equal(renames.length, 0);
 assert.deepEqual(JSON.parse(await snapshotText(exportFile)), snapshot);
 
 const refresh = commands.get("postgresViz.refreshGraph");
@@ -628,7 +646,6 @@ output = refreshedFile;
 await refresh();
 assert.equal(saveDialogs, 3, "switching profiles must open Save As even when database names match");
 assert.equal(launches.at(-1).options.env.DATABASE_URL, otherConnection);
-assert.equal(renames.at(-1).to, refreshedFile);
 assert.deepEqual(executed.at(-1), ["vscode.openWith", refreshedFile, PRISM_EDITOR]);
 assert.equal(await snapshotText(file), originalBytes);
 assert.equal(await snapshotText(refreshedFile), originalBytes);
@@ -638,7 +655,7 @@ await commands.get("postgresViz.connectionMenu")();
 settings.excludeSchemas = ["private"];
 await refresh();
 assert.equal(saveDialogs, 4, "changing capture settings must open Save As");
-assert.equal(renames.at(-1).to, refreshedFile);
+assert.equal(await snapshotText(refreshedFile), originalBytes);
 assert.deepEqual(launches.at(-1).args.slice(3), [
   "--schema",
   "configured",
@@ -712,3 +729,242 @@ assert.deepEqual(executed.at(-1), ["vscode.openWith", refreshedFile, PRISM_EDITO
 console.log(
   "VS Code capture commands refreshed matching files in place and preserved concurrent edits",
 );
+
+await test("Capture preserves a file created independently after Save As", async () => {
+  allowHardLinks = true;
+  output = importedFile;
+  await disk.unlink(output.fsPath);
+  const opened = executed.length;
+  behavior = async (child, destination) => {
+    await writeFile(output.fsPath, "independent", { flag: "wx" });
+    await completeCapture(child, destination);
+  };
+  await commands.get("postgresViz.load")();
+  assert.equal(await snapshotText(output), "independent");
+  assert.equal(executed.length, opened);
+  behavior = completeCapture;
+  await commands.get("postgresViz.load")();
+  assert.deepEqual(JSON.parse(await snapshotText(output)), newCapture);
+  behavior = async (child, destination) => {
+    await writeFile(output.fsPath, "edited after confirmation");
+    await completeCapture(child, destination);
+  };
+  await commands.get("postgresViz.load")();
+  behavior = completeCapture;
+  assert.equal(await snapshotText(output), "edited after confirmation");
+  assert.deepEqual(
+    (await disk.readdir(diskRoot)).filter((name) => name.startsWith(".pgviz-")),
+    [],
+  );
+  await disk.unlink(output.fsPath);
+  allowHardLinks = false;
+  await commands.get("postgresViz.load")();
+  assert.deepEqual(JSON.parse(await snapshotText(output)), newCapture);
+  allowHardLinks = true;
+});
+
+await test("Save As preserves provider edits after the final digest check", async () => {
+  output = importedFile;
+  const savedJoinPath = vscode.Uri.joinPath;
+  output.scheme = "remote";
+  vscode.Uri.joinPath = (base, ...parts) =>
+    Object.assign(savedJoinPath(base, ...parts), { scheme: base.scheme });
+  let destinationReads = 0;
+  filesystem.readFile = async (target) => {
+    const bytes = await readSnapshotFile(target);
+    if (target === output && ++destinationReads === 2) await writeFile(target.fsPath, edited);
+    return bytes;
+  };
+  try {
+    await commands.get("postgresViz.load")();
+    assert.equal(await snapshotText(output), edited);
+  } finally {
+    output.scheme = "file";
+    filesystem.readFile = readSnapshotFile;
+    vscode.Uri.joinPath = savedJoinPath;
+  }
+});
+
+await test("saved workspace recovers folder-scoped profiles after reorder and restart", async () => {
+  const sibling = uri("/other");
+  vscode.workspace.workspaceFile = uri("/project.code-workspace");
+  vscode.workspace.workspaceFolders = [{ uri: sibling }, { uri: workspaceFolder }];
+  activate(extensionContext);
+  await commands.get("postgresViz.connectionMenu")();
+  vscode.workspace.workspaceFolders = [{ uri: sibling }];
+  activate(extensionContext);
+  const previous = launches.length;
+  await commands.get("postgresViz.load")();
+  assert.equal(launches.length, previous + 1);
+  assert.equal(launches.at(-1).options.env.DATABASE_URL, connection);
+  quickPickLabels = ["Other connection", "Use connection"];
+  await commands.get("postgresViz.connectionMenu")();
+  await commands.get("postgresViz.load")();
+  assert.equal(launches.at(-1).options.env.DATABASE_URL, otherConnection);
+});
+
+await test("empty environment connection opens the connection prompt", async () => {
+  workspaceState.clear();
+  secrets.clear();
+  const before = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = "";
+  inputValues = [undefined];
+  try {
+    await commands.get("postgresViz.load")();
+    assert.equal(inputValues.length, 0);
+  } finally {
+    if (before === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = before;
+  }
+});
+
+await test("Add connection accepts socket userinfo and IPv6 zone IDs", () => {
+  for (const url of ["postgresql://alice@/ledger", "postgresql://[fe80::1%25en0]/ledger"]) {
+    assert.equal(validateConnection(url), undefined, url);
+  }
+});
+
+const { defaultProfileName } = await loadEditorModule("editors/vscode/connection-profiles.ts", {});
+await test("Add connection accepts explicit ports on socket URLs", () => {
+  for (const authority of [":5433", "alice@:5433"]) {
+    const url = "postgresql://" + authority + "/ledger";
+    assert.equal(validateConnection(url), undefined);
+    assert.equal(defaultProfileName(url), "ledger@localhost");
+  }
+  for (const port of ["bad", "65536"]) {
+    assert.match(validateConnection("postgresql://:" + port + "/ledger"), /connection URL/);
+  }
+});
+await test("Add connection rejects malformed escapes in paths and userinfo", () => {
+  for (const url of ["postgresql://db/bad%zz", "postgresql://alice:pw%@/reports"]) {
+    assert.match(validateConnection(url) ?? "", /connection URL/);
+  }
+  assert.equal(validateConnection("postgresql://al%69ce:p%40ss@/le%64ger"), undefined);
+  assert.equal(validateConnection("postgresql://db/%FF%2Fledger"), undefined);
+});
+await test("default profile name preserves database dot segments", () => {
+  assert.equal(defaultProfileName("postgresql://localhost/a/../b"), "a/../b@localhost");
+});
+
+const { openEvidence } = await loadEditorModule("editors/vscode/source.ts", { vscode });
+const query = "SELECT\n  id\nFROM item;";
+const querySnapshot = {
+  definitions: [{ ownerId: "inventory", sql: query }],
+  evidence: [{ ...evidence, start: query.indexOf("id"), end: query.length }],
+};
+vscode.workspace.getConfiguration = () => ({ get: () => [] });
+vscode.workspace.fs.readFile = async (target) => Buffer.from(files.get(target.path));
+await test("Open SQL excludes metadata and literals while matching quoted routine bodies", async () => {
+  for (const quote of ["'", "$tag$"]) {
+    const metadata = `COMMENT ON TABLE item IS ${quote}${sql}${quote};\n`;
+    for (const archived of [metadata, `SELECT ${quote}${sql}${quote};`]) {
+      files.set(workspaceSource.path, archived);
+      await openEvidence(snapshot, evidence.id);
+      assert.equal(shown.at(-1).document.uri.path, "/untitled");
+    }
+    const literal = quote === "'" ? "''--''" : "'--'";
+    const routine = `CREATE OR REPLACE FUNCTION rebuild() RETURNS void LANGUAGE sql AS ${quote}SELECT ${literal}; ${sql}${quote};`;
+    files.set(workspaceSource.path, metadata + routine);
+    await openEvidence(snapshot, evidence.id);
+    assert.equal(shown.at(-1).document.uri, workspaceSource);
+    assert.equal(
+      shown.at(-1).options.selection.start,
+      metadata.length + routine.indexOf(sql) + evidence.start,
+    );
+  }
+  const archived = uri("/space folder/archived/up.sql");
+  const findFiles = vscode.workspace.findFiles;
+  vscode.workspace.findFiles = async (pattern) =>
+    pattern.endsWith("up.sql") ? [archived, workspaceSource] : [];
+  try {
+    files.set(archived.path, "COMMENT ON TABLE item IS $$" + sql + "$$;");
+    files.set(workspaceSource.path, sql);
+    await openEvidence(snapshot, evidence.id);
+    assert.equal(shown.at(-1).document.uri, workspaceSource);
+  } finally {
+    vscode.workspace.findFiles = findFiles;
+  }
+});
+await test("Open SQL excludes HCL comments while retaining quoted and heredoc SQL", async () => {
+  const hcl = uri("/space folder/schema.hcl");
+  const findFiles = vscode.workspace.findFiles;
+  vscode.workspace.findFiles = async (pattern) => (pattern.endsWith(".hcl") ? [hcl] : []);
+  try {
+    for (const comment of ["# " + sql, "// " + sql, "/* " + sql + " */"]) {
+      files.set(hcl.path, comment);
+      await openEvidence(snapshot, evidence.id);
+      assert.equal(shown.at(-1).document.uri.path, "/untitled");
+      for (const field of [
+        'as = "# ' + sql + '"',
+        "as = <<-SQL\n-- # retired\n" + sql + "\n  SQL",
+      ]) {
+        files.set(hcl.path, comment + "\n" + field);
+        await openEvidence(snapshot, evidence.id);
+        assert.equal(shown.at(-1).document.uri, hcl);
+        assert.equal(
+          shown.at(-1).options.selection.start,
+          comment.length + 1 + field.indexOf(sql) + evidence.start,
+        );
+      }
+    }
+    vscode.workspace.findFiles = async (pattern) =>
+      pattern.endsWith(".hcl") ? [hcl] : [workspaceSource];
+    files.set(hcl.path, "# " + sql);
+    files.set(workspaceSource.path, sql);
+    await openEvidence(snapshot, evidence.id);
+    assert.equal(shown.at(-1).document.uri, workspaceSource);
+  } finally {
+    vscode.workspace.findFiles = findFiles;
+  }
+});
+await test("Open SQL maps multiline selections after a CR-terminated comment", async () => {
+  const contents =
+    "-- heading\r\n-- migration\rCREATE VIEW inventory AS " + query.replace("\n", "\r");
+  files.set(workspaceSource.path, contents);
+  await openEvidence(querySnapshot, evidence.id);
+  assert.equal(shown.at(-1).document.uri, workspaceSource);
+  assert.deepEqual(
+    shown.at(-1).options.selection,
+    new vscode.Range(contents.indexOf("id"), contents.length),
+  );
+});
+await test("Open SQL skips comments and finds the executable routine body", async () => {
+  const comments = [`/* outer /* nested */ ${sql} */\n`, `-- retired: ${sql}\n`];
+  for (const comment of comments) {
+    files.set(workspaceSource.path, comment);
+    await openEvidence(snapshot, evidence.id);
+    assert.equal(shown.at(-1).document.uri.path, "/untitled");
+  }
+  const retired = comments.join("");
+  const routine = `CREATE FUNCTION migrate() RETURNS void AS $body$ -- retired: ${sql}\n${sql} $body$ LANGUAGE sql;`;
+  files.set(workspaceSource.path, retired + routine);
+  await openEvidence(snapshot, evidence.id);
+  assert.equal(shown.at(-1).document.uri, workspaceSource);
+  assert.equal(
+    shown.at(-1).options.selection.start,
+    retired.length + routine.lastIndexOf(sql) + evidence.start,
+  );
+});
+
+await test("Open SQL accepts a routine body with a leading SQL comment", async () => {
+  const body = "-- current migration\n" + sql;
+  const routine = `CREATE FUNCTION migrate() RETURNS void AS $body$${body}$body$ LANGUAGE sql;`;
+  files.set(workspaceSource.path, routine);
+  await openEvidence(
+    { ...snapshot, definitions: [{ ownerId: "inventory", sql: body }] },
+    definitionEvidence.id,
+  );
+  assert.equal(shown.at(-1).document.uri, workspaceSource);
+  assert.equal(shown.at(-1).options.selection.start, routine.indexOf(body));
+});
+
+await test("Open SQL maps a multiline LF selection to its CRLF migration", async () => {
+  const contents = "-- migration\r\nCREATE VIEW inventory AS " + query.replaceAll("\n", "\r\n");
+  files.set(workspaceSource.path, contents);
+  await openEvidence(querySnapshot, evidence.id);
+  assert.equal(shown.at(-1).document.uri, workspaceSource);
+  assert.deepEqual(
+    shown.at(-1).options.selection,
+    new vscode.Range(contents.indexOf("id"), contents.length),
+  );
+});

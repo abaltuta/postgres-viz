@@ -17,7 +17,12 @@ func Serve(ctx context.Context, assets fs.FS, data []byte, browser bool, stdout,
 	if err != nil {
 		return err
 	}
+	defer func() { _ = listener.Close() }()
 	host := listener.Addr().String()
+	url := "http://" + host + "/?source=cli"
+	if _, err := fmt.Fprintln(stdout, url); err != nil {
+		return err
+	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
 			http.Error(w, "Invalid host", http.StatusForbidden)
@@ -64,8 +69,6 @@ func Serve(ctx context.Context, assets fs.FS, data []byte, browser bool, stdout,
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	defer func() { _ = server.Close() }()
-	url := "http://" + host + "/?source=cli"
-	_, _ = fmt.Fprintln(stdout, url)
 	if browser {
 		var cmd *exec.Cmd
 		switch runtime.GOOS {

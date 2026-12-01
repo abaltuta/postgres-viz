@@ -213,6 +213,42 @@ func expectCurrentParser(t *testing.T, expected, actual *snapshot.Snapshot) {
 		return ""
 	}
 	customers, orders := objectID("public", "table", "customers"), objectID("public", "table", "orders")
+	// The covering index stores payload as an INCLUDE attribute.
+	source := objectID("public", "index", "index_cover_lookup_idx")
+	payload := columnID(objectID("public", "table", "index_cover"), "payload")
+	oldRead, dependency := "reads|"+source+"|"+payload, "depends-on|"+source+"|"+payload
+	i := slices.IndexFunc(expected.Relationships, func(e snapshot.Relationship) bool { return e.ID == oldRead })
+	j := slices.IndexFunc(expected.Evidence, func(e snapshot.Evidence) bool { return e.RelationshipID == oldRead })
+	if i < 0 || j < 0 {
+		t.Fatal("frozen snapshot lacks the index INCLUDE read and its evidence")
+	}
+	expected.Relationships[i].ID, expected.Relationships[i].Kind = dependency, "depends-on"
+	expected.Evidence[j].RelationshipID = dependency
+	// Both expressions consume NEW as a composite value. Each field shares
+	// the source range of that row reference.
+	for _, row := range []struct {
+		function, relation, snippet string
+		start                       int
+	}{
+		{logOrder, orders, "INSERT INTO audit_log (table_name, payload) VALUES ('orders', to_jsonb(NEW))", 289},
+		{objectID("public", "function", "set_current_timestamp_updated_at()"), customers, "_new := NEW", 155},
+	} {
+		for _, c := range expected.Columns {
+			if c.ObjectID != row.relation {
+				continue
+			}
+			id := "reads|" + row.function + "|" + c.ID
+			if !slices.ContainsFunc(expected.Relationships, func(e snapshot.Relationship) bool { return e.ID == id }) {
+				expected.Relationships = append(expected.Relationships, snapshot.Relationship{
+					ID: id, Source: row.function, Target: c.ID, Kind: "reads", Provenance: "parsed",
+				})
+			}
+			end := row.start + len("NEW")
+			expected.Evidence = append(expected.Evidence, snapshot.Evidence{
+				RelationshipID: id, OwnerID: row.function, Provenance: "parsed", Snippet: row.snippet, Start: &row.start, End: &end,
+			})
+		}
+	}
 	customerOrders, orderStats := objectID("public", "view", "customer_orders"), objectID("public", "matview", "order_stats")
 	for _, projection := range []struct{ view, output, relation, input string }{
 		{customerOrders, "name", customers, "name"},

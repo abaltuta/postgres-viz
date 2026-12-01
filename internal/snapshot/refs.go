@@ -89,20 +89,53 @@ func unicodeIdentifier(text string) (string, int) {
 		return "", 0
 	}
 	tokens := scanned.Tokens
-	end := tokens[0].End
+	identifierEnd := tokens[0].End
+	end := identifierEnd
 	if len(tokens) > 1 && tokens[1].Token == pg.Token_UESCAPE {
 		if len(tokens) < 3 || tokens[2].Token != pg.Token_SCONST {
 			return "", 0
 		}
 		end = tokens[2].End
 	}
-	// Decode the escape form with PostgreSQL, using only the identifier tokens.
-	tree, err := pgquery.Parse("SELECT " + text[:end])
+	// Unicode string literals use the same escapes without clipping the decoded name.
+	body := strings.ReplaceAll(text[3:identifierEnd-1], `""`, `"`)
+	body = strings.ReplaceAll(body, "'", "''")
+	tree, err := pgquery.Parse("SELECT U&'" + body + "'" + text[identifierEnd:end])
 	if err != nil {
 		return "", 0
 	}
 	target := tree.Stmts[0].Stmt.GetSelectStmt().TargetList[0].GetResTarget()
-	return target.Val.GetColumnRef().Fields[0].GetString_().Sval, int(end)
+	return target.Val.GetAConst().GetSval().GetSval(), int(end)
+}
+
+func clipIdentifier(name string) string {
+	// PostgreSQL's default NAMEDATALEN is 64 including the trailing NUL.
+	const limit = 63
+	if len(name) <= limit {
+		return name
+	}
+	end := limit
+	for !utf8.RuneStart(name[end]) {
+		end--
+	}
+	return name[:end]
+}
+
+func (s *Snapshot) referenceRelation(schema, table string) (string, string) {
+	// A snapshot can come from a server compiled with a longer identifier limit.
+	clippedSchema := clipIdentifier(schema)
+	if schema != clippedSchema && !slices.ContainsFunc(s.Objects, func(o Object) bool {
+		return o.Schema == schema
+	}) {
+		schema = clippedSchema
+	}
+	clippedTable := clipIdentifier(table)
+	if table != clippedTable && !slices.ContainsFunc(s.Objects, func(o Object) bool {
+		return o.Schema == schema && o.Name == table && slices.Contains([]string{"table", "foreign", "view", "matview"}, o.Kind)
+	}) {
+		table = clippedTable
+	}
+	return schema, table
 }
 
 type ReferenceEvidence struct {
@@ -180,10 +213,23 @@ type Match struct {
 func (s *Snapshot) Find(term string) []Match {
 	labels, _ := s.referenceLabels()
 	fold := cases.Fold()
-	term = fold.String(term)
+	foldSearch := func(value string) string {
+		// Cherokee case folds to uppercase. x/text can leave lowercase output.
+		return strings.Map(func(r rune) rune {
+			switch {
+			case r >= 0x13F8 && r <= 0x13FD:
+				return r - (0x13F8 - 0x13F0)
+			case r >= 0xAB70 && r <= 0xABBF:
+				return r - (0xAB70 - 0x13A0)
+			default:
+				return r
+			}
+		}, fold.String(value))
+	}
+	term = foldSearch(term)
 	var matches []Match
 	add := func(id, kind string) {
-		if label := labels[id]; strings.Contains(fold.String(label), term) {
+		if label := labels[id]; strings.Contains(foldSearch(label), term) {
 			matches = append(matches, Match{kind, label})
 		}
 	}
@@ -234,10 +280,17 @@ func (s *Snapshot) QueryReferences(q ReferenceQuery) (References, error) {
 		}
 	}
 	columnOwners := make(map[string]string, len(s.Columns))
+	var schema, table, column, clippedColumn string
+	if columnNames != nil {
+		schema, table = s.referenceRelation(columnNames[0], columnNames[1])
+		column = columnNames[2]
+		clippedColumn = clipIdentifier(column)
+	}
 	for _, c := range s.Columns {
 		columnOwners[c.ID] = c.ObjectID
 		owner := owners[c.ObjectID]
-		if columnNames != nil && owner.Schema == columnNames[0] && owner.Name == columnNames[1] && c.Name == columnNames[2] {
+		if columnNames != nil && owner.Schema == schema && owner.Name == table &&
+			(c.Name == column || c.Name == clippedColumn && result.Column.Name != column) {
 			endpoint, result.Column = c.ID, c
 		}
 	}

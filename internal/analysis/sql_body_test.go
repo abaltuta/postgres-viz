@@ -22,11 +22,23 @@ func TestSQLBodyCatalogRelationKinds(t *testing.T) {
 			[]string{"amount", "account"}, []string{"reads:account", "reads:amount"}},
 		{"ambiguous-server-binding", "RETURN (SELECT amount FROM entries)",
 			[]string{"amount", "other_amount"}, []string{"depends-on:amount", "depends-on:other_amount"}},
+		{"visible twin", "BEGIN ATOMIC UPDATE entries SET amount=1; SELECT amount FROM other.entries; END",
+			[]string{"amount", "other_amount"}, []string{"reads:other_amount", "updates:amount"}},
+		{"excluded visible twin", "BEGIN ATOMIC UPDATE entries SET amount=1; SELECT amount FROM other.entries; END",
+			[]string{"other_amount"}, []string{"reads:other_amount"}},
 		{"unknown", "BEGIN ATOMIC LOCK TABLE public.entries; END",
 			[]string{"entries"}, []string{"depends-on:entries"}},
+		{"typed-parameter", "RETURN (p).amount",
+			[]string{"amount", "other_amount"}, []string{"depends-on:other_amount", "reads:amount"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := snapshot.New("test", nil, nil)
+			switch tc.name {
+			case "visible twin":
+				s.VisibleRelations = map[string]string{"entries": "entries"}
+			case "excluded visible twin":
+				s.VisibleRelations = map[string]string{}
+			}
 			s.Objects = []snapshot.Object{
 				{ID: "entries", Schema: "public", Name: "entries", Kind: "table"},
 				{ID: "other_entries", Schema: "other", Name: "entries", Kind: "table"},
@@ -43,7 +55,7 @@ func TestSQLBodyCatalogRelationKinds(t *testing.T) {
 				})
 			}
 			r := snapshot.Routine{ID: "fn", Schema: "other", Language: "sql", HasSQLBody: true,
-				Definition: "CREATE FUNCTION other.body() RETURNS int LANGUAGE SQL " + tc.body}
+				Args: "p public.entries", Definition: "CREATE FUNCTION other.body(p public.entries) RETURNS int LANGUAGE SQL " + tc.body}
 			if err := Analyze(t.Context(), s, []snapshot.Routine{r}); err != nil {
 				t.Fatal(err)
 			}

@@ -34,6 +34,7 @@ func TestSQLScopesAndWrites(t *testing.T) {
 	}{
 		{"using", "SELECT 1 FROM orders o, customers c JOIN audit a USING (id)", []string{"reads orders", "reads customers.id", "reads audit.id"}},
 		{"set limit", "SELECT 1 UNION ALL SELECT 2 LIMIT (SELECT count(id) FROM customers)", []string{"reads customers.id"}},
+		{"except reads both sides", "SELECT total FROM orders EXCEPT SELECT id FROM customers", []string{"reads orders.total", "reads customers.id"}},
 		{"set offset", "SELECT 1 INTERSECT SELECT 2 OFFSET (SELECT count(id) FROM orders)", []string{"reads orders.id"}},
 		{"simple limit and offset", "SELECT 1 LIMIT (SELECT count(id) FROM customers) OFFSET (SELECT count(id) FROM orders)", []string{"reads customers.id", "reads orders.id"}},
 		{"natural", "SELECT id FROM orders NATURAL JOIN customers", []string{"reads orders.id", "reads customers.id"}},

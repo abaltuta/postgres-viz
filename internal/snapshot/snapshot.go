@@ -89,10 +89,18 @@ type Snapshot struct {
 	// VisibleRelations records bindings for unqualified names in pg_get_viewdef
 	// under the capture connection's search_path. Used only during analysis.
 	VisibleRelations map[string]string `json:"-"`
+	// Views depending on a non-pinned generate_series overload, including excluded schemas.
+	SeriesOverloadViews map[string]bool              `json:"-"`
+	CatalogRelations    map[string]bool              `json:"-"`
+	CatalogOverloads    []Routine                    `json:"-"`
+	CallTypes           map[string]map[string]string `json:"-"` // type name -> schema -> OID
+	VisibleCallTypes    map[string]string            `json:"-"` // unqualified casts in deparsed definitions
+	VisibleRoutines     map[string]bool              `json:"-"` // unqualified calls in deparsed definitions
 }
 
 // Routine contains catalog metadata used during analysis, never connection details.
 type Routine struct {
+	Kind                                                        string
 	ID, Schema, Name, Args, Language, Body, Definition, Returns string
 	HasSQLBody                                                  bool
 	ServerVersion                                               int

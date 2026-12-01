@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -72,6 +73,53 @@ func TestRepeatedPLCallLocations(t *testing.T) {
 			t.Fatalf("occurrence %d: %+v", i, e)
 		}
 		lastEnd = *e.End
+	}
+}
+
+func TestExactCompetingCalls(t *testing.T) {
+	for _, catalog := range []bool{false, true} {
+		s := snapshot.New("test", nil, nil)
+		s.CallTypes = map[string]map[string]string{"int4": {"pg_catalog": "23"}, "text": {"pg_catalog": "25"}}
+		var routines []snapshot.Routine
+		for _, typ := range []string{"23", "25"} {
+			r := snapshot.Routine{ID: "f" + typ, Schema: "public", Name: "f", Kind: "function", InputTypes: &typ, CallParameters: []snapshot.CallParameter{{}}}
+			if !catalog && typ == "23" {
+				s.CatalogOverloads = append(s.CatalogOverloads, r)
+				continue
+			}
+			routines = append(routines, r)
+			s.Objects = append(s.Objects, snapshot.Object{ID: r.ID, Schema: r.Schema, Kind: r.Kind})
+			if catalog {
+				s.Relationships = append(s.Relationships, snapshot.Relationship{ID: "calls|caller|" + r.ID, Source: "caller", Target: r.ID, Kind: "calls", Provenance: "catalog"})
+			}
+		}
+		body := "SELECT public.f(7) + public.f('x'::pg_catalog.text) + public.f(NULL)"
+		def := "CREATE FUNCTION caller() RETURNS integer LANGUAGE sql BEGIN ATOMIC " + body + "; END"
+		if !catalog {
+			def = body
+		}
+		routines = append(routines, snapshot.Routine{ID: "caller", Name: "caller", Schema: "public", Language: "sql", Definition: def, Body: body, HasSQLBody: catalog})
+		if err := Analyze(t.Context(), s, routines); err != nil {
+			t.Fatal(err)
+		}
+		got := map[int]string{}
+		for _, e := range s.Evidence {
+			if e.Start != nil && e.End != nil && def[*e.Start:*e.End] == "public.f" {
+				got[*e.Start] = e.RelationshipID
+			}
+		}
+		want := map[int]string{strings.Index(def, "public.f('x'"): "calls|caller|f25"}
+		if catalog {
+			want[strings.Index(def, "public.f(7)")] = "calls|caller|f23"
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("catalog=%v evidence %v want %v", catalog, got, want)
+		}
+		for _, e := range s.Relationships {
+			if catalog && e.Provenance != "catalog" || !catalog && e.Target != "f25" {
+				t.Errorf("unexpected edge %+v", e)
+			}
+		}
 	}
 }
 

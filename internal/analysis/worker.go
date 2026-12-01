@@ -18,7 +18,6 @@ type request struct {
 	PL          bool
 	Assignment  bool
 	ScanColumns bool
-	RowVariable string
 	SQL         string
 }
 type response struct {
@@ -41,8 +40,6 @@ func Worker() error {
 		var err error
 		if req.ScanColumns {
 			raw, err = columnTokens(req.SQL)
-		} else if req.RowVariable != "" {
-			raw, err = rowtypeDeclaration(req.SQL, req.RowVariable)
 		} else if req.Assignment {
 			raw, err = parseAssignment(req.SQL)
 		} else if req.PL {

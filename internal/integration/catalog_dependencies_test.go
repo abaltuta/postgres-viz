@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -12,6 +13,15 @@ func exerciseCatalogDependencies(t *testing.T, db *pgx.Conn, scan func(...string
 CREATE SCHEMA shadow;
 CREATE TABLE public.shared (id int);
 CREATE TABLE shadow.shared (id int);
+CREATE TABLE dep.shared (id int);
+CREATE FUNCTION dep.update_visible() RETURNS int LANGUAGE sql BEGIN ATOMIC
+ UPDATE public.shared SET id=99; SELECT id FROM dep.shared; END;
+CREATE FUNCTION dep.read_twins() RETURNS int LANGUAGE sql
+ RETURN (SELECT max(id) FROM public.shared)+(SELECT max(id) FROM dep.shared);
+CREATE FUNCTION dep.read_visible() RETURNS int LANGUAGE sql RETURN (SELECT max(id) FROM public.shared);
+CREATE VIEW dep.builtin_series AS SELECT n FROM dep.shared, pg_catalog.generate_series(id,id+1) s(n);
+CREATE FUNCTION shadow.generate_series(text,text) RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE VIEW dep.custom_series AS SELECT n FROM dep.shared, shadow.generate_series(id::text,id::text) s(n);
 CREATE VIEW dep.shared_id AS SELECT id FROM public.shared;
 CREATE TABLE dep.items (id int, payload text);
 CREATE TABLE dep.part (id int, payload text) PARTITION BY RANGE (id);
@@ -32,11 +42,84 @@ CREATE TABLE dep.ref (id int, other text, CONSTRAINT fk FOREIGN KEY(id) REFERENC
 CREATE VIEW dep.system_id AS SELECT ctid FROM dep.items;
 CREATE VIEW dep.mixed_id AS SELECT ctid,id FROM dep.items;
 CREATE POLICY sys_policy ON dep.items USING (tableoid > 0);
+CREATE POLICY whole_policy ON dep.items USING (row_to_json(items) IS NOT NULL);
+CREATE POLICY check_whole ON dep.items WITH CHECK (row_to_json(items) IS NOT NULL);
+CREATE POLICY shadow_policy ON dep.items USING (EXISTS (SELECT 1 FROM (VALUES (7)) AS items(x) WHERE row_to_json(items) IS NOT NULL));
+CREATE POLICY field_policy ON dep.items USING (to_json((items).payload) IS NOT NULL);
+CREATE POLICY constant_policy ON dep.items USING (true);
+CREATE FUNCTION shadow.int_eq(integer,integer) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN $1=$2;
+CREATE OPERATOR shadow.=== (FUNCTION=shadow.int_eq, LEFTARG=integer, RIGHTARG=integer);
+CREATE POLICY op_policy ON dep.items USING (id OPERATOR(shadow.===) 1);
+CREATE VIEW dep.op_view AS SELECT id OPERATOR(shadow.===) 1 FROM dep.items;
+CREATE FUNCTION dep.op_sql() RETURNS boolean LANGUAGE sql RETURN 1 OPERATOR(shadow.===) 2;
+CREATE FUNCTION shadow.ranger(int,int) RETURNS int4range IMMUTABLE LANGUAGE sql RETURN int4range($1,$2);
+CREATE TABLE dep.ranges (id int, v int, CONSTRAINT span EXCLUDE USING gist (shadow.ranger(id,v) WITH &&));
+CREATE INDEX partial_key ON dep.items(id) WHERE id>0;
+CREATE INDEX repeated_key ON dep.items(id,id);
+CREATE INDEX repeated_partial ON dep.items(id,id) WHERE id>0;
+CREATE INDEX covering ON dep.items(id) INCLUDE(payload);
+CREATE INDEX mixed ON dep.items(id,(id+1)) INCLUDE(payload) WHERE id>0 AND payload<>'';
+CREATE FUNCTION shadow.leaf() RETURNS int LANGUAGE sql RETURN 3;
+CREATE FUNCTION shadow.argument_default(v int DEFAULT shadow.leaf()) RETURNS int LANGUAGE sql AS $$ SELECT $1 $$;
+CREATE FUNCTION dep.default_sql(v int DEFAULT shadow.argument_default()) RETURNS int LANGUAGE sql AS $$ SELECT $1 $$;
+CREATE FUNCTION dep.default_pl(v int DEFAULT shadow.argument_default()) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN v; END $$;
+CREATE FUNCTION dep.default_body(v int DEFAULT shadow.argument_default()) RETURNS int LANGUAGE sql RETURN v;
+CREATE FUNCTION dep.lower(text) RETURNS text LANGUAGE sql RETURN 'local';
+CREATE FUNCTION dep.lower(integer) RETURNS text LANGUAGE sql RETURN 'integer';
+CREATE AGGREGATE dep.mix(integer) (SFUNC=int4pl, STYPE=integer, INITCOND='0');
+CREATE FUNCTION dep.mix(text) RETURNS integer LANGUAGE sql RETURN 9;
+CREATE FUNCTION dep.agg() RETURNS integer LANGUAGE sql AS $$ SELECT dep.mix(7) FROM (VALUES(1),(2)) s(v) $$;
+CREATE FUNCTION dep.scalar() RETURNS integer LANGUAGE sql AS $$ SELECT dep.mix('x'::text) $$;
+CREATE FUNCTION dep.uncertain(i int) RETURNS integer LANGUAGE sql AS $$ SELECT dep.mix(i) $$;
+CREATE FUNCTION dep.over(integer) RETURNS integer LANGUAGE sql RETURN 1;
+CREATE FUNCTION dep.over(text) RETURNS integer LANGUAGE sql RETURN 2;
+CREATE FUNCTION dep.typed_calls() RETURNS integer LANGUAGE sql RETURN dep.over(7) + dep.over('x'::text);
+CREATE FUNCTION dep.mixed_calls() RETURNS integer LANGUAGE sql RETURN dep.mix(7) + dep.mix('x'::text);
+CREATE FUNCTION public.bare_pick(integer) RETURNS integer LANGUAGE sql RETURN 3;
+CREATE AGGREGATE dep.bare_pick(integer) (SFUNC=int4pl, STYPE=integer, INITCOND='0');
+CREATE FUNCTION dep.visible_call() RETURNS integer LANGUAGE sql RETURN public.bare_pick(7);
+CREATE TABLE dep.bindings (sqlstate text, sqlerrm text, item int, n int, "a.b" int);
+INSERT INTO dep.bindings VALUES ('from_table','after',42,43,31);
+CREATE FUNCTION dep.lexical_bindings() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE c CURSOR(n int) FOR SELECT n AS v; result text;
+BEGIN
+  BEGIN
+    SELECT sqlstate INTO result FROM dep.bindings;
+    RAISE EXCEPTION 'fixture';
+  EXCEPTION WHEN others THEN result := result || SQLSTATE;
+  END;
+  FOR item IN c(7) LOOP result := result || item.v; END LOOP;
+  RETURN result || (SELECT sqlerrm || item || n FROM dep.bindings);
+END $$;
+CREATE FUNCTION dep.dotted_assignment() RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE "r.dot" dep.bindings%ROWTYPE;
+BEGIN "r.dot"."a.b" := (SELECT "a.b" FROM dep.bindings); RETURN "r.dot"."a.b" + 1; END $$;
+CREATE FUNCTION dep.implicit_lower() RETURNS text LANGUAGE sql SET search_path=dep AS $$ SELECT lower('X'::text) $$;
+CREATE FUNCTION dep.explicit_lower() RETURNS text LANGUAGE sql SET search_path=dep,pg_catalog AS $$ SELECT lower('X'::text) $$;
+CREATE FUNCTION dep.integer_lower() RETURNS text LANGUAGE sql SET search_path=pg_catalog,dep AS $$ SELECT lower(3) $$;
+CREATE FUNCTION dep.catalog_first() RETURNS int LANGUAGE sql SET search_path=pg_catalog,dep,shadow AS $$ SELECT argument_default(id) FROM items LIMIT 1 $$;
+CREATE TABLE dep.pg_class(relname name);
+CREATE FUNCTION dep.user_class() RETURNS name LANGUAGE sql SET search_path=dep,pg_catalog AS $$ SELECT relname FROM pg_class LIMIT 1 $$;
+CREATE FUNCTION dep.builtin_class() RETURNS name LANGUAGE sql SET search_path=dep AS $$ SELECT relname FROM pg_class LIMIT 1 $$;
+CREATE FUNCTION dep.caller_class() RETURNS name LANGUAGE sql AS $$ SELECT relname FROM pg_class LIMIT 1 $$;
+CREATE FUNCTION dep.caller_lower() RETURNS text LANGUAGE sql AS $$ SELECT lower('X'::text) $$;
+CREATE FUNCTION dep.unscanned_first() RETURNS int LANGUAGE sql SET search_path=shadow,pg_catalog,dep AS $$ SELECT id FROM items LIMIT 1 $$;
 CREATE FUNCTION dep.sys_fn() RETURNS tid LANGUAGE SQL RETURN (SELECT ctid FROM dep.items LIMIT 1);`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	database := pgx.Identifier{db.Config().Database}.Sanitize()
+	var superuser bool
+	if err := db.QueryRow(t.Context(), "SELECT rolsuper FROM pg_roles WHERE rolname=current_user").Scan(&superuser); err != nil {
+		t.Fatal(err)
+	}
+	if superuser {
+		_, err := db.Exec(t.Context(), `CREATE FUNCTION shadow.planner(internal) RETURNS internal LANGUAGE internal AS 'generate_series_int4_support';
+ALTER FUNCTION dep.default_sql(integer) SUPPORT shadow.planner;`)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := db.Exec(t.Context(), "ALTER DATABASE "+database+" SET search_path = public, shadow"); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +171,128 @@ CREATE FUNCTION dep.sys_fn() RETURNS tid LANGUAGE SQL RETURN (SELECT ctid FROM d
 			}
 		}
 	})
+	t.Run("sql_body_visible_twins", func(t *testing.T) {
+		all, selected := edges(full), edges(scoped)
+		has(t, selected, edge{"dep.update_visible()", "updates", "dep.shared.id", "catalog"}, false)
+		has(t, selected, edge{"dep.update_visible()", "reads", "dep.shared.id", "catalog"}, true)
+		has(t, all, edge{"dep.update_visible()", "updates", "public.shared.id", "catalog"}, true)
+		has(t, all, edge{"dep.read_twins()", "reads", "dep.shared.id", "catalog"}, true)
+		has(t, all, edge{"dep.read_twins()", "reads", "public.shared.id", "catalog"}, true)
+		has(t, all, edge{"dep.read_visible()", "reads", "public.shared.id", "catalog"}, true)
+	})
+	t.Run("series_range_lineage", func(t *testing.T) {
+		selected := edges(scoped)
+		has(t, selected, edge{"dep.builtin_series.n", "selects", "dep.shared.id", "parsed"}, true)
+		has(t, selected, edge{"dep.custom_series.n", "selects", "dep.shared.id", "parsed"}, false)
+	})
 	got := edges(scoped)
+	t.Run("pl_scopes", func(t *testing.T) {
+		var value string
+		var number int
+		if err := db.QueryRow(t.Context(), "SELECT dep.lexical_bindings(), dep.dotted_assignment()").Scan(&value, &number); err != nil || value != "from_tableP00017after4243" || number != 32 {
+			t.Fatalf("PL results %q, %d, error %v", value, number, err)
+		}
+		for _, name := range []string{"sqlstate", "sqlerrm", "item", "n"} {
+			has(t, got, edge{"dep.lexical_bindings()", "reads", "dep.bindings." + name, "parsed"}, true)
+		}
+		has(t, got, edge{"dep.dotted_assignment()", "reads", "dep.bindings.a.b", "parsed"}, true)
+	})
+	t.Run("competing_calls", func(t *testing.T) {
+		var sum int
+		if err := db.QueryRow(t.Context(), "SELECT dep.agg()").Scan(&sum); err != nil || sum != 14 {
+			t.Fatalf("aggregate result %v, error %v", sum, err)
+		}
+		for _, caller := range []string{"agg()", "uncertain(i integer)", "scalar()"} {
+			has(t, got, edge{"dep." + caller, "calls", "dep.mix(text)", "parsed"}, caller == "scalar()")
+		}
+		names := map[string]string{}
+		for _, o := range scoped.Objects {
+			names[o.ID] = o.Schema + "." + o.Name
+		}
+		for _, e := range scoped.Relationships {
+			caller := names[e.Source]
+			if (caller != "dep.typed_calls()" && caller != "dep.mixed_calls()" && caller != "dep.visible_call()") || e.Kind != "calls" {
+				continue
+			}
+			var sql string
+			for _, d := range scoped.Definitions {
+				if d.OwnerID == e.Source {
+					sql = d.SQL
+				}
+			}
+			var suffix []string
+			for _, ev := range scoped.Evidence {
+				if ev.RelationshipID == e.ID && ev.End != nil {
+					suffix = append(suffix, sql[*ev.End:])
+				}
+			}
+			arg := "(7)"
+			if strings.Contains(names[e.Target], "(text)") {
+				arg = "('x'::text)"
+			}
+			if len(suffix) != 1 || !strings.HasPrefix(suffix[0], arg) {
+				t.Errorf("%s to %s evidence tails %q, want %q", caller, names[e.Target], suffix, arg)
+			}
+		}
+		for _, target := range []string{"dep.over(integer)", "dep.over(text)"} {
+			has(t, got, edge{"dep.typed_calls()", "calls", target, "catalog"}, true)
+		}
+		has(t, got, edge{"dep.mixed_calls()", "calls", "dep.mix(text)", "catalog"}, true)
+		has(t, got, edge{"dep.visible_call()", "calls", "public.bare_pick(integer)", "catalog"}, true)
+	})
+	t.Run("catalog_path", func(t *testing.T) {
+		all := edges(full)
+		for _, owner := range []string{"implicit_lower", "explicit_lower", "integer_lower"} {
+			for _, signature := range []string{"text", "integer"} {
+				want := owner == "explicit_lower" && signature == "text" || owner == "integer_lower" && signature == "integer"
+				has(t, all, edge{"dep." + owner + "()", "calls", "dep.lower(" + signature + ")", "parsed"}, want)
+			}
+		}
+		has(t, all, edge{"dep.catalog_first()", "reads", "dep.items.id", "parsed"}, true)
+		has(t, all, edge{"dep.catalog_first()", "calls", "shadow.argument_default(v integer)", "parsed"}, true)
+		for _, owner := range []string{"user_class", "builtin_class", "caller_class"} {
+			has(t, all, edge{"dep." + owner + "()", "reads", "dep.pg_class.relname", "parsed"}, owner == "user_class")
+		}
+		has(t, all, edge{"dep.caller_lower()", "calls", "dep.lower(text)", "parsed"}, false)
+		has(t, got, edge{"dep.unscanned_first()", "reads", "dep.items.id", "parsed"}, false)
+	})
+	t.Run("operator_calls", func(t *testing.T) {
+		for _, owner := range []string{"dep.items.op_policy", "dep.op_view", "dep.op_sql()"} {
+			has(t, got, edge{owner, "calls", "shadow.int_eq(integer, integer)", "catalog"}, true)
+		}
+	})
+	t.Run("exclusion_index", func(t *testing.T) {
+		owner := "dep.ranges.span"
+		for _, col := range []string{"id", "v"} {
+			has(t, got, edge{owner, "reads", "dep.ranges." + col, "catalog"}, true)
+		}
+		has(t, got, edge{owner, "calls", "shadow.ranger(integer, integer)", "catalog"}, true)
+	})
+	t.Run("index_expressions", func(t *testing.T) {
+		for _, name := range []string{"partial_key", "repeated_key", "repeated_partial", "covering", "mixed"} {
+			owner := "dep.items." + name
+			has(t, got, edge{owner, "indexes", "dep.items.id", "catalog"}, true)
+			has(t, got, edge{owner, "reads", "dep.items.id", "catalog"}, name == "partial_key" || name == "repeated_partial" || name == "mixed")
+			has(t, got, edge{owner, "depends-on", "dep.items.payload", "catalog"}, name == "covering" || name == "mixed")
+			has(t, got, edge{owner, "reads", "dep.items.payload", "catalog"}, name == "mixed")
+		}
+	})
+	t.Run("whole_policy_rows", func(t *testing.T) {
+		for _, name := range []string{"whole_policy", "check_whole", "shadow_policy", "field_policy", "constant_policy"} {
+			for _, col := range []string{"id", "payload"} {
+				has(t, got, edge{"dep.items." + name, "reads", "dep.items." + col, "parsed"}, name == "whole_policy" || name == "check_whole")
+			}
+		}
+		has(t, got, edge{"dep.items.field_policy", "reads", "dep.items.payload", "catalog"}, true)
+	})
+	t.Run("default_calls", func(t *testing.T) {
+		for _, caller := range []string{"default_sql", "default_pl", "default_body"} {
+			owner := "dep." + caller + "(v integer)"
+			has(t, got, edge{owner, "calls", "shadow.argument_default(v integer)", "catalog"}, true)
+			has(t, edges(full), edge{owner, "calls", "shadow.planner(internal)", "catalog"}, false)
+		}
+		has(t, got, edge{"shadow.argument_default(v integer)", "calls", "shadow.leaf()", "catalog"}, true)
+	})
 	t.Run("predicate_calls", func(t *testing.T) {
 		for _, rel := range []string{"part", "part1"} {
 			owner := "dep." + rel + ".check_call"

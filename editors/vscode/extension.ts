@@ -1,6 +1,15 @@
 import * as vscode from "vscode";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { link, mkdtemp, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
+import {
+  constants,
+  copyFile,
+  link,
+  mkdtemp,
+  realpath,
+  rename,
+  rmdir,
+  unlink,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { captureSnapshot, type CaptureConfiguration } from "./capture";
 import {
@@ -20,12 +29,15 @@ interface CaptureOrigin {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const workspaceId = vscode.workspace.workspaceFolders?.[0]?.uri.toString() ?? "no-folder";
+  const folders = vscode.workspace.workspaceFolders?.map((folder) => folder.uri.toString()) ?? [];
+  const firstFolder = folders[0] ?? "no-folder";
+  const workspaceId = vscode.workspace.workspaceFile?.toString() ?? firstFolder;
   const profiles = new ConnectionProfileStore(
     context.workspaceState,
     context.secrets,
     workspaceId,
-    `postgresViz.connectionString:${workspaceId}`,
+    `postgresViz.connectionString:${firstFolder}`,
+    folders.filter((folder) => folder !== workspaceId),
   );
   const connectionKey = randomBytes(32);
   const origins = new Map<string, CaptureOrigin>();
@@ -97,9 +109,9 @@ export function activate(context: vscode.ExtensionContext): void {
       const environmentConnection = process.env.DATABASE_URL;
       const connection =
         (await profiles.activeConnection()) ??
-        (environmentConnection === undefined
-          ? await saveProfile()
-          : { conn: environmentConnection, profile: undefined });
+        (environmentConnection
+          ? { conn: environmentConnection, profile: undefined }
+          : await saveProfile());
       if (!connection?.conn) return;
       const connectionId = createHmac("sha256", connectionKey)
         .update(JSON.stringify([connection.profile?.id, connection.conn]))
@@ -113,8 +125,9 @@ export function activate(context: vscode.ExtensionContext): void {
         origin.settings === JSON.stringify(originalSettings) &&
         (await matchesSnapshot(original, origin.digest)) &&
         (await supportsInPlaceRefresh(original));
-      const output = inPlace ? original : await chooseOutput();
-      if (!output) return;
+      const selected = inPlace ? { uri: original, digest: origin.digest } : await chooseOutput();
+      if (!selected) return;
+      const output = selected.uri;
       if (!inPlace && original && (await sameFile(original, output))) {
         throw new Error("Choose a different file to preserve the open snapshot.");
       }
@@ -140,7 +153,7 @@ export function activate(context: vscode.ExtensionContext): void {
               output,
               captured,
               controller.signal,
-              inPlace ? origin.digest : undefined,
+              selected.digest,
             );
             origins.set(output.toString(), {
               connectionId,
@@ -175,7 +188,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const output = await chooseOutput();
-    if (output) await writeSnapshot(output, snapshot);
+    if (output) await writeSnapshot(output.uri, snapshot, undefined, output.digest);
   }
 
   const register = (id: string, run: () => Promise<void>) =>
@@ -242,7 +255,7 @@ async function matchesSnapshot(uri: vscode.Uri, digest: string): Promise<boolean
   }
 }
 
-async function chooseOutput(): Promise<vscode.Uri | undefined> {
+async function chooseOutput(): Promise<{ uri: vscode.Uri; digest?: string } | undefined> {
   const workspace = vscode.workspace.workspaceFolders?.[0]?.uri;
   const defaultUri = workspace ? vscode.Uri.joinPath(workspace, "database.pgviz.json") : undefined;
   const output = await vscode.window.showSaveDialog({
@@ -252,7 +265,14 @@ async function chooseOutput(): Promise<vscode.Uri | undefined> {
   if (output && !output.path.endsWith(".pgviz.json")) {
     throw new Error("Choose a file name ending in .pgviz.json.");
   }
-  return output;
+  if (!output) return;
+  try {
+    const bytes = await vscode.workspace.fs.readFile(output);
+    return { uri: output, digest: snapshotDigest(bytes) };
+  } catch (error) {
+    if ((error as vscode.FileSystemError).code !== "FileNotFound") throw error;
+    return { uri: output };
+  }
 }
 
 async function supportsInPlaceRefresh(uri: vscode.Uri): Promise<boolean> {
@@ -270,37 +290,62 @@ async function supportsInPlaceRefresh(uri: vscode.Uri): Promise<boolean> {
 const changedDuringCapture =
   "The open snapshot changed during capture. Run refresh again to save a new snapshot.";
 
+async function moveNew(from: vscode.Uri, to: vscode.Uri): Promise<void> {
+  if (to.scheme !== "file") {
+    await vscode.workspace.fs.rename(from, to, { overwrite: false });
+    return;
+  }
+  try {
+    await link(from.fsPath, to.fsPath);
+  } catch (error) {
+    // Some local filesystems do not support hard links.
+    if (
+      !["EPERM", "ENOTSUP", "ENOSYS", "EOPNOTSUPP"].includes(
+        (error as NodeJS.ErrnoException).code ?? "",
+      )
+    )
+      throw error;
+    await copyFile(from.fsPath, to.fsPath, constants.COPYFILE_EXCL);
+  }
+  await vscode.workspace.fs.delete(from);
+}
+
 async function replaceCapture(
-  temporary: string,
-  destination: string,
+  temporary: vscode.Uri,
+  destination: vscode.Uri,
   digest: string,
   signal?: AbortSignal,
 ): Promise<void> {
   // The private, same-filesystem directory gives rename an unused backup name.
-  const directory = await mkdtemp(join(dirname(destination), ".pgviz-refresh-"));
-  const backup = join(directory, "original.pgviz.json");
+  const directory =
+    destination.scheme === "file"
+      ? await mkdtemp(join(dirname(destination.fsPath), ".pgviz-refresh-"))
+      : undefined;
+  const backup = directory
+    ? vscode.Uri.file(join(directory, "original.pgviz.json"))
+    : vscode.Uri.joinPath(destination, "..", `.pgviz-${randomUUID()}.backup`);
   try {
-    await rename(destination, backup);
+    if (directory) await rename(destination.fsPath, backup.fsPath);
+    else await vscode.workspace.fs.rename(destination, backup, { overwrite: false });
     try {
-      if (snapshotDigest(await readFile(backup)) !== digest) throw new Error(changedDuringCapture);
+      if (!(await matchesSnapshot(backup, digest))) throw new Error(changedDuringCapture);
       signal?.throwIfAborted();
-      // link fails atomically if another writer has recreated destination.
-      await link(temporary, destination);
+      await moveNew(temporary, destination);
     } catch (error) {
       try {
-        await link(backup, destination);
+        await moveNew(backup, destination);
       } catch {
-        throw new Error(`Could not restore the open snapshot. Its previous file is at ${backup}.`, {
+        const path = directory ? backup.fsPath : backup.toString();
+        throw new Error(`Could not restore the open snapshot. Its previous file is at ${path}.`, {
           cause: error,
         });
       }
-      await unlink(backup);
       throw error;
     }
-    await unlink(backup);
+    await vscode.workspace.fs.delete(backup);
   } finally {
     // Never remove a retained backup (including after a failed restore).
-    await rmdir(directory).catch(() => {});
+    if (directory) await rmdir(directory).catch(() => {});
   }
 }
 
@@ -320,12 +365,8 @@ async function writeSnapshot(
       throw new Error(changedDuringCapture);
     }
     signal?.throwIfAborted();
-    if (expectedDigest) {
-      await replaceCapture(temporary.fsPath, uri.fsPath, expectedDigest, signal);
-      await vscode.workspace.fs.delete(temporary);
-    } else {
-      await vscode.workspace.fs.rename(temporary, uri, { overwrite: true });
-    }
+    if (expectedDigest) await replaceCapture(temporary, uri, expectedDigest, signal);
+    else await moveNew(temporary, uri);
   } catch (error) {
     await vscode.workspace.fs.delete(temporary).then(undefined, () => undefined);
     throw error;

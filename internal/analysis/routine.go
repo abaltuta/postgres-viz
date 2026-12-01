@@ -30,6 +30,20 @@ func asciiLower(s string) string {
 		return r
 	}, s)
 }
+
+type variableName struct{ label, name string }
+
+// A datum can have several known row shapes when a trigger is shared.
+// An empty slice denotes a scalar or a record of unknown shape.
+type plVariables map[variableName][]string
+
+func (v plVariables) bind(label, name string, rows []string) {
+	v[variableName{name: name}] = rows
+	if label != "" {
+		v[variableName{label, name}] = rows
+	}
+}
+
 func (a *analyzer) parameters() {
 	if a.r.Args == "" || a.r.Definition == "" {
 		return
@@ -42,21 +56,24 @@ func (a *analyzer) parameters() {
 	if len(list) == 0 {
 		return
 	}
-	f := child(list[0], "stmt", "CreateFunctionStmt")
+	a.bindParameters(child(list[0], "stmt", "CreateFunctionStmt"))
+}
+
+func (a *analyzer) bindParameters(f node) {
 	count := 0
 	for _, v := range items(f["parameters"]) {
 		p := child(v, "FunctionParameter")
 		typ := child(p, "argType")
 		parts := names(typ["names"])
-		row := ""
+		var rows []string
 		if len(parts) > 0 && len(items(typ["arrayBounds"])) == 0 {
 			id := a.matches(a.relations, parts)
 			if len(id) == 1 {
-				row = id[0]
+				rows = id
 			}
 		}
 		if name := str(p, "name"); name != "" {
-			a.variables[name] = row
+			a.variables.bind(a.r.Name, name, rows)
 		}
 		mode := str(p, "mode")
 		// PL/pgSQL numbers every declared parameter, including output variables.
@@ -64,13 +81,14 @@ func (a *analyzer) parameters() {
 			continue
 		}
 		count++
-		a.variables[fmt.Sprintf("$%d", count)] = row
+		a.variables.bind(a.r.Name, fmt.Sprintf("$%d", count), rows)
 	}
 }
 
 type plDeclaration struct {
 	name, alias string
 	datum       node
+	rowtype     *rowtypeDecl
 }
 
 type plWalker struct {
@@ -78,6 +96,7 @@ type plWalker struct {
 	// The JSON omits block.initvarnos. Match declarations to their BEGIN
 	// and consume blocks in source order, including blocks sharing a line.
 	blocks map[int][][]*plDeclaration
+	datums []any
 }
 
 var plToken = regexp.MustCompile(ident + `|\$\d+|<<|>>|\S`)
@@ -145,6 +164,23 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 			continue
 		}
 		switch token {
+		case "exception":
+			// The parser creates both handler datums at EXCEPTION, in
+			// declaration order, but omits their numbers from the block JSON.
+			for _, name := range []string{"sqlstate", "sqlerrm"} {
+				key := datumKey{name, line}
+				byName[key] = append(byName[key], &plDeclaration{})
+			}
+		case "for":
+			// An integer FOR creates its own datum. Preserve its place in
+			// declaration order even if another block reuses its name and line.
+			for j := i + 2; j < len(tokens) && word(j) != ";" && !strings.EqualFold(word(j), "loop"); j++ {
+				if word(j) == "." && word(j+1) == "." && tokens[j][1] == tokens[j+1][0] {
+					key := datumKey{folded(word(i + 1)), line + strings.Count(masked[t[0]:tokens[i+1][0]], "\n")}
+					byName[key] = append(byName[key], &plDeclaration{})
+					break
+				}
+			}
 		case "declare":
 			declaring = true
 		case "begin":
@@ -159,6 +195,7 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 			if strings.EqualFold(word(i+1), "alias") && strings.EqualFold(word(i+2), "for") {
 				d.alias = folded(word(i + 3))
 			} else {
+				d.rowtype = declaredRowtype(tokens, word, i+1)
 				key := datumKey{d.name, line}
 				byName[key] = append(byName[key], d)
 			}
@@ -168,14 +205,28 @@ func (w *plWalker) declarations(masked string) map[datumKey][]*plDeclaration {
 	return byName
 }
 
-func (a *analyzer) localVariables(f node, masked string) *plWalker {
-	w := &plWalker{a, map[int][][]*plDeclaration{}}
-	byName := w.declarations(masked)
+func (w *plWalker) localVariables(f node, masked string, byName map[datumKey][]*plDeclaration) {
+	a := w.analyzer
 	a.conflict = "error"
 	if m := conflictDirective.FindStringSubmatch(masked); m != nil {
 		a.conflict = strings.ToLower(m[1])
 	}
-	for _, d := range items(f["datums"]) {
+	w.datums = items(f["datums"])
+	scoped := map[int]bool{}
+	visitDMLTree(f["action"], func(n node) {
+		if rec := child(n, "PLpgSQL_stmt_forc", "var", "PLpgSQL_rec"); rec != nil {
+			scoped[num(rec, "dno")] = true
+		}
+	})
+	for _, d := range w.datums {
+		for _, field := range w.cursorFields(child(d, "PLpgSQL_var")) {
+			scoped[num(obj(field), "varno")] = true
+		}
+	}
+	for i, d := range w.datums {
+		if scoped[i] {
+			continue
+		}
 		v := child(d, "PLpgSQL_var")
 		if v == nil {
 			v = child(d, "PLpgSQL_rec")
@@ -184,9 +235,13 @@ func (a *analyzer) localVariables(f node, masked string) *plWalker {
 			continue
 		}
 		name := str(v, "refname")
-		_, exists := a.variables[name]
+		_, exists := a.variables[variableName{name: name}]
 		line := num(v, "lineno")
 		if exists && line == 0 {
+			continue
+		}
+		if len(a.triggerRels) > 0 && line == 0 && (i == num(f, "new_varno") || i == num(f, "old_varno")) {
+			a.variables.bind(a.r.Name, name, a.triggerRels)
 			continue
 		}
 		key := datumKey{name, line}
@@ -194,23 +249,36 @@ func (a *analyzer) localVariables(f node, masked string) *plWalker {
 			group[0].datum = v
 			byName[key] = group[1:]
 		} else {
-			a.variables[name] = a.declarationRow(v)
+			a.variables.bind("", name, a.declarationRows(v))
 			w.fragments(v, false)
 		}
 	}
-	return w
 }
 
-func (a *analyzer) declarationRow(v node) string {
+func (w *plWalker) cursorFields(v node) []any {
+	if v["cursor_explicit_expr"] == nil {
+		return nil
+	}
+	row := num(v, "cursor_explicit_argrow")
+	if row < 0 {
+		return nil
+	}
+	return items(child(w.datums[row], "PLpgSQL_row")["fields"])
+}
+
+func (a *analyzer) declarationRows(v node) []string {
 	parts := declaredType.FindStringSubmatch(strings.TrimSpace(str(child(v, "datatype", "PLpgSQL_type"), "typname")))
 	if parts == nil || num(v, "lineno") == 0 {
-		return ""
+		return nil
 	}
 	typ, schema := folded(parts[1]), ""
 	if parts[2] != "" {
 		schema, typ = typ, folded(parts[2])
 	}
-	return a.rel(typ, schema)
+	if id := a.rel(typ, schema); id != "" {
+		return []string{id}
+	}
+	return nil
 }
 func (a *analyzer) analyze() error {
 	a.parameters()
@@ -238,9 +306,13 @@ func (a *analyzer) analyze() error {
 		a.plCallSites[line] = append(a.plCallSites[line], span[0])
 		previous = span[0]
 	}
+	w := &plWalker{analyzer: a, blocks: map[int][][]*plDeclaration{}}
+	byName := w.declarations(masked)
 	tree, err := a.p.parse(a.r.Definition, true)
+	var recovered map[*plDeclaration]string
+	initialErr := err
 	if err != nil {
-		tree, err = a.retryRowtype(err)
+		tree, recovered, err = a.retryRowtype(err, byName)
 		if err != nil {
 			return err
 		}
@@ -250,7 +322,10 @@ func (a *analyzer) analyze() error {
 		return errors.New("empty PL/pgSQL parse")
 	}
 	f := child(funcs[0], "PLpgSQL_function")
-	w := a.localVariables(f, masked)
+	w.localVariables(f, masked, byName)
+	if !a.restoreRowtypes(f, recovered) {
+		return initialErr
+	}
 	if len(a.triggerRels) > 0 {
 		w.triggerWrites(f)
 	}
@@ -352,6 +427,13 @@ func (a *plWalker) fragments(v any, dynamic bool) {
 			a.fragments(item, dynamic)
 		}
 	case map[string]any:
+		if ret := child(n, "PLpgSQL_stmt_return"); ret != nil && a.r.Returns == "trigger" {
+			value := str(child(ret, "expr", "PLpgSQL_expr"), "query")
+			switch strings.ToLower(strings.TrimSpace(value)) {
+			case "old", "new":
+				return
+			}
+		}
 		if block := child(n, "PLpgSQL_stmt_block"); block != nil {
 			a.block(block)
 			return
@@ -368,6 +450,20 @@ func (a *plWalker) fragments(v any, dynamic bool) {
 		}
 		for _, k := range slices.Sorted(maps.Keys(n)) {
 			switch k {
+			case "PLpgSQL_stmt_fori", "PLpgSQL_stmt_forc":
+				stmt := obj(n[k])
+				for _, key := range []string{"lower", "upper", "step", "argquery"} {
+					a.fragments(stmt[key], false)
+				}
+				outer := a.variables
+				a.variables = maps.Clone(outer)
+				v := child(stmt, "var", "PLpgSQL_var")
+				if k == "PLpgSQL_stmt_forc" {
+					v = child(stmt, "var", "PLpgSQL_rec")
+				}
+				a.variables.bind(str(stmt, "label"), str(v, "refname"), nil)
+				a.fragments(stmt["body"], false)
+				a.variables = outer
 			case "PLpgSQL_stmt_perform", "PLpgSQL_stmt_call":
 				stmt := obj(n[k])
 				expr := child(stmt, "expr", "PLpgSQL_expr")
@@ -394,17 +490,30 @@ func (a *plWalker) block(block node) {
 		}
 		for _, d := range groups[0] {
 			if d.alias != "" {
-				if row, ok := a.variables[d.alias]; ok {
-					a.variables[d.name] = row
+				if rows, ok := a.variables[variableName{name: d.alias}]; ok {
+					a.variables.bind(str(block, "label"), d.name, rows)
 				}
 			} else if d.datum != nil {
+				blockVars := a.variables
+				if fields := a.cursorFields(d.datum); len(fields) > 0 {
+					a.variables = maps.Clone(blockVars)
+					for _, field := range fields {
+						a.variables.bind("", str(obj(field), "name"), nil)
+					}
+				}
 				a.fragments(d.datum, false)
-				a.variables[d.name] = a.declarationRow(d.datum)
+				a.variables = blockVars
+				a.variables.bind(str(block, "label"), d.name, a.declarationRows(d.datum))
 			}
 		}
 	}
 	a.fragments(block["body"], false)
-	a.fragments(block["exceptions"], false)
+	if exceptions := block["exceptions"]; exceptions != nil {
+		a.variables = maps.Clone(a.variables)
+		a.variables.bind("", "sqlstate", nil)
+		a.variables.bind("", "sqlerrm", nil)
+		a.fragments(exceptions, false)
+	}
 	a.variables = outer
 }
 
@@ -444,12 +553,6 @@ func (a *analyzer) callStatementSource(sql string, line int, command string) {
 }
 
 func (a *analyzer) fragment(sql string, mode int, dynamic bool, line int, command string) {
-	if a.r.Returns == "trigger" {
-		switch strings.ToLower(strings.TrimSpace(sql)) {
-		case "old", "new":
-			return
-		}
-	}
 	if mode >= 3 {
 		if err := a.assignment(sql); err != nil {
 			a.diagnostic("missing", "PL/pgSQL expression", clip(sql, 240), nil)

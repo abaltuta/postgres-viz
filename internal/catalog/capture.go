@@ -66,6 +66,11 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 	}
 	s := snapshot.New(database, include, exclude)
 	s.VisibleRelations = map[string]string{}
+	s.SeriesOverloadViews = map[string]bool{}
+	s.CatalogRelations = map[string]bool{}
+	s.CallTypes = map[string]map[string]string{}
+	s.VisibleCallTypes = map[string]string{}
+	s.VisibleRoutines = map[string]bool{}
 	hasBody := "false"
 	if version >= 140000 {
 		hasBody = "p.prosqlbody IS NOT NULL"
@@ -79,12 +84,39 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 	var routines []snapshot.Routine
 	_, err = pgx.ForEachRow(rows, []any{&category, &data}, func() error {
 		switch category {
+		case "catalog_relation":
+			var name string
+			if err := json.Unmarshal(data, &name); err != nil {
+				return err
+			}
+			s.CatalogRelations[name] = true
+		case "call_type":
+			var typ struct {
+				Name, Schema, OID string
+				Visible           bool
+			}
+			if err := json.Unmarshal(data, &typ); err != nil {
+				return err
+			}
+			if s.CallTypes[typ.Name] == nil {
+				s.CallTypes[typ.Name] = map[string]string{}
+			}
+			s.CallTypes[typ.Name][typ.Schema] = typ.OID
+			if typ.Visible {
+				s.VisibleCallTypes[typ.Name] = typ.OID
+			}
 		case "visible_relation":
 			var r struct{ ID, Name string }
 			if err := json.Unmarshal(data, &r); err != nil {
 				return err
 			}
 			s.VisibleRelations[r.Name] = r.ID
+		case "series_overload_view":
+			var id string
+			if err := json.Unmarshal(data, &id); err != nil {
+				return err
+			}
+			s.SeriesOverloadViews[id] = true
 		case "object":
 			var row struct {
 				snapshot.Object
@@ -103,23 +135,31 @@ func Capture(ctx context.Context, conn string, include, exclude []string, includ
 				return err
 			}
 			s.Columns = append(s.Columns, c)
-		case "routine":
+		case "routine", "catalog_overload":
 			var row struct {
 				snapshot.Routine
-				Kind                     string
 				InputCount, DefaultCount int
 				ArgNames, ArgModes       []string
+				Visible                  bool
 			}
 			if err := json.Unmarshal(data, &row); err != nil {
 				return err
+			}
+			if row.Visible {
+				s.VisibleRoutines[row.ID] = true
 			}
 			kind, detail := "function", row.Language+" returns "+row.Returns
 			if row.Kind == "p" {
 				kind, detail = "procedure", row.Language
 			}
+			row.Routine.CallParameters = callParameters(row.Kind, row.InputCount, row.DefaultCount, row.ArgNames, row.ArgModes)
+			row.Kind = kind
+			if category == "catalog_overload" {
+				s.CatalogOverloads = append(s.CatalogOverloads, row.Routine)
+				return nil
+			}
 			s.Objects = append(s.Objects, snapshot.Object{ID: row.ID, Schema: row.Schema, Name: row.Name + "(" + row.Args + ")", Kind: kind, Detail: detail})
 			row.Routine.ServerVersion = version
-			row.Routine.CallParameters = callParameters(row.Kind, row.InputCount, row.DefaultCount, row.ArgNames, row.ArgModes)
 			routines = append(routines, row.Routine)
 			if sql := cmp.Or(row.Definition, row.Body); sql != "" {
 				s.Definitions = append(s.Definitions, snapshot.Definition{OwnerID: row.ID, SQL: sql})

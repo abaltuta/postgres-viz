@@ -25,6 +25,11 @@ idx AS (
   WHERE NOT EXISTS(SELECT FROM pg_constraint k WHERE k.conindid=i.indexrelid AND k.contype IN ('p','u','x'))
     AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
 ),
+expression_indexes(source,oid,indrelid,indkey,indnkeyatts) AS (
+  SELECT 'i'||oid,oid,indrelid,indkey,indnkeyatts FROM idx
+  UNION ALL SELECT 'k'||k.oid,i.indexrelid,i.indrelid,i.indkey,i.indnkeyatts FROM cons k
+    JOIN pg_index i ON i.indexrelid=k.conindid WHERE k.contype='x'
+),
 trg AS (
   SELECT t.*,r.nspname FROM pg_trigger t JOIN rels r ON r.oid=t.tgrelid
   WHERE NOT t.tgisinternal AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_trigger'::regclass AND x.objid=t.oid AND x.deptype='e')
@@ -70,20 +75,35 @@ defaults AS (
     AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_attrdef'::regclass AND x.objid=a.oid AND x.deptype='e')
 ),
 -- Catalog references that bring routines from outside the requested schemas into scope.
-direct_calls(source,kind,func) AS (
-  SELECT 'r'||ev_class,'calls',refobjid FROM vdeps WHERE refclassid='pg_proc'::regclass
-  UNION ALL SELECT 'p'||oid,'calls',refobjid FROM policy_deps WHERE refclassid='pg_proc'::regclass
-  UNION ALL SELECT 'g'||oid,'executes',tgfoid FROM trg
-  UNION ALL SELECT 'g'||a.trigger_oid,'calls',d.refobjid FROM trigger_ancestors a
+expression_refs(source,kind,classid,objid) AS (
+  SELECT 'r'||ev_class,'calls',refclassid,refobjid FROM vdeps
+  UNION ALL SELECT 'p'||oid,'calls',refclassid,refobjid FROM policy_deps
+  UNION ALL SELECT 'g'||a.trigger_oid,'calls',d.refclassid,d.refobjid FROM trigger_ancestors a
     JOIN pg_trigger original ON original.oid=a.ancestor_oid
     JOIN pg_depend d ON d.classid='pg_trigger'::regclass AND d.objid=original.oid
-      AND d.refclassid='pg_proc'::regclass AND d.deptype='n' AND d.refobjid<>original.tgfoid
+      AND d.deptype='n' AND NOT(d.refclassid='pg_proc'::regclass AND d.refobjid=original.tgfoid)
     WHERE a.parent_oid=0
-  UNION ALL SELECT 'c'||adrelid||'_'||adnum,'default',refobjid FROM defaults WHERE refclassid='pg_proc'::regclass
-  UNION ALL SELECT 'k'||k.oid,'calls',d.refobjid FROM cons k JOIN pg_depend d
-    ON d.classid='pg_constraint'::regclass AND d.objid=k.oid AND d.refclassid='pg_proc'::regclass AND d.deptype='n' WHERE k.contype<>'f'
-  UNION ALL SELECT 'i'||i.oid,'calls',d.refobjid FROM idx i JOIN pg_depend d
-    ON d.classid='pg_class'::regclass AND d.objid=i.oid AND d.refclassid='pg_proc'::regclass AND d.deptype='n'
+  UNION ALL SELECT 'c'||adrelid||'_'||adnum,'default',refclassid,refobjid FROM defaults
+  UNION ALL SELECT 'k'||k.oid,'calls',d.refclassid,d.refobjid FROM cons k JOIN pg_depend d
+    ON d.classid='pg_constraint'::regclass AND d.objid=k.oid AND d.deptype='n' WHERE k.contype<>'f'
+  UNION ALL SELECT i.source,'calls',d.refclassid,d.refobjid FROM expression_indexes i JOIN pg_depend d
+    ON d.classid='pg_class'::regclass AND d.objid=i.oid AND d.deptype='n'
+),
+-- Expressions can invoke a routine directly or through an operator.
+call_targets(classid,objid,func) AS NOT MATERIALIZED (
+  SELECT 'pg_proc'::regclass,oid,oid FROM pg_proc
+  UNION ALL SELECT 'pg_operator'::regclass,oid,oprcode::oid FROM pg_operator
+),
+direct_calls(source,kind,func) AS (
+  SELECT r.source,r.kind,t.func FROM expression_refs r JOIN call_targets t USING(classid,objid)
+  UNION ALL SELECT 'g'||oid,'executes',tgfoid FROM trg
+),
+routine_calls(caller,callee) AS (
+  SELECT p.oid,t.func FROM pg_proc p JOIN pg_depend d
+    ON d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='n'
+  JOIN call_targets t ON t.classid=d.refclassid AND t.objid=d.refobjid
+  WHERE (/*HAS_SQL_BODY*/ OR p.pronargdefaults>0)
+    AND NOT(d.refclassid='pg_proc'::regclass AND d.refobjid=p.prosupport)
 ),
 permitted AS (
   SELECT p.oid,n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prokind IN ('f','p')
@@ -97,13 +117,25 @@ routine_ids(oid) AS (
     OR (p.oid IN (SELECT func FROM direct_calls) AND (p.nspname NOT IN ('pg_catalog','information_schema') OR p.oid IN (SELECT tgfoid FROM trg)))
   UNION
   SELECT callee.oid FROM routine_ids caller
-  JOIN pg_proc p ON p.oid=caller.oid AND /*HAS_SQL_BODY*/
-  JOIN pg_depend d ON d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.refclassid='pg_proc'::regclass AND d.deptype='n'
-  JOIN permitted callee ON callee.oid=d.refobjid AND callee.nspname NOT IN ('pg_catalog','information_schema')
+  JOIN routine_calls d ON d.caller=caller.oid
+  JOIN permitted callee ON callee.oid=d.callee AND callee.nspname NOT IN ('pg_catalog','information_schema')
 ),
 procs AS (
   SELECT p.*,n.nspname,l.lanname,/*HAS_SQL_BODY*/ AS has_body
   FROM routine_ids r JOIN pg_proc p ON p.oid=r.oid JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
+),
+-- Only retain catalog names and argument types that can compete with a
+-- captured name. These records never enter the exported inventory.
+catalog_overloads AS (
+  SELECT p.*,n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+  WHERE p.proname IN (SELECT proname FROM procs) AND p.oid NOT IN (SELECT oid FROM procs)
+),
+competing_type_names AS (
+  SELECT DISTINCT t.typname FROM (
+    SELECT unnest(proargtypes) AS oid FROM catalog_overloads
+    UNION SELECT unnest(proargtypes) FROM procs WHERE proname IN (
+      SELECT proname FROM catalog_overloads UNION ALL SELECT proname FROM procs GROUP BY proname HAVING count(*)>1)
+  ) args JOIN pg_type t USING(oid)
 ),
 -- Keep relation-level dependencies when no more specific column dependency exists.
 relation_refs(source,kind,rel,att) AS (
@@ -116,16 +148,24 @@ precise_refs AS (
   SELECT source,kind,rel,greatest(att,0) AS att,max(greatest(att,0)) OVER (PARTITION BY source,kind,rel) AS max_att
   FROM relation_refs JOIN rels ON rel=rels.oid
 ),
-index_keys AS (
-  SELECT i.oid,i.indrelid,k.att FROM idx i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(att,pos)
-  WHERE k.pos<=i.indnkeyatts AND k.att>0
+index_attributes AS (
+  SELECT i.source,i.oid,i.indrelid,k.att,k.pos<=i.indnkeyatts AS is_key
+  FROM expression_indexes i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(att,pos) WHERE k.att>0
+),
+index_reads AS (
+  -- Each distinct plain attribute records one automatic dependency. Expression
+  -- and predicate references record additional dependencies on the same column.
+  SELECT i.source,i.indrelid,d.refobjsubid AS att FROM expression_indexes i JOIN pg_depend d
+    ON d.classid='pg_class'::regclass AND d.objid=i.oid AND d.refclassid='pg_class'::regclass
+      AND d.refobjid=i.indrelid AND d.refobjsubid>0 AND d.deptype='a'
+  GROUP BY i.source,i.oid,i.indrelid,d.refobjsubid
+  HAVING count(*)>CASE WHEN EXISTS(SELECT FROM index_attributes k WHERE k.oid=i.oid AND k.att=d.refobjsubid) THEN 1 ELSE 0 END
 ),
 edges(kind,source,target) AS (
   SELECT kind,source,CASE WHEN att=0 THEN 'r'||rel ELSE 'c'||rel||'_'||att END FROM precise_refs WHERE att>0 OR max_att=0
   UNION SELECT d.kind,d.source,'f'||d.func FROM direct_calls d JOIN procs p ON p.oid=d.func
-  UNION SELECT 'calls','f'||p.oid,'f'||d.refobjid FROM procs p JOIN pg_depend d
-    ON d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.refclassid='pg_proc'::regclass AND d.deptype='n'
-    JOIN procs callee ON callee.oid=d.refobjid WHERE p.has_body
+  UNION SELECT 'calls','f'||p.oid,'f'||callee.oid FROM procs p JOIN routine_calls d ON d.caller=p.oid
+    JOIN procs callee ON callee.oid=d.callee
   UNION SELECT 'default','c'||a.adrelid||'_'||a.adnum,CASE WHEN a.refobjsubid>0 THEN 'c'||r.oid||'_'||a.refobjsubid ELSE 'r'||r.oid END
     FROM defaults a JOIN rels r ON r.oid=a.refobjid WHERE a.refclassid='pg_class'::regclass
   UNION SELECT 'constrains','k'||k.oid,'c'||k.conrelid||'_'||att FROM cons k CROSS JOIN LATERAL unnest(k.conkey) att WHERE k.contype<>'f' AND att>0
@@ -134,10 +174,9 @@ edges(kind,source,target) AS (
     WHERE k.contype IN ('p','u','x') AND c.pos>i.indnkeyatts AND c.att>0
   UNION SELECT 'update-of','g'||t.oid,'c'||t.tgrelid||'_'||att FROM trg t CROSS JOIN LATERAL unnest(t.tgattr) att
   UNION SELECT 'reads','g'||t.oid,'c'||t.attrelid||'_'||t.attnum FROM trigger_reads t
-  UNION SELECT 'indexes','i'||k.oid,'c'||k.indrelid||'_'||k.att FROM index_keys k
-  UNION SELECT 'reads','i'||i.oid,'c'||i.indrelid||'_'||d.refobjsubid FROM idx i JOIN pg_depend d
-    ON d.classid='pg_class'::regclass AND d.objid=i.oid AND d.refclassid='pg_class'::regclass AND d.refobjid=i.indrelid AND d.refobjsubid>0
-    WHERE NOT EXISTS(SELECT FROM index_keys k WHERE k.oid=i.oid AND k.att=d.refobjsubid)
+  UNION SELECT CASE WHEN k.is_key THEN 'indexes' ELSE 'depends-on' END,k.source,'c'||k.indrelid||'_'||k.att
+    FROM index_attributes k JOIN idx i ON i.oid=k.oid
+  UNION SELECT 'reads',source,'c'||indrelid||'_'||att FROM index_reads
 ),
 objects(id,schema,name,kind,parent,detail,sql) AS (
   SELECT 'r'||oid,nspname,relname,CASE relkind WHEN 'f' THEN 'foreign' WHEN 'm' THEN 'matview' WHEN 'v' THEN 'view' ELSE 'table' END,
@@ -163,11 +202,23 @@ objects(id,schema,name,kind,parent,detail,sql) AS (
       CASE WHEN tgtype&1<>0 THEN 'ROW' ELSE 'STATEMENT' END),CASE WHEN tgqual IS NOT NULL THEN pg_get_triggerdef(oid) END FROM trg
 )
 SELECT 'object' AS category, jsonb_build_object('id',id,'schema',schema,'name',name,'kind',kind,'parentId',parent,'detail',detail,'sql',sql) AS data FROM objects
+UNION ALL SELECT 'catalog_relation',to_jsonb(c.relname) FROM pg_class c WHERE c.relnamespace='pg_catalog'::regnamespace
+  AND c.relname IN (SELECT relname FROM rels) AND c.oid NOT IN (SELECT oid FROM rels)
+UNION ALL SELECT 'catalog_overload',jsonb_build_object('id','f'||oid,'schema',nspname,'name',proname,'kind',prokind,'visible',pg_function_is_visible(oid),
+  'inputTypes',proargtypes::text,'inputCount',pronargs,'defaultCount',pronargdefaults,'argModes',proargmodes,'argNames',proargnames)
+  FROM catalog_overloads
+UNION ALL SELECT 'call_type',jsonb_build_object('schema',n.nspname,'name',t.typname,'oid',t.oid::text,'visible',pg_type_is_visible(t.oid))
+  FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname IN (SELECT typname FROM competing_type_names)
 UNION ALL SELECT 'visible_relation', jsonb_build_object('id','r'||oid,'name',relname) FROM rels WHERE pg_table_is_visible(oid)
+-- Built-in generate_series overloads are pinned, so a recorded routine
+-- dependency with this name can explain a non-builtin call in the view.
+UNION ALL SELECT DISTINCT 'series_overload_view', to_jsonb('r'||d.ev_class)
+  FROM vdeps d JOIN pg_proc p ON d.refclassid='pg_proc'::regclass AND d.refobjid=p.oid
+  WHERE p.proname='generate_series'
 UNION ALL SELECT 'column',jsonb_build_object('id','c'||attrelid||'_'||attnum,'objectId','r'||attrelid,'name',attname,'type',typename,'position',attnum) FROM cols
 UNION ALL SELECT 'routine',jsonb_build_object('id','f'||oid,'schema',nspname,'name',proname,'args',pg_get_function_identity_arguments(oid),
   'inputCount',pronargs,'defaultCount',pronargdefaults,'argModes',proargmodes,'argNames',proargnames,
-  'inputTypes',proargtypes::text,
+  'inputTypes',proargtypes::text,'visible',pg_function_is_visible(oid),
   'searchPath',(SELECT ARRAY(
     SELECT CASE WHEN m[1] IS NULL THEN lower(m[2]) ELSE replace(m[1],'""','"') END
     FROM regexp_matches(o.option_value,'"((?:[^"]|"")*)"|([^",[:space:]]+)','g') WITH ORDINALITY AS token(m,pos)

@@ -139,7 +139,8 @@ func TestCapturePostgres(t *testing.T) {
 		{"positive", [][2]string{{"calls", twice}, {"constrains", amount}, {"constrains", cols[child+"/x"]}}},
 		{"amount_ix", [][2]string{
 			{"calls", twice}, {"calls", objs["is_positive(integer)"]}, {"indexes", cols[child+"/y"]},
-			{"reads", amount}, {"reads", cols[child+"/x"]}, {"reads", cols[child+"/unused"]},
+			{"reads", amount}, {"reads", cols[child+"/x"]}, {"reads", cols[child+"/y"]},
+			{"depends-on", cols[child+"/unused"]},
 		}},
 	} {
 		want := make(map[[2]string]bool, len(tc.want))

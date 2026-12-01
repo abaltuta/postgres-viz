@@ -10,7 +10,7 @@ import (
 )
 
 func (a *analyzer) parsedCall(f node, kind string) {
-	if a.body != nil {
+	if a.body != nil || a.policyParent != "" {
 		return // Already handled by the catalog call walk.
 	}
 	parts := names(f["funcname"])
@@ -29,14 +29,26 @@ func (a *analyzer) parsedCall(f node, kind string) {
 			candidates = append(candidates, id)
 		}
 	}
-	if a.view || a.r.HasSQLBody {
+	resolveTypes := a.view || a.r.HasSQLBody
+	if resolveTypes {
 		// The server resolved these calls already. Never attach a location to
 		// an overload which is not a catalog dependency of this definition.
 		ids = slices.DeleteFunc(candidates, func(id string) bool {
-			return !a.edges["calls|"+a.r.ID+"|"+id] || (len(parts) > 1 && a.objs[id].Schema != parts[len(parts)-2])
+			if !a.hiddenRoutines[id] && !a.edges["calls|"+a.r.ID+"|"+id] {
+				return true
+			}
+			if len(parts) > 1 {
+				return a.objs[id].Schema != parts[len(parts)-2]
+			}
+			return a.s.VisibleRoutines != nil && !a.s.VisibleRoutines[id]
 		})
 	} else {
 		ids = a.schemaMatches(candidates, parts)
+		resolveTypes = (len(parts) > 1 || a.r.SearchPath != nil) &&
+			slices.ContainsFunc(candidates, func(id string) bool { return a.hiddenRoutines[id] })
+	}
+	if resolveTypes && kind == "function" && len(ids) > 1 {
+		ids = a.exactOverloads(ids, args)
 	}
 	edge := a.recordCall(parts, ids, "parsed")
 	if edge != "" {
@@ -58,6 +70,66 @@ func (a *analyzer) parsedCall(f node, kind string) {
 		}
 		a.evidence(edge, loc, label, pos, pos+width)
 	}
+}
+
+// An exact positional type match wins over candidates requiring coercion.
+// Leave resolution conservative for defaults, variadics and unknown inputs.
+func (a *analyzer) exactOverloads(ids []string, args []any) []string {
+	types := make([]string, len(args))
+	for i, arg := range args {
+		switch {
+		case child(arg, "A_Const", "ival") != nil:
+			types[i] = a.s.CallTypes["int4"]["pg_catalog"]
+		case child(arg, "A_Const", "boolval") != nil:
+			types[i] = a.s.CallTypes["bool"]["pg_catalog"]
+		case child(arg, "TypeCast") != nil:
+			cast := child(arg, "TypeCast", "typeName")
+			parts := names(cast["names"])
+			if len(items(cast["arrayBounds"])) > 0 || len(parts) == 0 {
+				return ids
+			}
+			bySchema := a.s.CallTypes[last(parts)]
+			if len(parts) == 2 {
+				types[i] = bySchema[parts[0]]
+			} else if len(parts) == 1 && (a.view || a.r.HasSQLBody) {
+				types[i] = a.s.VisibleCallTypes[parts[0]]
+			} else if len(parts) == 1 && a.r.SearchPath == nil {
+				// Without SET search_path only a unique builtin type is
+				// independent of the order of the caller's schemas.
+				if len(bySchema) == 1 {
+					types[i] = bySchema["pg_catalog"]
+				}
+			} else if len(parts) == 1 {
+				for _, schema := range a.lookupPath() {
+					if schema == "$user" || schema == "pg_temp" {
+						break
+					}
+					if oid := bySchema[schema]; oid != "" {
+						types[i] = oid
+						break
+					}
+				}
+			}
+		}
+		if types[i] == "" {
+			return ids
+		}
+	}
+	sig := strings.Join(types, " ")
+	var exact []string
+	for _, id := range ids {
+		params := a.signatures[id]
+		if len(params) != len(args) || last(params).Variadic || a.inputTypes[id] == nil {
+			return ids
+		}
+		if *a.inputTypes[id] == sig {
+			exact = append(exact, id)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	return ids
 }
 
 var callText = regexp.MustCompile(`^(?:` + ident + `|\*)(?:\s*\.\s*(?:` + ident + `|\*))*`)

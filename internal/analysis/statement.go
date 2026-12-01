@@ -1,6 +1,22 @@
 package analysis
 
-import "postgres-viz/internal/snapshot"
+import (
+	"strings"
+
+	"postgres-viz/internal/snapshot"
+)
+
+func (a *analyzer) namedConflictKeys(rel, name string) {
+	for _, e := range a.s.Relationships {
+		if e.Kind != "constrains" {
+			continue
+		}
+		k := a.objs[e.Source]
+		if k.ParentID == rel && k.Name == name && (strings.HasPrefix(k.Detail, "PRIMARY KEY ") || strings.HasPrefix(k.Detail, "UNIQUE ")) {
+			a.column("reads", e.Target, -1)
+		}
+	}
+}
 
 func (a *analyzer) targets(list any, rel, kind string) {
 	a.table(kind, rel)
@@ -63,7 +79,11 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 			a.expr(n["cols"], s)
 			bindTarget()
 			if conflict := child(n, "onConflictClause"); conflict != nil {
-				for _, elem := range items(child(conflict, "infer")["indexElems"]) {
+				infer := child(conflict, "infer")
+				if name := str(infer, "conname"); name != "" {
+					a.namedConflictKeys(rel, name)
+				}
+				for _, elem := range items(infer["indexElems"]) {
 					index := child(elem, "IndexElem")
 					name := str(index, "name")
 					ids, _ := target.lookup(name)

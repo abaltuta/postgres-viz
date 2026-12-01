@@ -6,6 +6,7 @@ import {
 } from "./snapshot";
 import { SnapshotIndex } from "./snapshot-index";
 import { objectLabel, referenceLabel } from "./reference-label";
+import { foldCase } from "./case-fold";
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(value: unknown): void });
 const host = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : undefined;
@@ -125,7 +126,7 @@ let tab: Tab = tabs[0];
 let objectId = "",
   columnId = "",
   schema = "",
-  targetSchema: string | undefined;
+  targetSchema: { name: string; hadLinks: boolean } | undefined;
 let pair: Pair | undefined,
   path: Relationship[] = [];
 let depth: 1 | 2 = 2,
@@ -149,7 +150,13 @@ function el<K extends keyof HTMLElementTagNameMap>(
   parent.append(node);
   return node;
 }
-function button(parent: Element, label: string, fn: () => void, cls?: string, active?: boolean) {
+function button(
+  parent: Element,
+  label: string,
+  fn: (event: MouseEvent) => void,
+  cls?: string,
+  active?: boolean,
+) {
   const node = el(parent, "button", label, cls);
   node.onclick = fn;
   if (active !== undefined) node.setAttribute("aria-pressed", String(active));
@@ -263,26 +270,28 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   )
     path = [];
   const selectedSchema = schema;
-  const selectedTarget = targetSchema;
   if (!preserve || !sameEndpoint(objectId)) {
     const previousSchema = previousObjects.get(objectId)?.schema;
     const survivors = preserve ? next.objects.filter((o) => sameEndpoint(o.id)) : [];
     const selected = survivors.find((o) => o.schema === previousSchema) ?? survivors[0] ?? next.objects[0];
     objectId = selected?.id ?? "";
-    schema = selected?.schema ?? "";
-  } else if (!groups.has(schema)) {
-    schema = objects.get(objectId)!.schema;
   }
+  if (!preserve || !groups.has(schema)) schema = objects.get(objectId)?.schema ?? "";
   if (!preserve || !sameEndpoint(columnId) || columns.get(columnId)?.objectId !== objectId) columnId = "";
-  if (
-    preserve &&
-    selectedTarget !== undefined &&
-    pairs.some(
-      (p) => crossesOwners(p) && visiblePair(p) && linksSchemas(p, selectedSchema, selectedTarget),
-    )
-  ) {
-    schema = selectedSchema;
-  } else targetSchema = undefined;
+  if (!preserve) {
+    targetSchema = undefined;
+  } else if (targetSchema) {
+    const target = targetSchema.name;
+    const hasLinks = pairs.some(
+      (p) => crossesOwners(p) && visiblePair(p) && linksSchemas(p, selectedSchema, target),
+    );
+    if (hasLinks) targetSchema.hadLinks = true;
+    else {
+      const shownGroups = visibleGroups();
+      if (targetSchema.hadLinks || !shownGroups.has(selectedSchema) || !shownGroups.has(target))
+        targetSchema = undefined;
+    }
+  }
   const previousPair = pair;
   pair =
     preserve &&
@@ -464,26 +473,27 @@ function overview() {
         String(count),
         () => {
           schema = name;
-          targetSchema = target;
+          targetSchema = { name: target, hadLinks: count > 0 };
           draw();
         },
         undefined,
-        name === schema && targetSchema === target,
+        name === schema && targetSchema?.name === target,
       );
       b.setAttribute("aria-label", name + " depends on " + target + ", " + count + " links");
       b.style.background =
         "color-mix(in srgb,var(--accent) " + Math.min(count * 8, 40) + "%,var(--surface))";
     }
   }
-  el(aside, "h2", targetSchema === undefined ? schema : schema + " → " + targetSchema);
+  el(aside, "h2", targetSchema === undefined ? schema : schema + " → " + targetSchema.name);
   const list = el(aside, "div", undefined, "list");
   if (targetSchema === undefined)
     catalogSections(list, groups.get(schema) ?? [], (group, o) => {
       button(group, objectLabel(o, objects, false), () => openEndpoint(o.id, tabs[6]), "entry");
     });
   else {
-    const target = targetSchema;
+    const target = targetSchema.name;
     const matches = shownPairs.filter((p) => linksSchemas(p, schema, target));
+    if (matches.length) targetSchema.hadLinks = true;
     for (const p of matches)
       button(
         list,
@@ -506,22 +516,59 @@ function overview() {
   }
 }
 
-function svg(parent: Element, tag: string, attrs: Record<string, string | number>, text?: string) {
+function svg<K extends keyof SVGElementTagNameMap>(
+  parent: Element,
+  tag: K,
+  attrs: Record<string, string | number>,
+  text?: string,
+) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
   if (text !== undefined) node.textContent = text;
   parent.append(node);
   return node;
 }
-function svgButton(parent: Element, title: string, fn: () => void, cls = "") {
+function activateMapControl(
+  control: HTMLButtonElement | SVGGElement,
+  keyboard: boolean,
+  activate: () => void,
+) {
+  const key = control.dataset.mapControl;
+  const restore = key !== undefined && keyboard && document.activeElement === control;
+  const context = tab;
+  activate();
+  if (restore && tab === context)
+    workspace
+      .querySelector<HTMLElement | SVGElement>(`[data-map-control="${CSS.escape(key)}"]`)
+      ?.focus();
+}
+function mapButton(
+  parent: Element,
+  title: string,
+  key: string,
+  fn: () => void,
+  cls?: string,
+  active?: boolean,
+) {
+  const control = button(
+    parent,
+    title,
+    (event) => activateMapControl(control, event.detail === 0, fn),
+    cls,
+    active,
+  );
+  control.dataset.mapControl = key;
+  return control;
+}
+function svgButton(parent: Element, title: string, fn: () => void, cls = "", mapKey?: string) {
   const g = svg(parent, "g", { role: "button", tabindex: 0, "aria-label": title, class: cls });
+  if (mapKey !== undefined) g.dataset.mapControl = mapKey;
   svg(g, "title", {}, title);
-  g.addEventListener("click", fn);
-  g.addEventListener("keydown", (event: Event) => {
-    const key = (event as KeyboardEvent).key;
-    if (key === "Enter" || key === " ") {
+  g.addEventListener("click", (event) => activateMapControl(g, event.detail === 0, fn));
+  g.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      fn();
+      activateMapControl(g, true, fn);
     }
   });
   return g;
@@ -539,16 +586,16 @@ function maps() {
     (id) => openEndpoint(id),
   );
   if (tab !== tabs[4]) {
-    button(tools, "Zoom out", () => {
+    mapButton(tools, "Zoom out", "zoom-out", () => {
       zoom = Math.max(0.5, zoom - 0.25);
       draw();
     });
-    button(tools, "Fit", () => {
+    mapButton(tools, "Fit", "fit", () => {
       fit = true;
       zoom = 1;
       draw();
     });
-    button(tools, "Zoom in", () => {
+    mapButton(tools, "Zoom in", "zoom-in", () => {
       zoom = Math.min(4, zoom + 0.25);
       draw();
     });
@@ -568,15 +615,23 @@ function maps() {
       el(tile, "h3", name);
       for (const o of items) {
         const row = el(tile, "div", undefined, "list");
-        button(
+        mapButton(
           row,
           objectLabel(o, objects, false),
+          JSON.stringify(["object", o.id]),
           () => openEndpoint(o.id),
           "entry",
           o.id === objectId,
         );
         for (const p of shownPairs.filter((p) => p.source === o.id))
-          button(row, "→ " + label(p.target), () => openPair(p), "entry", p === pair);
+          mapButton(
+            row,
+            "→ " + label(p.target),
+            JSON.stringify(["pair", p.source, p.target]),
+            () => openPair(p),
+            "entry",
+            p === pair,
+          );
       }
     }
   } else {
@@ -590,13 +645,6 @@ function maps() {
         : Math.max(760, n * 23 + 70);
     const height = matrix ? width : orbit ? width : 490;
     const root = svg(pan, "svg", { viewBox: "0 0 " + width + " " + height, "aria-label": tab });
-    if (fit) {
-      root.style.width = `min(${zoom * 100}%, calc(var(--pan-max-height) * ${zoom * width / height}))`;
-      root.style.minWidth = "0";
-    } else {
-      root.style.width = zoom * 100 + "%";
-      root.style.minWidth = (orbit ? 640 : width) * zoom + "px";
-    }
     const wires = svg(root, "g", {}),
       marks = svg(root, "g", {});
     const size = (width - 200) / n,
@@ -621,7 +669,13 @@ function maps() {
       const { x, y, angle } = point(i),
         color = swatch(o.schema),
         active = objectId === o.id;
-      const g = svgButton(marks, label(o.id), () => openEndpoint(o.id));
+      const g = svgButton(
+        marks,
+        label(o.id),
+        () => openEndpoint(o.id),
+        "",
+        JSON.stringify(["object", o.id]),
+      );
       const name = objectLabel(o, objects, false);
       if (matrix) {
         const pos = 170 + (i + 0.5) * size;
@@ -665,6 +719,7 @@ function maps() {
         label(p.source) + " → " + label(p.target),
         () => openPair(p),
         touches(p) ? "" : "dim",
+        JSON.stringify(["pair", p.source, p.target]),
       );
       if (matrix)
         svg(g, "rect", {
@@ -694,6 +749,21 @@ function maps() {
         svg(g, "path", { d, class: "wire" + (touches(p) ? " selected" : "") });
         svg(g, "path", { d, class: "hit" });
       }
+    }
+    if (fit) {
+      const bounds = marks.getBBox();
+      const padding = 8;
+      const left = Math.min(0, bounds.x - padding);
+      const top = Math.min(0, bounds.y - padding);
+      const fittedWidth = Math.max(width, bounds.x + bounds.width + padding) - left;
+      const fittedHeight = Math.max(height, bounds.y + bounds.height + padding) - top;
+      const widthAtMaxHeight = (zoom * fittedWidth) / fittedHeight;
+      root.setAttribute("viewBox", `${left} ${top} ${fittedWidth} ${fittedHeight}`);
+      root.style.width = `min(${zoom * 100}%, calc(var(--pan-max-height) * ${widthAtMaxHeight}))`;
+      root.style.minWidth = "0";
+    } else {
+      root.style.width = zoom * 100 + "%";
+      root.style.minWidth = (orbit ? 640 : width) * zoom + "px";
     }
   }
   el(aside, "small", pair ? "Directed dependency" : "Selected object");
@@ -771,27 +841,39 @@ function explorer() {
   search.setAttribute("aria-label", search.placeholder);
   search.value = filter;
   const catalog = el(side, "div", undefined, "catalog");
+  function selectResult(event: MouseEvent, id: string) {
+    const restoreFocus = event.detail === 0 && document.activeElement === event.currentTarget;
+    openEndpoint(id);
+    if (restoreFocus)
+      workspace.querySelector<HTMLButtonElement>('.catalog .entry[aria-pressed="true"]')?.focus();
+  }
   function list() {
     catalog.replaceChildren();
-    const term = filter.toLowerCase();
+    const term = foldCase(filter);
+    const matchesLabel = (id: string) => !term || foldCase(label(id)).includes(term);
     const matchesColumn = (column: Snapshot["columns"][number]) =>
-      column.name.toLowerCase().includes(term) || label(column.id).toLowerCase().includes(term);
+      matchesLabel(column.id) || foldCase(column.name).includes(term);
     const visible = data.objects.filter(
-      (o) =>
-        label(o.id).toLowerCase().includes(term) || columnsByObject.get(o.id)?.some(matchesColumn),
+      (o) => matchesLabel(o.id) || columnsByObject.get(o.id)?.some(matchesColumn),
     );
     catalogSections(catalog, visible, (group, o) => {
       const cols = columnsByObject.get(o.id) ?? [];
-      const matches = label(o.id).toLowerCase().includes(term);
+      const matches = matchesLabel(o.id);
       const row = el(group, "div", undefined, "list");
-      button(row, label(o.id), () => openEndpoint(o.id), "entry", objectId === o.id && !columnId);
+      button(
+        row,
+        label(o.id),
+        (event) => selectResult(event, o.id),
+        "entry",
+        objectId === o.id && !columnId,
+      );
       if (objectId === o.id || term)
         for (const c of cols) {
           if (!matches && !matchesColumn(c)) continue;
           const cb = button(
             row,
             c.name,
-            () => openEndpoint(c.id),
+            (event) => selectResult(event, c.id),
             "entry catalog-column",
             columnId === c.id,
           );

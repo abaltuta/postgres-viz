@@ -783,6 +783,59 @@
     hd.querySelector("#visibility input[value=function]").click();
     publish(reciprocal);
     assert(hostedHeading() === "alpha", "Hidden schema dependency should reset on refresh");
+    const other = { ...reciprocal.objects[0], id: "c", name: "other" };
+    const schemas = { ...reciprocal, objects: [...reciprocal.objects, other], relationships: [] };
+    const emptySchemaCell = () => hd.querySelector('[aria-label="alpha depends on beta, 0 links"]');
+    for (const removed of ["alpha", "beta"]) {
+      publish(schemas, false);
+      emptySchemaCell().click();
+      publish(schemas);
+      assert(
+        hostedHeading() === "alpha → beta" &&
+          emptySchemaCell().getAttribute("aria-pressed") === "true",
+        "Empty schema dependency should survive an identical refresh",
+      );
+      publish({ ...schemas, objects: schemas.objects.filter((o) => o.schema !== removed) });
+      assert(
+        hostedHeading() === (removed === "alpha" ? "beta" : "alpha") && !emptySchemaCell(),
+        "Empty schema dependency should reset after removing " + removed,
+      );
+    }
+    publish(schemas, false);
+    emptySchemaCell().click();
+    publish({ ...schemas, relationships: reciprocal.relationships });
+    assert(
+      hd.querySelector('[aria-label="alpha depends on beta, 1 links"]')
+        ?.getAttribute("aria-pressed") === "true",
+      "Empty schema dependency should stay selected when it gains a link",
+    );
+    publish(schemas);
+    assert(
+      hostedHeading() === "alpha",
+      "A newly populated schema dependency should reset after losing its link",
+    );
+    const partiallyFiltered = {
+      ...reciprocal,
+      objects: [
+        ...reciprocal.objects,
+        { ...other, kind: "table" },
+        { ...other, id: "d", schema: "beta", kind: "table" },
+      ],
+    };
+    publish(partiallyFiltered, false);
+    selectSchemaPair();
+    hd.querySelector("#visibility input[value=function]").click();
+    publish(partiallyFiltered);
+    assert(
+      hostedHeading() === "alpha" && emptySchemaCell()?.getAttribute("aria-pressed") === "false",
+      "A populated schema dependency should reset when its link is hidden and both schemas stay visible",
+    );
+    publish(schemas, false);
+    [...hd.querySelectorAll(".card")].find((card) => card.querySelector("strong").textContent === "beta").click();
+    publish({ ...schemas, objects: schemas.objects.slice(1) });
+    assert(hostedHeading() === "beta", "Surviving schema card selection should survive refresh");
+    publish({ ...schemas, objects: [other] });
+    assert(hostedHeading() === "alpha", "Removed schema card selection should reset on refresh");
     publish(reciprocal, false);
     hd.querySelectorAll("nav button")[1].click();
     for (const direction of ["alpha.even → beta.odd", "beta.odd → alpha.even"]) {
@@ -800,6 +853,37 @@
         "Orbital click should show the directed dependency " + direction,
       );
     }
+    for (const [tab, key, name] of [
+      [1, "Enter", "beta.odd"],
+      [1, " ", "alpha.even → beta.odd"],
+      [2, "Enter", "alpha.even"],
+      [3, " ", "beta.odd → alpha.even"],
+    ]) {
+      hd.querySelectorAll("nav button")[tab].click();
+      const mark = () => hd.querySelector(`.pan svg [aria-label="${name}"]`);
+      mark().focus();
+      mark().dispatchEvent(new hw.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      assert(
+        hostedHeading() === name && hd.activeElement === mark(),
+        "Keyboard activation should keep focus on the selected map mark " + name,
+      );
+    }
+    const pointerMark = hd.querySelector('.pan svg [aria-label="beta.odd"]');
+    pointerMark.focus();
+    pointerMark.dispatchEvent(new hw.MouseEvent("click", { bubbles: true, detail: 1 }));
+    assert(
+      hostedHeading() === "beta.odd" && !hd.activeElement.closest(".pan"),
+      "Pointer activation should select an object without restoring map focus",
+    );
+    hd.querySelectorAll("nav button")[4].click();
+    const indexEntry = () =>
+      [...hd.querySelectorAll(".board button")].find((b) => b.textContent === "→ beta.odd");
+    indexEntry().focus();
+    indexEntry().click();
+    assert(
+      hostedHeading() === "alpha.even → beta.odd" && hd.activeElement === indexEntry(),
+      "Keyboard activation should keep focus on the selected Reference index link",
+    );
     publish({
       ...reciprocal,
       objects: Array.from({ length: 100 }, (_, i) => ({
@@ -818,7 +902,9 @@
     );
     const zoomButton = (label) =>
       [...hd.querySelectorAll("button")].find((b) => b.textContent === label);
+    zoomButton("Fit").focus();
     zoomButton("Fit").click();
+    assert(hd.activeElement === zoomButton("Fit"), "Keyboard Fit should keep focus");
     const fitted = matrixPanel();
     const dimensions = fitted.querySelector("svg").getBoundingClientRect();
     assert(
@@ -838,6 +924,92 @@
       matrixPanel().querySelector("svg").getBoundingClientRect().width > resized.width,
       "Zoom in should enlarge the fitted matrix",
     );
+    host.height = "1200";
+    const longName = "monthly_customer_refund_adjustment_reconciliation_audit_entries";
+    const unicode = {
+      ...reciprocal,
+      objects: [
+        { id: "a", schema: "public", name: longName, kind: "view" },
+        { id: "b", schema: "public", name: "Straße", kind: "table" },
+        { id: "uppercase-cherokee", schema: "public", name: "ᎠᏰ", kind: "table" },
+        { id: "lowercase-cherokee", schema: "public", name: "ꭱᏹ", kind: "table" },
+      ],
+      columns: [
+        { id: "i", objectId: "b", name: "ıd", position: 1, type: "text" },
+        { id: "sig", objectId: "a", name: "ΟΣ", position: 1, type: "text" },
+        { id: "lig", objectId: "a", name: "eﬃcient", position: 2, type: "text" },
+      ],
+      relationships: [{ id: "ab", source: "a", target: "b", kind: "reads", provenance: "parsed" }],
+    };
+    publish(unicode, false);
+    for (const [tab, labelCount] of [[1, 1], [2, 2], [3, 1]]) {
+      hd.querySelectorAll("nav button")[tab].click();
+      zoomButton("Fit").click();
+      const svg = hd.querySelector(".pan svg");
+      const { left, right, top, bottom } = svg.getBoundingClientRect();
+      const labels = [...svg.querySelectorAll("text")].filter((label) => label.textContent === longName);
+      assert(labels.length === labelCount, "Long map labels should render in full");
+      for (const label of labels) {
+        const rect = label.getBoundingClientRect();
+        assert(
+          rect.left >= left - 0.5 && rect.right <= right + 0.5 &&
+            rect.top >= top - 0.5 && rect.bottom <= bottom + 0.5,
+          svg.getAttribute("aria-label") + " Fit should contain the entire label",
+        );
+      }
+      const link = svg.querySelector('[aria-label*=" → "]');
+      const hit = link.querySelector(tab === 2 ? "rect" : ".hit");
+      let point;
+      if (tab === 2) {
+        const { x, y, width, height } = hit.getBBox();
+        point = { x: x + width / 2, y: y + height / 2 };
+      } else {
+        point = hit.getPointAtLength(hit.getTotalLength() / 2);
+      }
+      const { x, y } = new DOMPoint(point.x, point.y).matrixTransform(hit.getScreenCTM());
+      assert(
+        hd.elementFromPoint(x, y)?.closest('[role="button"]') === link,
+        svg.getAttribute("aria-label") + " Fit should keep dependency hit targets selectable",
+      );
+    }
+    hd.querySelectorAll("nav button")[5].click();
+    const hostedSearch = () => hd.querySelector("input[type=search]");
+    const catalogButtons = () => [...hd.querySelectorAll(".catalog button")];
+    for (const [term, expected] of [
+      ["STRASSE", ['public."Straße"', "ıd"]],
+      ["οσ", ["public." + longName, "ΟΣ"]],
+      ["EFFICIENT", ["public." + longName, "eﬃcient"]],
+      ["ꭰ", ['public."ᎠᏰ"']],
+      ["ᏸ", ['public."ᎠᏰ"']],
+      ["Ꭱ", ['public."ꭱᏹ"']],
+      ["Ᏹ", ['public."ꭱᏹ"']],
+      ["ID", []],
+      [".*", []],
+    ]) {
+      hostedSearch().value = term;
+      hostedSearch().dispatchEvent(new Event("input"));
+      assert(
+        catalogButtons().map((button) => button.firstChild.textContent).join(",") === expected.join(","),
+        "Explorer should search Unicode case-folded labels literally for " + term,
+      );
+    }
+    hostedSearch().value = "";
+    hostedSearch().dispatchEvent(new Event("input"));
+    for (const [name, selection] of [['public."Straße"', 'public."Straße"'], ["ıd", 'public."Straße"."ıd"']]) {
+      const button = catalogButtons().find((b) => b.firstChild.textContent === name);
+      button.focus();
+      button.click();
+      assert(hostedHeading() === selection, "Focused Explorer result should open " + selection);
+      assert(
+        hd.activeElement === hd.querySelector('.catalog [aria-pressed="true"]'),
+        "Explorer should keep focus on the activated result after redrawing",
+      );
+    }
+    const pointerResult = catalogButtons().find((b) => b.textContent === "public." + longName);
+    pointerResult.focus();
+    pointerResult.dispatchEvent(new MouseEvent("click", { detail: 1 }));
+    assert(hostedHeading() === "public." + longName, "Pointer activation should still select an object");
+    assert(!hd.activeElement.closest(".catalog"), "Pointer activation should not move focus into the catalog");
     publish(empty);
     assert(!hd.body.textContent.includes("orders"), "Host retained old object");
     await pick({

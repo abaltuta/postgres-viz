@@ -28,7 +28,9 @@ func (a *analyzer) analyzeSQLBody(edges []snapshot.Relationship, classified map[
 	}
 	a.source(a.r.Definition, 0, true)
 	for _, stmt := range statements(tree) {
-		body := child(stmt, "stmt", "CreateFunctionStmt")["sql_body"]
+		function := child(stmt, "stmt", "CreateFunctionStmt")
+		a.bindParameters(function)
+		body := function["sql_body"]
 		a.catalogBodyCalls(body)
 		if len(edges) == 0 {
 			continue
@@ -57,6 +59,13 @@ func (a *analyzer) analyzeSQLBody(edges []snapshot.Relationship, classified map[
 }
 
 func (a *analyzer) sqlBodyRelation(name, schema string) string {
+	if schema == "" && a.s.VisibleRelations != nil {
+		id := a.s.VisibleRelations[name]
+		if a.body.relations[id] {
+			return id
+		}
+		return ""
+	}
 	var matched string
 	for _, id := range a.relations[name] {
 		if !a.body.relations[id] || (schema != "" && a.objs[id].Schema != schema) {
