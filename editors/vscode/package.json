@@ -1,7 +1,7 @@
 {
   "name": "postgres-viz",
   "displayName": "postgres-viz",
-  "version": "0.11.4",
+  "version": "0.2.0",
   "license": "MIT",
   "description": "Capture PostgreSQL dependencies and explore snapshots offline.",
   "categories": [
@@ -13,6 +13,7 @@
     "THIRD-PARTY-NOTICES.txt",
     "dist/extension.js",
     "dist/postgres-viz{,.exe}",
+    "dist/postgres-viz-analyzer{,.exe}",
     "dist/viewer/"
   ],
   "main": "./dist/extension.js",

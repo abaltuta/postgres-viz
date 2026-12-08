@@ -1,10 +1,11 @@
 package snapshot
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,43 +75,63 @@ type Filters struct {
 }
 
 type Snapshot struct {
-	Format        string         `json:"format"`
-	Version       int            `json:"version"`
-	CapturedAt    string         `json:"capturedAt"`
-	Database      string         `json:"database"`
-	Schemas       Filters        `json:"schemas"`
-	Objects       []Object       `json:"objects"`
-	Columns       []Column       `json:"columns"`
-	Relationships []Relationship `json:"relationships"`
-	Definitions   []Definition   `json:"definitions"`
-	Evidence      []Evidence     `json:"evidence"`
-	Diagnostics   Diagnostics    `json:"diagnostics"`
+	Format           string         `json:"format"`
+	Version          int            `json:"version"`
+	CapturedAt       string         `json:"capturedAt"`
+	Database         string         `json:"database"`
+	DatabaseIdentity string         `json:"databaseIdentity,omitempty" snapshot:"nonempty"`
+	Schemas          Filters        `json:"schemas"`
+	Objects          []Object       `json:"objects"`
+	Columns          []Column       `json:"columns"`
+	Relationships    []Relationship `json:"relationships"`
+	Definitions      []Definition   `json:"definitions"`
+	Evidence         []Evidence     `json:"evidence"`
+	Diagnostics      Diagnostics    `json:"diagnostics"`
 
 	// VisibleRelations records bindings for unqualified names in pg_get_viewdef
 	// under the capture connection's search_path. Used only during analysis.
 	VisibleRelations map[string]string `json:"-"`
 	// Non-pinned generate_series dependencies by view, including excluded schemas.
-	SeriesOverloadViews map[string][]SeriesOverload  `json:"-"`
-	CatalogRelations    map[string]bool              `json:"-"`
-	HiddenRelations     map[string]bool              `json:"-"` // omitted non-catalog relations sharing a captured name
-	RowtypeRelations    map[string]map[string]string `json:"-"` // type name -> schema -> captured relation ID, empty for other types
-	CatalogOverloads    []Routine                    `json:"-"`
-	CallTypes           map[string]map[string]string `json:"-"` // type name -> schema -> OID
-	VisibleCallTypes    map[string]string            `json:"-"` // unqualified casts in deparsed definitions
-	VisibleRoutines     map[string]bool              `json:"-"` // unqualified calls in deparsed definitions
-	ColumnTypes         map[string]string            `json:"-"` // column ID -> type OID
-	TypeShapes          map[string]TypeShape         `json:"-"` // type OID -> composite, array, or domain identity
-	ConstraintIndexSQL  map[string]string            `json:"-"` // exclusion constraint -> backing index definition
+	SeriesOverloadViews    map[string][]ViewOverload    `json:"-"`
+	ScalarRangeShadows     map[string][]ViewOverload    `json:"-"`
+	PinnedSetFunctions     map[string]bool              `json:"-"`
+	CatalogRelations       map[string]bool              `json:"-"`
+	HiddenRelations        map[string]bool              `json:"-"` // omitted non-catalog relations sharing a captured name
+	RowtypeRelations       map[string]map[string]string `json:"-"` // type name -> schema -> captured relation ID, empty for other types
+	CatalogOverloads       []Routine                    `json:"-"`
+	CallTypes              map[string]map[string]string `json:"-"` // type name -> schema -> OID
+	VisibleCallTypes       map[string]string            `json:"-"` // unqualified casts in deparsed definitions
+	CallTypeInfo           map[string]CallTypeInfo      `json:"-"` // type OID -> function-style cast metadata
+	ExplicitCasts          map[[2]string]string         `json:"-"` // source and target OIDs -> cast method
+	VisibleRoutines        map[string]bool              `json:"-"` // unqualified calls in deparsed definitions
+	ColumnTypes            map[string]string            `json:"-"` // column ID -> type OID
+	RelationTypes          map[string]string            `json:"-"` // relation ID -> row type OID
+	TypeShapes             map[string]TypeShape         `json:"-"` // type OID -> composite, array, or domain identity
+	InheritedRowTypes      map[string][]string          `json:"-"` // row type OID -> ancestor row type OIDs
+	ImplicitRowCasts       map[string][]string          `json:"-"` // row type OID -> direct implicit cast target type OIDs
+	SetReturningOps        map[string]bool              `json:"-"` // operator name -> at least one set-returning overload
+	ScalarBuiltinFunctions map[string]bool              `json:"-"` // pg_catalog function name -> all overloads return one value and are not aggregates
+	ConstraintIndexSQL     map[string]string            `json:"-"` // exclusion constraint -> backing index definition
 }
 
-type SeriesOverload struct {
-	Schema     string
-	Parameters []CallParameter
+type ViewOverload struct {
+	Name, Schema string
+	Visible      bool
+	Parameters   []CallParameter
+}
+
+type CallTypeInfo struct {
+	StringType bool
+	CastTarget bool
 }
 
 type TypeShape struct {
-	Relation, Element, Base string
+	Relation, Element, Base, Array string
+	Composite                      bool
+	Fields                         []TypeField // Fields of a composite without a captured relation.
 }
+
+type TypeField struct{ Name, TypeOID string }
 
 // Routine contains catalog metadata used during analysis, never connection details.
 type Routine struct {
@@ -119,9 +140,13 @@ type Routine struct {
 	HasSQLBody                                                  bool
 	ServerVersion                                               int
 	CallParameters                                              []CallParameter
-	SearchPath                                                  []string          // nil means the caller supplies the search path
-	VariableConflict                                            string            // function-local plpgsql.variable_conflict
-	InputTypes                                                  *string           // pg_proc.proargtypes, used to compare overload identities
+	SearchPath                                                  []string // nil means the caller supplies the search path
+	VariableConflict                                            string   // function-local plpgsql.variable_conflict
+	InputTypes                                                  *string  // pg_proc.proargtypes, used to compare overload identities
+	ReturnType                                                  string
+	VariadicType                                                string
+	SetReturning                                                bool
+	Aggregate                                                   bool
 	ArgRelations                                                []string          // declaration order, including OUT; empty IDs denote uncaptured or scalar types
 	ArgTypes                                                    []string          // type OIDs in declaration order, including OUT
 	TransitionRelations                                         map[string]string // a present empty ID denotes an unresolved transition alias
@@ -143,6 +168,7 @@ func New(database string, include, exclude []string) *Snapshot {
 
 var procedureDefinition = regexp.MustCompile(`(?i)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s`)
 var captureTimestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$`)
+var databaseIdentityPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 const maxSafeInteger = 1<<53 - 1
 
@@ -173,6 +199,9 @@ func (s *Snapshot) Validate() error {
 	if s.Version != 1 {
 		return fmt.Errorf("unsupported snapshot version %d", s.Version)
 	}
+	if s.DatabaseIdentity != "" && !databaseIdentityPattern.MatchString(s.DatabaseIdentity) {
+		return errors.New("invalid database identity")
+	}
 	// time.Parse also accepts some forms outside RFC 3339.
 	if _, err := time.Parse(time.RFC3339Nano, s.CapturedAt); err != nil || !captureTimestampPattern.MatchString(s.CapturedAt) {
 		return errors.New("invalid capture timestamp")
@@ -180,26 +209,52 @@ func (s *Snapshot) Validate() error {
 	if s.Schemas.Exclude == nil || s.Objects == nil || s.Columns == nil || s.Relationships == nil || s.Definitions == nil || s.Evidence == nil || s.Diagnostics.Warnings == nil || s.Diagnostics.Unresolved == nil {
 		return errors.New("missing required snapshot collection")
 	}
-	ids := map[string]bool{}
-	objects := map[string]Object{}
-	columns := map[string]Column{}
-	edges := map[string]Relationship{}
-	unique := func(id string) bool {
-		if id == "" || ids[id] {
+	type idKind uint8
+	const (
+		_ idKind = iota
+		objectID
+		columnID
+		relationshipID
+		evidenceID
+	)
+	type idEntry struct {
+		index int
+		kind  idKind
+	}
+	ids := make(map[string]idEntry, len(s.Objects)+len(s.Columns)+len(s.Relationships)+len(s.Evidence))
+	object := func(id string) Object {
+		if entry := ids[id]; entry.kind == objectID {
+			return s.Objects[entry.index]
+		}
+		return Object{}
+	}
+	columnOwner := func(id string) string {
+		if entry := ids[id]; entry.kind == columnID {
+			return s.Columns[entry.index].ObjectID
+		}
+		return ""
+	}
+	relationshipSource := func(id string) string {
+		if entry := ids[id]; entry.kind == relationshipID {
+			return s.Relationships[entry.index].Source
+		}
+		return ""
+	}
+	addID := func(id string, kind idKind, index int) bool {
+		if id == "" || ids[id].kind != 0 {
 			return false
 		}
-		ids[id] = true
+		ids[id] = idEntry{index: index, kind: kind}
 		return true
 	}
 	relations := []string{"table", "foreign", "view", "matview"}
-	for _, o := range s.Objects {
-		if !unique(o.ID) || (!slices.Contains(relations, o.Kind) && !slices.Contains([]string{"function", "procedure", "constraint", "index", "trigger", "policy"}, o.Kind)) {
+	for i, o := range s.Objects {
+		if !addID(o.ID, objectID, i) || (!slices.Contains(relations, o.Kind) && !slices.Contains([]string{"function", "procedure", "constraint", "index", "trigger", "policy"}, o.Kind)) {
 			return fmt.Errorf("invalid object %q", o.ID)
 		}
-		objects[o.ID] = o
 	}
 	for _, o := range s.Objects {
-		if o.ParentID != "" && (!slices.Contains(relations, objects[o.ParentID].Kind) || !slices.Contains([]string{"constraint", "trigger", "index", "policy"}, o.Kind)) {
+		if o.ParentID != "" && (!slices.Contains(relations, object(o.ParentID).Kind) || !slices.Contains([]string{"constraint", "trigger", "index", "policy"}, o.Kind)) {
 			return fmt.Errorf("invalid parent for %q", o.ID)
 		}
 	}
@@ -207,61 +262,93 @@ func (s *Snapshot) Validate() error {
 		owner string
 		ord   int
 	}
-	positions := map[pos]bool{}
-	for _, c := range s.Columns {
+	var positions map[pos]bool
+	if !slices.IsSortedFunc(s.Columns, func(a, b Column) int {
+		return cmp.Or(cmp.Compare(a.ObjectID, b.ObjectID), cmp.Compare(a.Position, b.Position))
+	}) {
+		positions = make(map[pos]bool, len(s.Columns))
+	}
+	var previous pos
+	for i, c := range s.Columns {
 		k := pos{c.ObjectID, c.Position}
-		if !unique(c.ID) || c.Position < 1 || int64(c.Position) > maxSafeInteger || positions[k] || !slices.Contains(relations, objects[c.ObjectID].Kind) {
+		if !addID(c.ID, columnID, i) || c.Position < 1 || int64(c.Position) > maxSafeInteger || k == previous || positions[k] || !slices.Contains(relations, object(c.ObjectID).Kind) {
 			return fmt.Errorf("invalid column %q", c.ID)
 		}
-		positions[k] = true
-		columns[c.ID] = c
+		if positions != nil {
+			positions[k] = true
+		}
+		previous = k
 	}
-	endpoint := func(id string) bool { return objects[id].ID != "" || columns[id].ID != "" }
+	endpoint := func(id string) bool {
+		kind := ids[id].kind
+		return kind == objectID || kind == columnID
+	}
 	validOrigin := func(p string) bool { return p == "catalog" || p == "parsed" || p == "fallback" }
-	fks := map[string]map[int]bool{}
-	fkTargets := map[string]string{}
-	for _, e := range s.Relationships {
-		if !unique(e.ID) || !endpoint(e.Source) || !endpoint(e.Target) || !validOrigin(e.Provenance) || !slices.Contains([]string{"selects", "reads", "inserts", "updates", "deletes", "writes", "modifies", "calls", "executes", "update-of", "fk", "constrains", "indexes", "default", "depends-on"}, e.Kind) {
+	type fkGroup struct {
+		target string
+		count  int
+		seen   map[int]bool
+	}
+	fks := map[string]fkGroup{}
+	for i, e := range s.Relationships {
+		if !addID(e.ID, relationshipID, i) || !endpoint(e.Source) || !endpoint(e.Target) || !validOrigin(e.Provenance) || !slices.Contains([]string{"selects", "reads", "inserts", "updates", "deletes", "writes", "modifies", "calls", "executes", "update-of", "fk", "constrains", "indexes", "default", "depends-on"}, e.Kind) {
 			return fmt.Errorf("invalid relationship %q", e.ID)
 		}
 		if int64(e.Position) < -maxSafeInteger || int64(e.Position) > maxSafeInteger {
 			return fmt.Errorf("invalid relationship position on %q", e.ID)
 		}
 		if e.Kind == "fk" {
-			k := objects[e.ConstraintID]
-			a, b := columns[e.Source], columns[e.Target]
-			if k.Kind != "constraint" || a.ID == "" || b.ID == "" || a.ObjectID != k.ParentID || e.Position < 1 {
+			constraint := object(e.ConstraintID)
+			sourceTable, targetTable := columnOwner(e.Source), columnOwner(e.Target)
+			if constraint.Kind != "constraint" || sourceTable == "" || targetTable == "" || sourceTable != constraint.ParentID || e.Position < 1 {
 				return fmt.Errorf("invalid foreign key %q", e.ID)
 			}
-			if fks[k.ID] == nil {
-				fks[k.ID] = map[int]bool{}
-				fkTargets[k.ID] = b.ObjectID
+			group := fks[e.ConstraintID]
+			if group.count == 0 {
+				group.target = targetTable
 			}
-			if fks[k.ID][e.Position] || fkTargets[k.ID] != b.ObjectID {
-				return fmt.Errorf("invalid foreign key mapping %q", k.ID)
+			if group.target != targetTable || (group.seen == nil && e.Position <= group.count) || group.seen[e.Position] {
+				return fmt.Errorf("invalid foreign key mapping %q", e.ConstraintID)
 			}
-			fks[k.ID][e.Position] = true
+			// Until the first gap, the count tracks every position seen.
+			if group.seen == nil && e.Position != group.count+1 {
+				group.seen = make(map[int]bool)
+				for n := 1; n <= group.count; n++ {
+					group.seen[n] = true
+				}
+			}
+			if group.seen != nil {
+				group.seen[e.Position] = true
+			}
+			group.count++
+			fks[e.ConstraintID] = group
 		}
-		edges[e.ID] = e
 	}
-	for k, p := range fks {
-		for n := 1; n <= len(p); n++ {
-			if !p[n] {
+	for k, group := range fks {
+		if group.seen == nil {
+			continue
+		}
+		for n := 1; n <= group.count; n++ {
+			if !group.seen[n] {
 				return fmt.Errorf("missing foreign key position on %s", k)
 			}
 		}
 	}
-	lengths := map[string]int{}
+	lengths := make(map[string]int, len(s.Definitions))
 	for _, d := range s.Definitions {
 		_, dup := lengths[d.OwnerID]
-		if dup || objects[d.OwnerID].ID == "" {
+		if dup || ids[d.OwnerID].kind != objectID {
 			return fmt.Errorf("invalid definition %q", d.OwnerID)
 		}
-		lengths[d.OwnerID] = len(utf16.Encode([]rune(d.SQL)))
+		length := 0
+		for _, r := range d.SQL {
+			length += utf16.RuneLen(r)
+		}
+		lengths[d.OwnerID] = length
 	}
 	for _, e := range s.Evidence {
 		size, ok := lengths[e.OwnerID]
-		if !unique(e.ID) || !ok || edges[e.RelationshipID].Source != e.OwnerID || !validOrigin(e.Provenance) {
+		if !addID(e.ID, evidenceID, 0) || !ok || relationshipSource(e.RelationshipID) != e.OwnerID || !validOrigin(e.Provenance) {
 			return fmt.Errorf("invalid evidence %q", e.ID)
 		}
 		if e.Start != nil || e.End != nil {
@@ -271,7 +358,7 @@ func (s *Snapshot) Validate() error {
 		}
 	}
 	for _, d := range s.Diagnostics.Unresolved {
-		if objects[d.OwnerID].ID == "" {
+		if ids[d.OwnerID].kind != objectID {
 			return errors.New("invalid diagnostic owner")
 		}
 		for _, id := range d.CandidateIDs {
@@ -287,21 +374,27 @@ func (s *Snapshot) CompleteEvidence() {
 	seen := map[string]bool{}
 	defs := map[string]bool{}
 	ids := map[string]bool{}
+	reserve := func(id string) {
+		// Only IDs beginning with e and a digit can match a generated ID.
+		if len(id) >= 2 && id[0] == 'e' && id[1] >= '0' && id[1] <= '9' {
+			ids[id] = true
+		}
+	}
 	for _, o := range s.Objects {
-		ids[o.ID] = true
+		reserve(o.ID)
 	}
 	for _, c := range s.Columns {
-		ids[c.ID] = true
+		reserve(c.ID)
 	}
 	for _, r := range s.Relationships {
-		ids[r.ID] = true
+		reserve(r.ID)
 	}
 	for _, d := range s.Definitions {
 		defs[d.OwnerID] = d.SQL != ""
 	}
 	for _, e := range s.Evidence {
 		seen[e.RelationshipID] = true
-		ids[e.ID] = true
+		reserve(e.ID)
 	}
 	n := len(s.Evidence)
 	for _, r := range s.Relationships {
@@ -318,15 +411,26 @@ func (s *Snapshot) CompleteEvidence() {
 }
 
 func Write(ctx context.Context, path string, s *Snapshot) error {
+	return WriteWithWarnings(ctx, path, s, nil)
+}
+
+// WriteWithWarnings reports snapshot warnings after validation and before writing the file atomically.
+// Errors writing warnings are ignored.
+func WriteWithWarnings(ctx context.Context, path string, s *Snapshot, warnings io.Writer) error {
 	if err := s.Validate(); err != nil {
 		return err
+	}
+	if warnings != nil {
+		for _, warning := range s.Diagnostics.Warnings {
+			_, _ = fmt.Fprintln(warnings, warning)
+		}
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".postgres-viz-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(f.Name()) }()
-	if err = json.NewEncoder(f).Encode(s); err == nil {
+	if err = writeSnapshotJSON(f, s); err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()

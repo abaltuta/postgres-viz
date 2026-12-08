@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"time"
 
-	pgquery "github.com/wasilibs/go-pgquery"
+	"postgres-viz/internal/pgquery"
+	pgqueryparser "postgres-viz/internal/pgquery/parser"
 )
 
 type request struct {
@@ -25,8 +27,12 @@ type response struct {
 	Error string
 }
 
+const maxReusableTreeSize = 64 << 10
+const parserCacheEnv = "PGVIZ_PARSER_CACHE"
+
 // Worker serves parse requests until its parent's stdin closes.
 func Worker() error {
+	initParser := sync.OnceFunc(func() { pgqueryparser.Init(parserCompilationCache()) })
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	for {
 		var req request
@@ -36,6 +42,7 @@ func Worker() error {
 			}
 			return err
 		}
+		initParser()
 		var raw string
 		var err error
 		if req.ScanColumns {
@@ -71,16 +78,34 @@ type parser struct {
 	in      io.WriteCloser
 	enc     *json.Encoder
 	dec     *json.Decoder
+	tree    json.RawMessage
 	count   int
 	version int
+	noCache bool
 }
 
 func (p *parser) start() error {
+	// Give startup one deadline even if a failed cache read requires a fresh
+	// process. The usual per-query limit starts after the warmup.
+	deadline := time.Now().Add(30 * time.Second)
+	err := p.startWorker(deadline)
+	if diskParserCacheSupported && errors.Is(err, io.EOF) && !p.noCache && os.Getenv(parserCacheEnv) != "off" &&
+		p.ctx.Err() == nil && time.Until(deadline) > 0 {
+		p.noCache = true
+		err = p.startWorker(deadline)
+	}
+	return err
+}
+
+func (p *parser) startWorker(deadline time.Time) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	cmd := exec.CommandContext(p.ctx, exe, "__parser")
+	if p.noCache {
+		cmd.Env = append(cmd.Environ(), parserCacheEnv+"=off")
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -97,13 +122,12 @@ func (p *parser) start() error {
 	}
 	p.cmd, p.in, p.enc, p.dec = cmd, in, json.NewEncoder(in), json.NewDecoder(out)
 	p.count = 0
-	// Compiling the embedded parser is a one-time startup cost. Give that
-	// fixed input its own deadline so the per-user-query limit stays strict.
-	_, err = p.exchange(request{SQL: "SELECT 1"}, 30*time.Second)
+	_, err = p.exchange(request{SQL: "SELECT 1"}, time.Until(deadline))
 	return err
 }
 
 func (p *parser) close() {
+	p.tree = nil
 	if p.cmd == nil {
 		return
 	}
@@ -135,7 +159,9 @@ func (p *parser) run(req request) (any, error) {
 }
 
 func (p *parser) exchange(req request, deadline time.Duration) (any, error) {
-	var res response
+	// RawMessage copies the tree out of the decoder. Reuse its storage for
+	// ordinary responses while keeping a missing Tree distinct from JSON null.
+	res := response{Tree: p.tree[:0]}
 	done := make(chan error, 1)
 	go func() {
 		if err := p.enc.Encode(req); err != nil {
@@ -161,8 +187,25 @@ func (p *parser) exchange(req request, deadline time.Duration) (any, error) {
 		<-done
 		return nil, p.ctx.Err()
 	}
+	if cap(res.Tree) <= maxReusableTreeSize {
+		p.tree = res.Tree
+	}
 	if res.Error != "" {
 		return nil, errors.New(res.Error)
+	}
+	if req.ScanColumns {
+		var bounds [][2]int
+		if err := json.Unmarshal(res.Tree, &bounds); err != nil {
+			return nil, err
+		}
+		end := 0
+		for _, token := range bounds {
+			if token[0] < end || token[1] <= token[0] || token[1] > len(req.SQL) {
+				return nil, errors.New("invalid PostgreSQL scanner token bounds")
+			}
+			end = token[1]
+		}
+		return bounds, nil
 	}
 	var tree any
 	err := json.Unmarshal(res.Tree, &tree)

@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -27,7 +28,9 @@ func str(n node, key string) string { s, _ := n[key].(string); return s }
 func items(v any) []any             { list, _ := v.([]any); return list }
 func num(n node, key string) int    { v, _ := n[key].(float64); return int(v) }
 func names(v any) []string {
-	var out []string
+	return collectNames(v, nil)
+}
+func collectNames(v any, out []string) []string {
 	for _, f := range items(v) {
 		if child(f, "A_Star") != nil {
 			out = append(out, "*")
@@ -63,8 +66,9 @@ type catalog struct {
 	functions        map[string][]string
 	signatures       map[string][]snapshot.CallParameter
 	inputTypes       map[string]*string
+	routineShapes    map[string]routineShape
 	hiddenRoutines   map[string]bool
-	cols             map[string][]snapshot.Column
+	cols             map[string][]snapshot.Column // read-only throughout analysis
 	parents          map[string]string
 	edges            map[string]bool
 	catalogCalls     map[string]bool
@@ -72,15 +76,23 @@ type catalog struct {
 	triggers         map[string][]string
 }
 
+type routineShape struct {
+	returnType, variadicType string
+	setReturning, aggregate  bool
+}
+
+func (r routineShape) nonScalar() bool { return r.setReturning || r.aggregate }
+
 func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 	c := &catalog{
-		s: s, objs: map[string]snapshot.Object{},
+		s: s, objs: make(map[string]snapshot.Object, len(s.Objects)+len(s.CatalogOverloads)),
 		relations: map[string][]string{}, functions: map[string][]string{},
 		signatures:     map[string][]snapshot.CallParameter{},
 		inputTypes:     map[string]*string{},
+		routineShapes:  map[string]routineShape{},
 		hiddenRoutines: map[string]bool{},
-		cols:           map[string][]snapshot.Column{}, parents: map[string]string{},
-		edges: map[string]bool{}, catalogCalls: map[string]bool{}, triggers: map[string][]string{},
+		cols:           map[string][]snapshot.Column{}, parents: make(map[string]string, len(s.Columns)),
+		edges: make(map[string]bool, len(s.Relationships)), catalogCalls: map[string]bool{}, triggers: map[string][]string{},
 		viewDependencies: map[string]map[string]bool{},
 	}
 	for _, o := range s.Objects {
@@ -94,20 +106,38 @@ func index(s *snapshot.Snapshot, routines []snapshot.Routine) *catalog {
 		c.functions[r.Name] = append(c.functions[r.Name], r.ID)
 		c.signatures[r.ID] = r.CallParameters
 		c.inputTypes[r.ID] = r.InputTypes
+		c.routineShapes[r.ID] = routineShape{r.ReturnType, r.VariadicType, r.SetReturning, r.Aggregate}
 	}
 	for _, r := range s.CatalogOverloads {
 		c.objs[r.ID] = snapshot.Object{ID: r.ID, Name: r.Name, Schema: r.Schema, Kind: r.Kind}
 		c.functions[r.Name] = append(c.functions[r.Name], r.ID)
 		c.signatures[r.ID] = r.CallParameters
 		c.inputTypes[r.ID] = r.InputTypes
+		c.routineShapes[r.ID] = routineShape{r.ReturnType, r.VariadicType, r.SetReturning, r.Aggregate}
 		c.hiddenRoutines[r.ID] = true
 	}
 	for _, col := range s.Columns {
-		c.cols[col.ObjectID] = append(c.cols[col.ObjectID], col)
 		c.parents[col.ID] = col.ObjectID
 	}
-	for _, cols := range c.cols {
-		slices.SortFunc(cols, func(x, y snapshot.Column) int { return x.Position - y.Position })
+	if slices.IsSortedFunc(s.Columns, func(x, y snapshot.Column) int {
+		return cmp.Or(cmp.Compare(x.ObjectID, y.ObjectID), cmp.Compare(x.Position, y.Position))
+	}) {
+		// Capture supplies contiguous, position-sorted columns for each object.
+		start := 0
+		for i, col := range s.Columns {
+			end := i + 1
+			if end == len(s.Columns) || col.ObjectID != s.Columns[end].ObjectID {
+				c.cols[col.ObjectID] = s.Columns[start:end:end]
+				start = end
+			}
+		}
+	} else {
+		for _, col := range s.Columns {
+			c.cols[col.ObjectID] = append(c.cols[col.ObjectID], col)
+		}
+		for _, cols := range c.cols {
+			slices.SortFunc(cols, func(x, y snapshot.Column) int { return cmp.Compare(x.Position, y.Position) })
+		}
 	}
 	for _, e := range s.Relationships {
 		c.edges[e.ID] = true
@@ -134,7 +164,6 @@ type analyzer struct {
 	p              *parser
 	r              snapshot.Routine
 	variables      plVariables
-	parameterTypes map[variableName]string // Catalog argument types for SQL functions.
 	conflict       string
 	triggerRels    []string
 	view           bool
@@ -142,10 +171,16 @@ type analyzer struct {
 	wholeRowParent string
 	wholeRowScope  *scope
 	sql            string
-	columnTokens   [][2]int
-	offset, delta  int
-	plCallSites    map[int][]int
-	body           *sqlBodyDependencies
+	lastSnippet    struct {
+		sql, text   string
+		left, right int
+	}
+	columnSource      string
+	columnSourcePlain bool
+	columnTokens      [][2]int
+	offset, delta     int
+	plCallSites       map[int][]int
+	body              *sqlBodyDependencies
 	// A known column replaces a relation-wide reference of the same kind.
 	whole, precise, uncertain map[string]bool
 }
@@ -204,12 +239,12 @@ func (a *analyzer) pathMatches(ids []string, name string) []string {
 		if routine && schema == "pg_temp" {
 			continue // PostgreSQL searches temporary schemas only for relations and types.
 		}
-		// A runtime-dependent or unscanned schema can shadow a later table or
-		// contribute a better-matching overload. Do not guess across it.
-		if schema == "pg_catalog" && !routine && a.s.CatalogRelations[name] {
+		if schema == "$user" || (schema == "pg_catalog" && !routine && a.s.CatalogRelations[name]) {
 			return nil
 		}
-		if schema != "pg_catalog" && (schema == "$user" || schema == "pg_temp" ||
+		// A captured overload inventory includes candidates in filtered schemas.
+		// Relation metadata cannot resolve shadowing in those schemas.
+		if (!routine || a.s.CatalogOverloads == nil) && schema != "pg_catalog" && (schema == "pg_temp" ||
 			(a.s.Schemas.Include != nil && !slices.Contains(a.s.Schemas.Include, schema)) ||
 			(a.s.Schemas.Include == nil && (slices.Contains(a.s.Schemas.Exclude, schema) ||
 				strings.HasPrefix(schema, "pg_") || schema == "information_schema"))) {
@@ -277,8 +312,16 @@ func (a *analyzer) sqlRelation(rv node) string {
 }
 func (a *analyzer) base(id string) binding {
 	b := binding{unknownWidth: id == "", baseRow: id != ""}
-	for _, c := range a.cols[id] {
-		b.columns = append(b.columns, output{name: c.Name, columnOrigins: columnOrigins{ids: []string{c.ID}, typ: a.s.ColumnTypes[c.ID]}})
+	cols := a.cols[id]
+	if len(cols) == 0 {
+		return b
+	}
+	b.columns = make([]output, len(cols))
+	ids := make([]string, len(cols))
+	for i, c := range cols {
+		ids[i] = c.ID
+		// Clip capacity so appending an origin cannot overwrite its neighbor.
+		b.columns[i] = output{name: c.Name, columnOrigins: columnOrigins{ids: ids[i : i+1 : i+1], typ: a.s.ColumnTypes[c.ID]}}
 	}
 	return b
 }
@@ -320,7 +363,7 @@ func (a *analyzer) recordCall(parts, ids []string, origin string) string {
 		a.diagnostic("ambiguous", label, label+"(...)", ids)
 		return ""
 	}
-	if len(ids) == 1 && ids[0] != a.r.ID {
+	if len(ids) == 1 && (ids[0] != a.r.ID || origin == "parsed") {
 		return a.addEdge("calls", ids[0], origin)
 	}
 	return ""
@@ -351,16 +394,25 @@ func units(s string) int {
 	}
 	return n
 }
-func snippetAt(s string, location int) string {
+func (a *analyzer) snippetAt(location int) string {
+	s := a.sql
 	if location < 0 || location > len(s) {
 		return ""
+	}
+	last := &a.lastSnippet
+	// callStatementSource can replace a.sql directly.
+	if last.sql == s && location >= last.left && location <= last.right {
+		return last.text
 	}
 	left := strings.LastIndexByte(s[:location], '\n') + 1
 	right := strings.IndexByte(s[location:], '\n')
 	if right < 0 {
 		right = len(s) - location
 	}
-	return clip(strings.Join(strings.Fields(s[left:location+right]), " "), 240)
+	right += location
+	last.sql, last.left, last.right = s, left, right
+	last.text = clip(strings.Join(strings.Fields(s[left:right]), " "), 240)
+	return last.text
 }
 func clip(s string, n int) string {
 	r := []rune(s)
@@ -402,6 +454,10 @@ func (a *analyzer) columnEdge(kind, id string, loc int, proof columnProof, parts
 	if a.body != nil && kind == "reads" && origin == "catalog" {
 		return // Preserve the catalog evidence for SQL-standard reads.
 	}
+	a.columnEvidence(edge, loc, parts)
+}
+
+func (a *analyzer) columnEvidence(edge string, loc int, parts []string) {
 	pos := loc + a.delta
 	left, right := pos, pos
 	if len(parts) != 0 && a.offset >= 0 && loc >= 0 && pos >= 0 && pos < len(a.sql) {
@@ -415,7 +471,7 @@ func (a *analyzer) evidence(edge string, loc int, identifier string, left, right
 		return
 	}
 	pos := loc + a.delta
-	snippet := snippetAt(a.sql, pos)
+	snippet := a.snippetAt(pos)
 	if snippet == "" {
 		snippet = identifier
 	}
@@ -428,7 +484,7 @@ func (a *analyzer) evidence(edge string, loc int, identifier string, left, right
 	a.s.Evidence = append(a.s.Evidence, e)
 }
 func (a *analyzer) source(sql string, delta int, exact bool) {
-	a.columnTokens = nil
+	a.columnSource, a.columnSourcePlain, a.columnTokens = "", false, nil
 	a.sql, a.delta, a.offset = sql, delta, -1
 	if exact {
 		i := strings.Index(a.r.Definition, sql)

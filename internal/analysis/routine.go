@@ -23,13 +23,14 @@ func folded(s string) string {
 }
 
 // The parser worker uses PostgreSQL's default NAMEDATALEN in UTF-8.
+const maxIdentifierBytes = 63
+
 func workerIdentifier(s string) string {
 	s = folded(s)
-	const maxBytes = 63
-	if len(s) <= maxBytes {
+	if len(s) <= maxIdentifierBytes {
 		return s
 	}
-	end := maxBytes
+	end := maxIdentifierBytes
 	for !utf8.RuneStart(s[end]) {
 		end--
 	}
@@ -50,17 +51,29 @@ type variableName struct{ label, name string }
 
 // A datum can have several known row shapes when a trigger is shared.
 // An empty slice denotes a scalar or a record of unknown shape.
-type plVariables map[variableName][]string
+type sqlVariable struct {
+	rows []string
+	typ  string
+}
 
-func (v plVariables) bind(label, name string, rows []string) {
-	v[variableName{name: name}] = rows
+type plVariables map[variableName]sqlVariable
+
+func (v plVariables) bind(label, name string, variable sqlVariable) {
+	v[variableName{name: name}] = variable
 	if label != "" {
-		v[variableName{label, name}] = rows
+		v[variableName{label, name}] = variable
 	}
 }
 
 func (a *analyzer) parameters() {
 	if a.r.Args == "" || a.r.Definition == "" {
+		return
+	}
+	if a.hasCompleteParameterMetadata() {
+		position := 0
+		for i, p := range a.r.CallParameters {
+			position = a.bindParameter(i, position, p.Name, p.Mode == "o" || p.Mode == "t", nil)
+		}
 		return
 	}
 	tree, err := a.p.parse(a.r.Definition, false)
@@ -74,19 +87,32 @@ func (a *analyzer) parameters() {
 	a.bindParameters(child(list[0], "stmt", "CreateFunctionStmt"))
 }
 
-func (a *analyzer) bindParameters(f node) {
-	count := 0
-	if a.r.ArgTypes != nil && a.r.Language == "sql" {
-		a.parameterTypes = map[variableName]string{}
+func (a *analyzer) hasCompleteParameterMetadata() bool {
+	r := &a.r
+	// Function call signatures omit OUT and TABLE slots. Argument types and
+	// relations include them, so use the declaration when the lengths differ.
+	if len(r.ArgTypes) == 0 || len(r.CallParameters) != len(r.ArgTypes) || len(r.ArgRelations) != len(r.ArgTypes) {
+		return false
 	}
+	for i, p := range r.CallParameters {
+		if r.ArgTypes[i] == "" || len(p.Name) > maxIdentifierBytes {
+			return false
+		}
+		switch p.Mode {
+		case "i", "o", "b", "v", "t":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (a *analyzer) bindParameters(f node) {
+	position := 0
 	for i, v := range items(f["parameters"]) {
 		p := child(v, "FunctionParameter")
 		var rows []string
-		if a.r.ArgRelations != nil {
-			if i < len(a.r.ArgRelations) && a.r.ArgRelations[i] != "" {
-				rows = []string{a.r.ArgRelations[i]}
-			}
-		} else {
+		if a.r.ArgRelations == nil {
 			typ := child(p, "argType")
 			if parts := names(typ["names"]); len(parts) > 0 && len(items(typ["arrayBounds"])) == 0 {
 				if ids := a.matches(a.relations, parts); len(ids) == 1 {
@@ -94,34 +120,32 @@ func (a *analyzer) bindParameters(f node) {
 				}
 			}
 		}
-		var oid string
-		if a.parameterTypes != nil && i < len(a.r.ArgTypes) {
-			oid = a.r.ArgTypes[i]
-			if relation := a.typeShape(oid).Relation; relation != "" {
-				rows = []string{relation}
-			}
-		}
-		if name := str(p, "name"); name != "" {
-			a.variables.bind(a.r.Name, name, rows)
-			a.bindParameterType(name, oid)
-		}
 		mode := str(p, "mode")
-		// PL/pgSQL numbers every declared parameter, including output variables.
-		if a.r.Language == "sql" && (mode == "FUNC_PARAM_OUT" || mode == "FUNC_PARAM_TABLE") {
-			continue
-		}
-		count++
-		name := fmt.Sprintf("$%d", count)
-		a.variables.bind(a.r.Name, name, rows)
-		a.bindParameterType(name, oid)
+		position = a.bindParameter(i, position, str(p, "name"), mode == "FUNC_PARAM_OUT" || mode == "FUNC_PARAM_TABLE", rows)
 	}
 }
 
-func (a *analyzer) bindParameterType(name, oid string) {
-	if oid != "" {
-		a.parameterTypes[variableName{name: name}] = oid
-		a.parameterTypes[variableName{label: a.r.Name, name: name}] = oid
+func (a *analyzer) bindParameter(i, position int, name string, outputOnly bool, rows []string) int {
+	var oid string
+	if i < len(a.r.ArgTypes) {
+		oid = a.r.ArgTypes[i]
+		if relation := a.typeShape(oid).Relation; relation != "" {
+			rows = []string{relation}
+		}
 	}
+	if len(rows) == 0 && i < len(a.r.ArgRelations) && a.r.ArgRelations[i] != "" {
+		rows = []string{a.r.ArgRelations[i]}
+	}
+	variable := sqlVariable{rows: rows, typ: oid}
+	if name != "" {
+		a.variables.bind(a.r.Name, name, variable)
+	}
+	// PL/pgSQL numbers every declared parameter, including output variables.
+	if a.r.Language != "sql" || !outputOnly {
+		position++
+		a.variables.bind(a.r.Name, fmt.Sprintf("$%d", position), variable)
+	}
+	return position
 }
 
 type plDeclaration struct {
@@ -144,8 +168,8 @@ type plWalker struct {
 	bodyOffset, depth int
 }
 
-func (w *plWalker) bind(label, name string, rows []string, triggerRow string) {
-	w.variables.bind(label, name, rows)
+func (w *plWalker) bind(label, name string, variable sqlVariable, triggerRow string) {
+	w.variables.bind(label, name, variable)
 	for _, key := range []variableName{{name: name}, {label: label, name: name}} {
 		if triggerRow != "" {
 			if w.triggerRows == nil {
@@ -369,7 +393,7 @@ func (w *plWalker) localVariables(f node, masked string, byName map[datumKey][]*
 			continue
 		}
 		if len(a.triggerRels) > 0 && line == 0 && (i == num(f, "new_varno") || i == num(f, "old_varno")) {
-			w.bind(a.r.Name, name, a.triggerRels, name)
+			w.bind(a.r.Name, name, sqlVariable{rows: a.triggerRels}, name)
 			continue
 		}
 		key := datumKey{name, line}
@@ -378,7 +402,7 @@ func (w *plWalker) localVariables(f node, masked string, byName map[datumKey][]*
 			group[0].record = record
 			byName[key] = group[1:]
 		} else {
-			w.bind("", name, a.declarationRows(v), "")
+			w.bind("", name, sqlVariable{rows: a.declarationRows(v)}, "")
 			w.fragments(v, false)
 		}
 	}
@@ -633,7 +657,7 @@ func (a *plWalker) fragments(v any, dynamic bool) {
 				if k == "PLpgSQL_stmt_forc" {
 					v = child(stmt, "var", "PLpgSQL_rec")
 				}
-				a.bind(str(stmt, "label"), str(v, "refname"), nil, "")
+				a.bind(str(stmt, "label"), str(v, "refname"), sqlVariable{}, "")
 				a.fragments(stmt["body"], false)
 				a.variables = outer
 				a.triggerRows = outerTriggerRows
@@ -666,8 +690,8 @@ func (a *plWalker) block(block node) {
 		}
 		for _, d := range groups[0] {
 			if d.alias.name != "" {
-				if rows, ok := a.variables[d.alias]; ok {
-					a.bind(str(block, "label"), d.name, rows, a.triggerRows[d.alias])
+				if variable, ok := a.variables[d.alias]; ok {
+					a.bind(str(block, "label"), d.name, variable, a.triggerRows[d.alias])
 				}
 			} else if d.datum != nil {
 				blockVars := a.variables
@@ -676,7 +700,7 @@ func (a *plWalker) block(block node) {
 					a.variables = maps.Clone(blockVars)
 					a.triggerRows = maps.Clone(blockTriggerRows)
 					for _, field := range fields {
-						a.bind("", str(obj(field), "name"), nil, "")
+						a.bind("", str(obj(field), "name"), sqlVariable{}, "")
 					}
 				}
 				a.fragments(d.datum, false)
@@ -700,7 +724,7 @@ func (a *plWalker) block(block node) {
 				}
 				a.variables = blockVars
 				a.triggerRows = blockTriggerRows
-				a.bind(str(block, "label"), d.name, a.localDeclarationRows(d), "")
+				a.bind(str(block, "label"), d.name, sqlVariable{rows: a.localDeclarationRows(d)}, "")
 			}
 		}
 	}
@@ -712,8 +736,8 @@ func (a *plWalker) block(block node) {
 	if exceptions := block["exceptions"]; exceptions != nil {
 		a.variables = maps.Clone(a.variables)
 		a.triggerRows = maps.Clone(a.triggerRows)
-		a.bind("", "sqlstate", nil, "")
-		a.bind("", "sqlerrm", nil, "")
+		a.bind("", "sqlstate", sqlVariable{}, "")
+		a.bind("", "sqlerrm", sqlVariable{}, "")
 		a.fragments(exceptions, false)
 	}
 	a.depth--

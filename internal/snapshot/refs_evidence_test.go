@@ -53,6 +53,7 @@ func TestValidateUTF16EvidenceOffsets(t *testing.T) {
 func TestCompleteEvidenceAvoidsOccupiedIDs(t *testing.T) {
 	s := evidenceSnapshot()
 	s.Objects = append(s.Objects, Object{ID: "e1", Kind: "table"})
+	s.Objects = append(s.Objects, Object{ID: "e05", Kind: "table"}, Object{ID: "e5x", Kind: "table"})
 	s.Columns = []Column{{ID: "e4", ObjectID: "e1", Position: 1}}
 	s.Relationships = append(s.Relationships, Relationship{ID: "e3", Source: "view", Target: "e4", Kind: "reads", Provenance: "catalog"})
 	s.Evidence = []Evidence{{ID: "e2", OwnerID: "view", RelationshipID: "rel", Provenance: "parsed"}}
@@ -63,7 +64,7 @@ func TestCompleteEvidenceAvoidsOccupiedIDs(t *testing.T) {
 	if err := s.Validate(); err != nil {
 		t.Fatalf("invalid completed snapshot: %v", err)
 	}
-	if len(s.Evidence) != 2 || s.Evidence[1].RelationshipID != "e3" {
+	if len(s.Evidence) != 2 || s.Evidence[1].ID != "e5" || s.Evidence[1].RelationshipID != "e3" {
 		t.Fatalf("unexpected evidence: %+v", s.Evidence)
 	}
 	s.CompleteEvidence()

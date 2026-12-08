@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
+	"postgres-viz/internal/pgquery"
 )
 
 func supports(version, major int) bool { return version == 0 || version >= major*10000 }

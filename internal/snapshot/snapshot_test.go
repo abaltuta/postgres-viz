@@ -59,6 +59,109 @@ func TestCatalogDependencyKind(t *testing.T) {
 	}
 }
 
+func TestValidateIDKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*Snapshot)
+		want string
+	}{
+		{"valid", func(s *Snapshot) {}, ""},
+		{"column duplicates object", func(s *Snapshot) { s.Columns[0].ID = "view" }, `invalid column "view"`},
+		{"relationship duplicates column", func(s *Snapshot) { s.Relationships[0].ID = "col" }, `invalid relationship "col"`},
+		{"relationship endpoint is a relationship", func(s *Snapshot) { s.Relationships[0].Target = "rel" }, `invalid relationship "rel"`},
+		{"evidence duplicates relationship", func(s *Snapshot) { s.Evidence[0].ID = "rel" }, `invalid evidence "rel"`},
+		{"evidence relationship is an object", func(s *Snapshot) { s.Evidence[0].RelationshipID = "view" }, `invalid evidence "ev"`},
+		{"diagnostic owner is a column", func(s *Snapshot) { s.Diagnostics.Unresolved[0].OwnerID = "col" }, "invalid diagnostic owner"},
+		{"diagnostic candidate is evidence", func(s *Snapshot) { s.Diagnostics.Unresolved[0].CandidateIDs = []string{"ev"} }, `unknown diagnostic candidate "ev"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := evidenceSnapshot()
+			s.Columns = []Column{{ID: "col", ObjectID: "table", Position: 1}}
+			s.Evidence = []Evidence{{ID: "ev", OwnerID: "view", RelationshipID: "rel", Provenance: "catalog"}}
+			s.Diagnostics.Unresolved = []Diagnostic{{OwnerID: "view", CandidateIDs: []string{"col", "table"}}}
+			tc.edit(s)
+			err := s.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || err.Error() != tc.want {
+				t.Fatalf("Validate = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateColumnPositions(t *testing.T) {
+	first := Column{ID: "first", ObjectID: "table", Position: 1}
+	second := Column{ID: "second", ObjectID: "table", Position: 2}
+	duplicate := Column{ID: "duplicate", ObjectID: "table", Position: 1}
+	for _, tc := range []struct {
+		name    string
+		columns []Column
+		want    string
+	}{
+		{"sorted", []Column{first, second}, ""},
+		{"reversed", []Column{second, first}, ""},
+		{"adjacent duplicate", []Column{first, duplicate, second}, `invalid column "duplicate"`},
+		{"separated duplicate", []Column{first, second, duplicate}, `invalid column "duplicate"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New("db", nil, nil)
+			s.Objects = []Object{{ID: "table", Kind: "table"}}
+			s.Columns = tc.columns
+			err := s.Validate()
+			if (err == nil && tc.want != "") || (err != nil && err.Error() != tc.want) {
+				t.Fatalf("Validate = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateForeignKeyPositions(t *testing.T) {
+	first := Relationship{ID: "first", Kind: "fk", ConstraintID: "fk", Source: "a1", Target: "b1", Position: 1, Provenance: "catalog"}
+	second := Relationship{ID: "second", Kind: "fk", ConstraintID: "fk", Source: "a2", Target: "b2", Position: 2, Provenance: "catalog"}
+	other := first
+	other.ID, other.ConstraintID = "other", "other-fk"
+	duplicate := first
+	duplicate.ID = "duplicate"
+	sparse := second
+	sparse.Position = 3
+	wrongTable := second
+	wrongTable.Target = "c1"
+	for _, tc := range []struct {
+		name  string
+		edges []Relationship
+		want  string
+	}{
+		{"ordered", []Relationship{first, second}, ""},
+		{"reversed", []Relationship{second, first}, ""},
+		{"interleaved", []Relationship{second, other, first}, ""},
+		{"sparse", []Relationship{first, sparse}, "missing foreign key position on fk"},
+		{"ordered duplicate", []Relationship{first, other, duplicate}, `invalid foreign key mapping "fk"`},
+		{"duplicate after gap", []Relationship{first, sparse, other, duplicate}, `invalid foreign key mapping "fk"`},
+		{"mixed targets", []Relationship{first, wrongTable}, `invalid foreign key mapping "fk"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New("db", nil, nil)
+			s.Objects = []Object{
+				{ID: "a", Kind: "table"}, {ID: "b", Kind: "table"}, {ID: "c", Kind: "table"},
+				{ID: "fk", Kind: "constraint", ParentID: "a"}, {ID: "other-fk", Kind: "constraint", ParentID: "a"},
+			}
+			s.Columns = []Column{
+				{ID: "a1", ObjectID: "a", Position: 1}, {ID: "a2", ObjectID: "a", Position: 2},
+				{ID: "b1", ObjectID: "b", Position: 1}, {ID: "b2", ObjectID: "b", Position: 2},
+				{ID: "c1", ObjectID: "c", Position: 1},
+			}
+			s.Relationships = tc.edges
+			err := s.Validate()
+			if (err == nil && tc.want != "") || (err != nil && err.Error() != tc.want) {
+				t.Fatalf("Validate = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestWriteRejectsUnsafeIntegerPositions(t *testing.T) {
 	unsafePosition, err := strconv.Atoi("9007199254740992")
 	if err != nil {

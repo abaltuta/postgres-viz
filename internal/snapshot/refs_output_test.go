@@ -140,7 +140,7 @@ func TestObjectReferencesOverloadsAndCollisions(t *testing.T) {
 		t.Fatalf("overload results: %v", got)
 	}
 	if got := s.Find("orders.check"); !slices.Equal(got, []Match{
-		{"constraint", "sales.orders.check"}, {"policy", "sales.orders.check"},
+		{"constraint", `@id:"constraint"`}, {"policy", `@id:"policy"`},
 	}) {
 		t.Fatalf("parent-scoped results: %v", got)
 	}

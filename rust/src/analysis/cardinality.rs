@@ -1,0 +1,747 @@
+use super::{Mode, Range, Resolver, Scope, Slot, calls, field, list, merge, names};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Rows {
+    pub(super) existence: Vec<String>,
+    pub(super) count: Vec<String>,
+    pub(super) ordering: Vec<String>,
+    pub(super) null_extension: Vec<String>,
+}
+
+pub(super) fn mark_nullable(ranges: &mut [Range]) {
+    for range in ranges {
+        merge(
+            &mut range.cardinality.null_extension,
+            std::mem::take(&mut range.cardinality.existence),
+        );
+    }
+}
+
+pub(super) fn nullable_refs(value: &Value, scope: &Scope) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    nullable_walk(value, scope, &mut ids)?;
+    Some(ids)
+}
+
+fn nullable_walk(value: &Value, scope: &Scope, refs: &mut Vec<String>) -> Option<()> {
+    let nullable = scope
+        .levels
+        .iter()
+        .flatten()
+        .any(|r| !r.cardinality.null_extension.is_empty());
+    if !nullable {
+        return Some(());
+    }
+    if value.get("SelectStmt").is_some() {
+        // Correlated subqueries need nullable origins carried through slots.
+        return None;
+    }
+    if let Some(column) = value.get("ColumnRef") {
+        let parts = names(&column["fields"]);
+        let (&name, qualifier) = parts.split_last()?;
+        for ranges in scope.levels.iter().rev() {
+            let mut matching = ranges.iter().filter(|r| {
+                let grouped = match qualifier {
+                    [] => true,
+                    [table] => r.name == *table,
+                    [schema, table] => r.schema == *schema && r.name == *table,
+                    _ => false,
+                };
+                grouped && r.slots.iter().any(|slot| slot.name == name)
+            });
+            if let Some(found) = matching.next() {
+                if matching.next().is_some() {
+                    return None;
+                }
+                merge(refs, found.cardinality.null_extension.clone());
+                return Some(());
+            }
+        }
+        // A whole-row null check can also observe a missing lateral row.
+        if qualifier.is_empty()
+            && let Some(range) = scope.levels.iter().rev().flatten().find(|r| r.name == name)
+        {
+            merge(refs, range.cardinality.null_extension.clone());
+        }
+        return Some(());
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            nullable_walk(item, scope, refs)?;
+        }
+    } else if let Some(fields) = value.as_object() {
+        for field in fields.values() {
+            nullable_walk(field, scope, refs)?;
+        }
+    }
+    Some(())
+}
+
+pub(super) fn sublink(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Vec<String>> {
+    let kind = field(n, "subLinkType");
+    if !matches!(kind, "EXISTS_SUBLINK" | "EXPR_SUBLINK" | "ARRAY_SUBLINK") {
+        return None;
+    }
+    let (slots, rows) = a.select_with_rows(&n["subselect"]["SelectStmt"], scope)?;
+    if kind == "EXISTS_SUBLINK" {
+        return Some(rows.existence);
+    }
+    if slots.iter().any(|slot| slot.name.is_empty()) {
+        let mut ids = Vec::new();
+        for slot in slots {
+            merge(&mut ids, slot.ids);
+        }
+        if kind == "ARRAY_SUBLINK" {
+            merge(&mut ids, rows.ordering);
+        }
+        return Some(ids);
+    }
+    let [slot] = slots.as_slice() else {
+        return None;
+    };
+    super::composite::remember_sublink(a, n, slot);
+    let mut ids = slot.ids.clone();
+    if kind == "ARRAY_SUBLINK" {
+        merge(&mut ids, rows.ordering);
+    }
+    Some(ids)
+}
+
+fn accepts_positional(routine: &Value, count: usize) -> bool {
+    if let Some(parameters) = routine["callParameters"].as_array() {
+        let required = parameters
+            .iter()
+            .filter(|p| p["default"] != true && p["variadic"] != true)
+            .count();
+        return count >= required
+            && (count <= parameters.len()
+                || parameters.last().is_some_and(|p| p["variadic"] == true));
+    }
+    if let Some(input) = routine["inputCount"].as_u64() {
+        let defaults = routine["defaultCount"].as_u64().unwrap_or(0);
+        return (count as u64) >= input.saturating_sub(defaults)
+            && ((count as u64) <= input || !field(routine, "variadicType").is_empty());
+    }
+    true
+}
+
+fn pinned_set(a: &Resolver, call: &Value) -> bool {
+    let parts = names(&call["funcname"]);
+    let (qualified, name) = match parts.as_slice() {
+        [name] => (false, *name),
+        ["pg_catalog", name] => (true, *name),
+        _ => return false,
+    };
+    if !a
+        .capture
+        .metadata
+        .iter()
+        .any(|(kind, row)| kind == "pinned_set_function" && row == name)
+    {
+        return false;
+    }
+    !shadowed_pinned_set(a, call, qualified, name)
+}
+
+fn shadowed_pinned_set(a: &Resolver, call: &Value, qualified: bool, name: &str) -> bool {
+    let count = list(&call["args"]).len();
+    a.capture.metadata.iter().any(|(kind, row)| {
+        kind == "scalar_range_shadow"
+            && row["id"] == a.id()
+            && row["name"] == name
+            && (if qualified {
+                row["schema"] == "pg_catalog"
+            } else {
+                row["visible"] == true
+            })
+            && accepts_positional(row, count)
+    })
+}
+
+fn proven_series(a: &Resolver, call: &Value) -> bool {
+    let parts = names(&call["funcname"]);
+    if !matches!(
+        parts.as_slice(),
+        ["generate_series"] | ["pg_catalog", "generate_series"]
+    ) {
+        return false;
+    }
+    let count = list(&call["args"]).len();
+    (2..=4).contains(&count)
+        && !a.capture.metadata.iter().any(|(kind, row)| {
+            kind == "series_overload_view"
+                && row["id"] == a.id()
+                && (parts.len() == 1 || row["schema"] == "pg_catalog")
+                && accepts_positional(row, count)
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionShape {
+    Scalar,
+    Aggregate,
+    Set,
+    Unknown,
+}
+
+fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
+    if !call["over"].is_null() {
+        return FunctionShape::Scalar;
+    }
+    let parts = names(&call["funcname"]);
+    let Some(name) = parts.last() else {
+        return FunctionShape::Unknown;
+    };
+    let builtin = matches!(parts.as_slice(), [_] | ["pg_catalog", _]);
+    if let Some((aggregate, set)) = calls::function_kind(a, call, scope) {
+        return if aggregate {
+            FunctionShape::Aggregate
+        } else if set {
+            FunctionShape::Set
+        } else {
+            FunctionShape::Scalar
+        };
+    }
+    if pinned_set(a, call) {
+        return FunctionShape::Set;
+    }
+    if matches!(parts.as_slice(), [name] if shadowed_pinned_set(a, call, false, name))
+        || matches!(parts.as_slice(), ["pg_catalog", name] if shadowed_pinned_set(a, call, true, name))
+    {
+        return FunctionShape::Scalar;
+    }
+    if builtin {
+        let mut candidates = a
+            .capture
+            .metadata
+            .iter()
+            .filter(|(kind, row)| {
+                kind == "catalog_overload"
+                    && row["name"] == *name
+                    && row["schema"] == "pg_catalog"
+                    && accepts_positional(row, list(&call["args"]).len())
+            })
+            .peekable();
+        if candidates.peek().is_some() && candidates.all(|(_, row)| row["aggregate"] == true) {
+            return FunctionShape::Aggregate;
+        }
+        if a.capture
+            .metadata
+            .iter()
+            .any(|(kind, row)| kind == "scalar_builtin_function" && row == *name)
+        {
+            return FunctionShape::Scalar;
+        }
+    }
+    FunctionShape::Unknown
+}
+
+pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Option<Range> {
+    let funcs = list(&n["functions"]);
+    let mut range = Range::default();
+    let mut unknown_width = false;
+    for (i, function) in funcs.iter().enumerate() {
+        let [expr, definitions] = list(&function["List"]["items"]) else {
+            return None;
+        };
+        let call = expr.get("FuncCall")?;
+        let name = names(&call["funcname"]).last()?.to_string();
+        if i == 0 {
+            range.name = name.clone();
+        }
+        let ids = a.expr(expr, s)?;
+        let series = a.mode == Mode::View && proven_series(a, call);
+        let form = shape(a, call, Some(s));
+        if a.mode == Mode::View
+            && (series || form == FunctionShape::Set || form == FunctionShape::Aggregate)
+        {
+            merge(&mut range.cardinality.existence, ids.clone());
+        } else if a.mode == Mode::View && form == FunctionShape::Unknown && !ids.is_empty() {
+            // Width and cardinality are independent. If the function could
+            // return a set, do not claim a native view result without proof.
+            return None;
+        }
+        let mut cols = list(&definitions["List"]["items"]);
+        if funcs.len() == 1 && cols.is_empty() {
+            cols = list(&n["coldeflist"]);
+        }
+        if !cols.is_empty() {
+            if unknown_width {
+                return None;
+            }
+            for col in cols {
+                range.slots.push(Slot {
+                    name: field(&col["ColumnDef"], "colname").into(),
+                    ids: Vec::new(),
+                    ..Slot::default()
+                });
+            }
+        } else if series
+            || matches!(name.as_str(), "generate_series" | "unnest")
+                && matches!(names(&call["funcname"]).as_slice(), [_] | ["pg_catalog", _])
+                && (name == "generate_series" && a.mode != Mode::View
+                    || name == "unnest" && literal_scalar_array(call))
+                && (names(&call["funcname"]).len() > 1
+                    || !a.capture.metadata.iter().any(|(kind, row)| {
+                        kind == "routine" && row["name"] == name && row["schema"] != "pg_catalog"
+                    }))
+        {
+            if unknown_width {
+                return None;
+            }
+            let name = if funcs.len() == 1 {
+                n["alias"]["aliasname"]
+                    .as_str()
+                    .map_or(name.clone(), str::to_owned)
+            } else {
+                name
+            };
+            range.slots.push(Slot {
+                name,
+                ids: if series { ids } else { Vec::new() },
+                ..Slot::default()
+            });
+        } else {
+            unknown_width = true;
+        }
+    }
+    let aliases = names(&n["alias"]["colnames"]);
+    let known_outputs = range.slots.len();
+    if n["ordinality"] == true && (!unknown_width || aliases.len() <= known_outputs) {
+        range.slots.push(Slot {
+            name: "ordinality".into(),
+            ids: Vec::new(),
+            ..Slot::default()
+        });
+    }
+    if unknown_width {
+        range
+            .slots
+            .resize_with(aliases.len().max(range.slots.len()), Slot::default);
+    }
+    range.unknown = unknown_width;
+    range.cardinality.count = range.cardinality.existence.clone();
+    Some(range)
+}
+
+fn literal_scalar_array(call: &Value) -> bool {
+    let [arg] = list(&call["args"]) else {
+        return false;
+    };
+    let items = list(&arg["A_ArrayExpr"]["elements"]);
+    !items.is_empty() && items.iter().all(|v| v.get("A_Const").is_some())
+}
+
+pub(super) fn xml_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Range> {
+    let mut ids = a.expr(&n["docexpr"], scope)?;
+    merge(&mut ids, a.expr(&n["rowexpr"], scope)?);
+    for namespace in list(&n["namespaces"]) {
+        merge(
+            &mut ids,
+            a.expr(&namespace["RangeTableFuncNs"]["ns_uri"], scope)?,
+        );
+    }
+    let mut slots = Vec::new();
+    for column in list(&n["columns"]) {
+        let col = column.get("RangeTableFuncCol")?;
+        let mut values = Vec::new();
+        if col["for_ordinality"] != true {
+            values = ids.clone();
+            merge(&mut values, a.expr(&col["coldefexpr"], scope)?);
+            merge(&mut values, a.expr(&col["colexpr"], scope)?);
+        }
+        slots.push(Slot {
+            name: field(col, "colname").to_owned(),
+            ids: values,
+            ..Slot::default()
+        });
+    }
+    Some(Range {
+        name: "xmltable".into(),
+        slots,
+        cardinality: Rows {
+            existence: ids.clone(),
+            count: ids,
+            ..Rows::default()
+        },
+        ..Range::default()
+    })
+}
+
+pub(super) fn json_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Range> {
+    let mut ids = a.expr(&n["context_item"]["raw_expr"], scope)?;
+    merge(&mut ids, a.expr(&n["pathspec"]["string"], scope)?);
+    let mut passing = BTreeMap::new();
+    for argument in list(&n["passing"]) {
+        let arg = argument.get("JsonArgument")?;
+        passing.insert(field(arg, "name"), a.expr(&arg["val"]["raw_expr"], scope)?);
+    }
+    merge(&mut ids, json_path_inputs(n, &passing));
+    let mut common = ids.clone();
+    merge(&mut common, a.expr(&n["on_error"]["expr"], scope)?);
+    let mut range = Range {
+        name: "json_table".into(),
+        cardinality: Rows {
+            existence: ids,
+            ..Rows::default()
+        },
+        ..Range::default()
+    };
+    json_columns(a, n, scope, &passing, &common, &mut range)?;
+    merge(
+        &mut range.cardinality.count,
+        range.cardinality.existence.clone(),
+    );
+    Some(range)
+}
+
+fn json_columns(
+    a: &mut Resolver,
+    n: &Value,
+    scope: &Scope,
+    passing: &BTreeMap<&str, Vec<String>>,
+    common: &[String],
+    out: &mut Range,
+) -> Option<()> {
+    for column in list(&n["columns"]) {
+        let col = column.get("JsonTableColumn")?;
+        let kind = field(col, "coltype");
+        if kind == "JTC_FOR_ORDINALITY" {
+            out.slots.push(Slot {
+                name: field(col, "name").into(),
+                ids: Vec::new(),
+                ..Slot::default()
+            });
+            continue;
+        }
+        let mut ids = common.to_vec();
+        if kind != "JTC_NESTED" {
+            merge(&mut ids, a.expr(&col["on_empty"]["expr"], scope)?);
+            merge(&mut ids, a.expr(&col["on_error"]["expr"], scope)?);
+        }
+        let mut path_ids = a.expr(&col["pathspec"]["string"], scope)?;
+        merge(&mut path_ids, json_path_inputs(col, passing));
+        merge(&mut ids, path_ids.clone());
+        if kind == "JTC_NESTED" {
+            json_columns(a, col, scope, passing, &ids, out)?;
+            merge(&mut out.cardinality.count, path_ids);
+        } else {
+            out.slots.push(Slot {
+                name: field(col, "name").into(),
+                ids,
+                ..Slot::default()
+            });
+        }
+    }
+    Some(())
+}
+
+fn json_path_inputs(n: &Value, passing: &BTreeMap<&str, Vec<String>>) -> Vec<String> {
+    let mut refs = Vec::new();
+    if passing.is_empty() || n["pathspec"].is_null() {
+        return refs;
+    }
+    let all = || {
+        let mut refs = Vec::new();
+        for ids in passing.values() {
+            merge(&mut refs, ids.clone());
+        }
+        refs
+    };
+    let Some(path) = n["pathspec"]["string"]["A_Const"]["sval"]["sval"].as_str() else {
+        return all();
+    };
+    let mut at = 0;
+    let bytes = path.as_bytes();
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"/*") {
+            let Some(end) = path[at + 2..].find("*/") else {
+                return all();
+            };
+            at += end + 4;
+            continue;
+        }
+        let variable = bytes[at] == b'$';
+        if variable {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'"') {
+            let start = at;
+            at += 1;
+            while at < bytes.len() && bytes[at] != b'"' {
+                if bytes[at] == b'\\' {
+                    at += 1;
+                }
+                at += 1;
+            }
+            if at >= bytes.len() {
+                return all();
+            }
+            at += 1;
+            if variable {
+                let Ok(name) = serde_json::from_str::<String>(&path[start..at]) else {
+                    return all();
+                };
+                if let Some(ids) = passing.get(name.as_str()) {
+                    merge(&mut refs, ids.clone());
+                }
+            }
+        } else if variable {
+            let start = at;
+            const DELIMS: &[u8] = b"?%$.[]{}()|&!=<>@#,*:/+\\\" \t\n\r\x0c-";
+            while at < bytes.len() && !DELIMS.contains(&bytes[at]) {
+                at += 1;
+            }
+            if start != at
+                && let Some(ids) = passing.get(&path[start..at])
+            {
+                merge(&mut refs, ids.clone());
+            }
+        } else {
+            at += 1;
+        }
+    }
+    refs
+}
+
+fn contains_local_aggregate(a: &Resolver, s: &Scope, value: &Value) -> bool {
+    if value.get("SelectStmt").is_some() {
+        return false;
+    }
+    if let Some(call) = value.get("FuncCall")
+        && shape(a, call, None) == FunctionShape::Aggregate
+    {
+        let (mut local, mut outer) = (false, false);
+        aggregate_refs(call, s, &mut local, &mut outer);
+        if local || !outer {
+            return true;
+        }
+    }
+    value
+        .as_array()
+        .is_some_and(|xs| xs.iter().any(|v| contains_local_aggregate(a, s, v)))
+        || value
+            .as_object()
+            .is_some_and(|m| m.values().any(|v| contains_local_aggregate(a, s, v)))
+}
+
+fn aggregate_refs(value: &Value, s: &Scope, local: &mut bool, outer: &mut bool) {
+    if value.get("SelectStmt").is_some() {
+        *outer = true;
+        return;
+    }
+    if let Some(reference) = value.get("ColumnRef") {
+        let parts = names(&reference["fields"]);
+        let local_scope = Scope {
+            levels: s.levels.last().cloned().into_iter().collect(),
+            ..Scope::default()
+        };
+        if local_scope.lookup(&parts).is_some() {
+            *local = true;
+        } else {
+            *outer = true;
+        }
+        return;
+    }
+    if let Some(xs) = value.as_array() {
+        for x in xs {
+            aggregate_refs(x, s, local, outer);
+        }
+    }
+    if let Some(map) = value.as_object() {
+        for v in map.values() {
+            aggregate_refs(v, s, local, outer);
+        }
+    }
+}
+
+fn can_expand(a: &Resolver, scope: &Scope, value: &Value) -> bool {
+    if value.get("SelectStmt").is_some() {
+        return false;
+    }
+    if let Some(call) = value.get("FuncCall")
+        && matches!(
+            shape(a, call, Some(scope)),
+            FunctionShape::Set | FunctionShape::Unknown
+        )
+    {
+        return true;
+    }
+    if super::composite::set_method(a, value, scope) {
+        return true;
+    }
+    if let Some(operator) = names(&value["A_Expr"]["name"]).last()
+        && a.capture
+            .metadata
+            .iter()
+            .any(|(kind, name)| kind == "set_returning_operator" && name == *operator)
+    {
+        return true;
+    }
+    value
+        .as_array()
+        .is_some_and(|xs| xs.iter().any(|v| can_expand(a, scope, v)))
+        || value
+            .as_object()
+            .is_some_and(|m| m.values().any(|v| can_expand(a, scope, v)))
+}
+
+pub(super) struct Clauses {
+    pub(super) having: Vec<String>,
+    pub(super) group: Vec<String>,
+    pub(super) limit: Vec<String>,
+    pub(super) sort: Vec<String>,
+    pub(super) distinct: Vec<String>,
+}
+
+pub(super) fn finalize(
+    a: &Resolver,
+    n: &Value,
+    s: &Scope,
+    slots: &[Slot],
+    clauses: Clauses,
+) -> Option<Rows> {
+    let mut rows = Rows {
+        ordering: clauses.sort,
+        ..Rows::default()
+    };
+    for range in s.levels.last()? {
+        merge(&mut rows.existence, range.cardinality.existence.clone());
+        merge(&mut rows.count, range.cardinality.count.clone());
+    }
+    merge(&mut rows.existence, nullable_refs(&n["whereClause"], s)?);
+    let mut input_count = rows.count.clone();
+    merge(&mut input_count, rows.existence.clone());
+    let aggregate = |expr| contains_local_aggregate(a, s, expr);
+    let single_group = list(&n["groupClause"]).is_empty()
+        && (!n["havingClause"].is_null()
+            || ["targetList", "sortClause", "distinctClause", "windowClause"]
+                .iter()
+                .any(|k| aggregate(&n[*k])));
+    if single_group {
+        rows.existence.clear();
+        rows.count.clear();
+    }
+    let mut expands = false;
+    let mut aggregate_target = false;
+    if !list(&n["targetList"]).is_empty() {
+        if list(&n["targetList"]).len() != slots.len() {
+            if list(&n["targetList"])
+                .iter()
+                .any(|t| can_expand(a, s, &t["ResTarget"]["val"]))
+            {
+                return None;
+            }
+        } else {
+            for (target, slot) in list(&n["targetList"]).iter().zip(slots) {
+                let expr = &target["ResTarget"]["val"];
+                if can_expand(a, s, expr) {
+                    merge(&mut rows.existence, slot.ids.clone());
+                    aggregate_target |= aggregate(expr);
+                    expands = true;
+                }
+            }
+        }
+    }
+    merge(&mut rows.existence, nullable_refs(&n["havingClause"], s)?);
+    merge(&mut rows.existence, clauses.having);
+    if aggregate_target || aggregate(&n["havingClause"]) || can_expand(a, s, &n["havingClause"]) {
+        merge(&mut rows.existence, input_count);
+    }
+    if !n["havingClause"].is_null() {
+        merge(&mut rows.existence, clauses.group.clone());
+    }
+    let fixed = single_group && !expands;
+    let distinct = list(&n["distinctClause"]);
+    if !fixed && matches!(distinct, [item] if item.as_object().is_some_and(|node| node.is_empty()))
+    {
+        for slot in slots {
+            merge(&mut rows.count, slot.ids.clone());
+        }
+    }
+    merge(&mut rows.count, clauses.group);
+    merge(&mut rows.existence, clauses.limit);
+    if !fixed && n["limitOption"] == "LIMIT_OPTION_WITH_TIES" {
+        merge(&mut rows.count, rows.ordering.clone());
+    }
+    if !fixed {
+        merge(&mut rows.count, clauses.distinct);
+    }
+    merge(&mut rows.count, rows.existence.clone());
+    let offset = &n["limitOffset"];
+    if !offset.is_null()
+        && offset["A_Const"]["isnull"] != true
+        && offset["A_Const"]["ival"].as_object().is_none_or(|integer| {
+            integer
+                .get("ival")
+                .and_then(Value::as_i64)
+                .unwrap_or_default()
+                != 0
+        })
+    {
+        rows.existence = rows.count.clone();
+    }
+    Some(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn optional_range_affects_count_and_filters_but_not_plain_existence() {
+        let mut optional = Range {
+            name: "optional".into(),
+            slots: vec![Slot {
+                name: "constant_value".into(),
+                ids: Vec::new(),
+                ..Slot::default()
+            }],
+            cardinality: Rows {
+                existence: vec!["input".into()],
+                count: vec!["input".into()],
+                ..Rows::default()
+            },
+            ..Range::default()
+        };
+        mark_nullable(std::slice::from_mut(&mut optional));
+        assert!(optional.cardinality.existence.is_empty());
+        assert_eq!(optional.cardinality.count, ["input"]);
+        let scope = Scope {
+            levels: vec![vec![optional]],
+            ..Scope::default()
+        };
+        let reference = json!({"NullTest":{"arg":{"ColumnRef":{"fields":[
+            {"String":{"sval":"optional"}}, {"String":{"sval":"constant_value"}}
+        ]}}}});
+        assert_eq!(nullable_refs(&reference, &scope).unwrap(), ["input"]);
+        assert!(nullable_refs(&Value::Null, &scope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn json_path_ignores_variables_in_strings_and_comments() {
+        let bindings = BTreeMap::from([
+            ("used", vec!["used-id".into()]),
+            ("with space", vec!["space-id".into()]),
+            ("ignored", vec!["ignored-id".into()]),
+        ]);
+        let path = json!({"pathspec":{"string":{"A_Const":{"sval":{"sval":
+            r#"$[*] ? (@ >= $used && @ < $"with space" && "$ignored" == "$ignored" /* $ignored */)"#
+        }}}}});
+        assert_eq!(json_path_inputs(&path, &bindings), ["used-id", "space-id"]);
+        assert_eq!(
+            json_path_inputs(&json!({}), &bindings),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn json_path_falls_back_to_all_arguments_when_uninspectable() {
+        let bindings = BTreeMap::from([("a", vec!["a1".into()]), ("b", vec!["b1".into()])]);
+        let path = json!({"pathspec":{"string":{"ParamRef":{"number":1}}}});
+        assert_eq!(json_path_inputs(&path, &bindings), ["a1", "b1"]);
+    }
+}

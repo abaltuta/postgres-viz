@@ -32,3 +32,25 @@ func TestFindUnicodeCaseFolding(t *testing.T) {
 		})
 	}
 }
+
+func TestFindRawNamesKeepEscapedSelectors(t *testing.T) {
+	s := New("test", nil, nil)
+	s.Objects = []Object{
+		{ID: "a", Kind: "table", Schema: "public", Name: `É"tage`},
+		{ID: "b", Kind: "view", Schema: "public", Name: `É"tage`},
+	}
+	s.Columns = []Column{{ID: "c", ObjectID: "a", Name: `Ma"ße`}}
+
+	for _, tc := range []struct {
+		query string
+		want  []Match
+	}{
+		{`é"TAGE`, []Match{{"table", `@id:"a"`}, {"view", `@id:"b"`}}},
+		{`É""tage`, []Match{{"table", `@id:"a"`}, {"view", `@id:"b"`}, {"column", `public."É""tage"."Ma""ße"`}}},
+		{`MA"SSE`, []Match{{"column", `public."É""tage"."Ma""ße"`}}},
+	} {
+		if got := s.Find(tc.query); !slices.Equal(got, tc.want) {
+			t.Errorf("Find(%q) = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+}

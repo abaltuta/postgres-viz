@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	pgquery "github.com/wasilibs/go-pgquery"
+	"postgres-viz/internal/pgquery"
 )
 
 const (
