@@ -265,9 +265,11 @@ try {
     const payload = await response.text();
     assert.equal(JSON.parse(payload).database, database);
     if (snapshot) assert.equal(payload, await readFile(snapshot, "utf8"));
-    for (const asset of ["main.js", "style.css"])
-      assert.equal((await fetch(new URL(asset, url))).status, 200);
-    assert.equal((await fetch(new URL("/package.json", url))).status, 404);
+    for (const [asset, status] of [["main.js", 200], ["style.css", 200], ["/package.json", 404]]) {
+      const assetResponse = await fetch(new URL(asset, url));
+      assert.equal(assetResponse.status, status);
+      await assetResponse.arrayBuffer();
+    }
     await launcherFailed;
     server.kill("SIGINT");
     const [code, signal] = await closed;
