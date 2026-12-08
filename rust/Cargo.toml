@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+vendored-tls = ["native-tls/vendored"]
+
 [dependencies]
 caseless = "=0.2.2"
 ctrlc = { version = "3.4", features = ["termination"] }

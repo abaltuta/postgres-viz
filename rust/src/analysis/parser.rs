@@ -198,11 +198,11 @@ impl Parser {
         self.exchange("sql_rejected".into(), sql)?.as_bool()
     }
     pub(super) fn pl_error(&mut self, sql: &str) -> Result<Value, String> {
-        let response = self
+        let mut response = self
             .exchange("pl_result".into(), sql)
             .ok_or("native parser unavailable")?;
-        if let Some(tree) = response.get("tree") {
-            Ok(tree.clone())
+        if let Some(tree) = response.get_mut("tree") {
+            Ok(tree.take())
         } else {
             Err(response["error"]
                 .as_str()

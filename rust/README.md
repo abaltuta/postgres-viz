@@ -6,16 +6,15 @@ The Go executable remains the reference implementation. A compatibility helper i
 
 ## Build and run
 
-Run these commands from the repository root. Building the viewer needs the repository's Node and pnpm versions. The Rust build needs a C compiler and libclang for the PostgreSQL parser bindings.
+Run these commands from the repository root. The default build places the Rust CLI and its Go helper in `dist/`. Building the viewer needs the repository's Node and pnpm versions. The Rust build needs a C compiler and libclang for the PostgreSQL parser bindings.
 
 ```sh
 mise exec -- pnpm install --frozen-lockfile
-mise exec -- node esbuild.mjs
-mise x rust@1.97.1 -- cargo build --locked --release --manifest-path rust/Cargo.toml
+mise exec -- pnpm build
 
-rust/target/release/postgres-viz-rs demo --no-browser
-PGVIZ_ANALYZER=native rust/target/release/postgres-viz-rs scan --schema public --out public.pgviz.json
-rust/target/release/postgres-viz-rs find --file public.pgviz.json invoice
+dist/postgres-viz demo --no-browser
+PGVIZ_ANALYZER=native dist/postgres-viz scan --schema public --out public.pgviz.json
+dist/postgres-viz find --file public.pgviz.json invoice
 ```
 
 `scan` reads `DATABASE_URL` when the positional connection URI is omitted. In native-only mode, a capture outside the resolver's coverage exits with an error. For compatibility mode, put the Go helper alongside the executable or set `PGVIZ_ANALYZER` to its absolute path.
@@ -25,7 +24,7 @@ CGO_ENABLED=0 mise exec -- go build -trimpath -ldflags='-s -w' \
   -o rust/target/release/postgres-viz-analyzer ./rust/compat
 ```
 
-Each scan reads the server once in a read-only repeatable-read transaction. Compatibility analysis receives the captured catalog and private metadata over stdin. Snapshot writes use a synced temporary file and atomic rename.
+Each scan reads the server in a read-only repeatable-read transaction. Compatibility analysis receives the captured catalog and private metadata over stdin. For connection options handled by the Go driver, such as `target_session_attrs=prefer-standby` or client certificate authentication, the helper receives the connection settings over stdin and performs the capture directly. Snapshot writes use a synced temporary file and atomic rename.
 
 ## Parity ledger
 
@@ -37,8 +36,8 @@ Each scan reads the server once in a read-only repeatable-read transaction. Comp
 | Policies, indexes and triggers | The resolver analyzes whole-row references in predicates, nested queries, expression and partial indexes and exclusion constraints. |
 | Snapshot commands | The wire encoder preserves Go field order and escaping. The reader, selector and traversal support the shared validation vectors. Offline differentials compare status, stdout and stderr. |
 | Viewer | The executable embeds the existing viewer assets and opens its loopback server. The CLI interaction suite covers browser startup, file serving and shutdown. |
-| Connections | Supports URI/environment precedence, service files, pgpass, multiple hosts and ports, common TLS modes and PKCS#8 client identity. Driver-specific startup options, authentication errors, other key encodings and target-session-attrs remain outside the parity claim. |
-| Distribution | The Rust build is separate from the published Go CLI and editor packages. Verification ran on macOS arm64 with local Docker databases. |
+| Connections | Rust handles standard URIs, environment precedence, service files, pgpass, and common TLS modes. Advanced session selection, client certificate authentication, and selected driver-specific options use the Go helper. |
+| Distribution | Local CLI builds, CLI ZIPs and platform VSIX packages use Rust as the entry point and place the Go compatibility helper next to it. macOS ARM64 packages and a Linux ARM64 native scan were verified locally. |
 
 The public integration runner compared **119 capture variants** across PostgreSQL 16, 17, 18 and 19. PostgreSQL 16 supplied 29 variants. Each later major supplied 30. In native-only mode, every successful snapshot matched Go byte for byte after replacing its capture timestamp. The same fixture runs compared `refs` output, command exit status, stdout and stderr. **3,661 offline CLI comparisons** passed on five checked-in snapshots, covering find results, text and JSON references, both directions, multiple depths and structural export. Fourteen additional escaped-selector cases matched the exact output bytes.
 

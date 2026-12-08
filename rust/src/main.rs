@@ -77,13 +77,12 @@ fn run() -> Result<(), Vec<u8>> {
             if args.command == "scan" && output.is_none() {
                 return Err("scan requires --out FILE".into());
             }
-            let captured = catalog::capture(
+            let result = catalog::scan(
                 &conn,
                 args.values("schema"),
                 args.values("exclude-schema"),
                 !args.enabled("no-fks"),
             )?;
-            let result = analysis::analyze(captured)?;
             if let Some(path) = output {
                 return save(path, &result).map_err(String::into_bytes);
             }

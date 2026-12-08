@@ -65,6 +65,8 @@ I built postgres-viz for personal use, with AI assistance on roughly 90% of the 
 
 ## Development
 
+The default build creates the Rust CLI and its Go compatibility helper together in `dist/`. Install a C toolchain and libclang for the PostgreSQL parser. On Linux, local builds also need OpenSSL development headers.
+
 ```sh
 mise install
 mise exec -- pnpm install --frozen-lockfile
@@ -74,7 +76,7 @@ mise exec -- pnpm lint
 mise exec -- pnpm smoke
 ```
 
-`pnpm lint` runs Oxlint and golangci-lint. Use `mise exec -- pnpm lint:go` for Go checks only.
+`pnpm lint` runs Oxlint and golangci-lint. Use `mise exec -- pnpm lint:go` for Go checks only. The Go reference CLI is available through `mise exec -- pnpm build:go`. Running the default build again restores the Rust CLI in `dist/`.
 
 Run `mise exec -- pnpm test:db` for live fixtures on PostgreSQL 16 in Docker. Set `PGVIZ_POSTGRES_MAJOR` for 17–19 or `DATABASE_URL` for a disposable server. After building, set `CHROME_BIN` to Chrome or Chromium and run `mise exec -- pnpm test:ui`.
 

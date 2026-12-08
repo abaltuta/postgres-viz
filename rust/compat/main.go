@@ -1,5 +1,5 @@
-// Command postgres-viz-analyzer adapts a Rust catalog capture to the Go SQL
-// analyzer and its isolated parser worker. It never opens a database connection.
+// Command postgres-viz-analyzer supports compatibility capture and analysis
+// for the Rust CLI and starts the isolated Go parser worker.
 package main
 
 import (
@@ -12,9 +12,11 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 
 	"postgres-viz/internal/analysis"
+	"postgres-viz/internal/catalog"
 	"postgres-viz/internal/snapshot"
 )
 
@@ -230,11 +232,49 @@ func run(ctx context.Context, in io.Reader, out io.Writer) error {
 	return json.NewEncoder(out).Encode([3]any{s.Relationships, s.Evidence, s.Diagnostics})
 }
 
+func runCapture(ctx context.Context, in io.Reader, out io.Writer) error {
+	decoder := json.NewDecoder(in)
+	if err := delimiter(decoder, '['); err != nil {
+		return err
+	}
+	var conn string
+	var include, exclude []string
+	var includeFK bool
+	for _, field := range []any{&conn, &include, &exclude, &includeFK} {
+		if err := decoder.Decode(field); err != nil {
+			return err
+		}
+	}
+	if err := delimiter(decoder, ']'); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing capture data")
+	}
+	if !strings.HasPrefix(conn, "postgresql://") && !strings.HasPrefix(conn, "postgres://") {
+		return errors.New("expected a PostgreSQL connection URI")
+	}
+	s, routines, err := catalog.Capture(ctx, conn, include, exclude, includeFK)
+	if err == nil {
+		err = analysis.Analyze(ctx, s, routines)
+	}
+	encoder := json.NewEncoder(out)
+	if err != nil {
+		return encoder.Encode([2]any{nil, err.Error()})
+	}
+	s.CompleteEvidence()
+	return encoder.Encode([2]any{s, nil})
+}
+
 func main() {
 	var err error
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "__parser":
 		err = analysis.Worker()
+	case len(os.Args) == 2 && os.Args[1] == "__capture":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err = runCapture(ctx, os.Stdin, os.Stdout)
+		stop()
 	case len(os.Args) == 1:
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		err = run(ctx, os.Stdin, os.Stdout)

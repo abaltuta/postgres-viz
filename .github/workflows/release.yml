@@ -4,13 +4,37 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'rust/**'
+      - 'internal/**'
+      - 'scripts/**'
+      - 'editors/**'
+      - 'viewer/**'
+      - 'test/cli.mjs'
+      - 'examples/commerce/commerce.pgviz.json'
+      - 'esbuild.mjs'
+      - 'go.*'
+      - 'package.json'
+      - 'pnpm-*.yaml'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  package:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-amd64, runner: ubuntu-22.04 }
+          - { platform: linux-arm64, runner: ubuntu-22.04-arm }
+          - { platform: darwin-amd64, runner: macos-15-intel }
+          - { platform: darwin-arm64, runner: macos-15 }
+          - { platform: windows-amd64, runner: windows-2025 }
+          - { platform: windows-arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,10 +46,58 @@ jobs:
         with:
           node-version: 24
       - uses: pnpm/action-setup@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $clangPath = (Get-Command clang).Source | Split-Path
+          "LIBCLANG_PATH=$clangPath" >> $env:GITHUB_ENV
+      - run: rustup toolchain install 1.97.1 --profile default
       - run: pnpm install --frozen-lockfile
-      - run: pnpm release
+      - run: pnpm build:release
+        env:
+          RUSTUP_TOOLCHAIN: '1.97.1'
+      - run: node test/cli.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: release/${{ matrix.platform }}/
+          if-no-files-found: error
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+      - run: node esbuild.mjs && node scripts/package-release.mjs
       - run: sha256sum --check SHA256SUMS
         working-directory: release/assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release/assets/
+          if-no-files-found: error
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release/assets
       - name: Create draft release with packaged downloads
         env:
           GH_TOKEN: ${{ github.token }}

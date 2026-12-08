@@ -1,7 +1,8 @@
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::process::{Command, Stdio};
+use std::io::{BufWriter, Write};
+use std::process::{ChildStdin, Command, Stdio};
 
 #[cfg(test)]
 mod oracle;
@@ -71,9 +72,55 @@ fn apply_changes(snapshot: &mut Value, changes: Changes) {
 }
 
 fn compatible(capture: &mut Capture) -> Result<(), String> {
+    let output = helper(
+        &[],
+        "this capture requires SQL analysis outside the native Rust subset",
+        |input| {
+            serde_json::to_writer(
+                input,
+                &(&capture.snapshot, capture.version, &capture.metadata),
+            )
+        },
+    )?;
+    let (relationships, evidence, diagnostics): (Value, Value, Value) =
+        serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+    capture.snapshot["relationships"] = relationships;
+    capture.snapshot["evidence"] = evidence;
+    capture.snapshot["diagnostics"] = diagnostics;
+    Ok(())
+}
+
+pub(crate) fn compatible_capture(
+    option: &str,
+    conn: &str,
+    include: &[String],
+    exclude: &[String],
+    include_fk: bool,
+) -> Result<Value, String> {
+    let output = helper(
+        &["__capture"],
+        &format!(
+            "connection option {option} requires the Go compatibility helper; unset PGVIZ_ANALYZER=native to enable it"
+        ),
+        |input| serde_json::to_writer(input, &(conn, include, exclude, include_fk)),
+    )?;
+    let (snapshot, error): (Option<Value>, Option<String>) =
+        serde_json::from_slice(&output).map_err(|e| e.to_string())?;
+    match (snapshot, error) {
+        (Some(snapshot), None) => Ok(snapshot),
+        (None, Some(error)) => Err(error),
+        _ => Err("invalid response from postgres-viz-analyzer".into()),
+    }
+}
+
+fn helper(
+    args: &[&str],
+    native_only_error: &str,
+    write_input: impl FnOnce(&mut BufWriter<ChildStdin>) -> serde_json::Result<()>,
+) -> Result<Vec<u8>, String> {
     let configured = std::env::var_os("PGVIZ_ANALYZER");
     if configured.as_deref() == Some(std::ffi::OsStr::new("native")) {
-        return Err("this capture requires SQL analysis outside the native Rust subset".into());
+        return Err(native_only_error.into());
     }
     let path = match configured {
         Some(path) => path.into(),
@@ -85,18 +132,15 @@ fn compatible(capture: &mut Capture) -> Result<(), String> {
             )),
     };
     let mut child = Command::new(path)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start postgres-viz-analyzer: {e}"))?;
     // The helper consumes its entire input before producing any output.
     let write = (|| {
-        use std::io::Write;
-        let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
-        serde_json::to_writer(
-            &mut input,
-            &(&capture.snapshot, capture.version, &capture.metadata),
-        )?;
+        let mut input = BufWriter::new(child.stdin.take().unwrap());
+        write_input(&mut input)?;
         input.flush().map_err(serde_json::Error::io)
     })();
     if let Err(e) = write {
@@ -108,12 +152,7 @@ fn compatible(capture: &mut Capture) -> Result<(), String> {
     if !output.status.success() {
         return Err("SQL analysis helper failed".into());
     }
-    let (relationships, evidence, diagnostics): (Value, Value, Value) =
-        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-    capture.snapshot["relationships"] = relationships;
-    capture.snapshot["evidence"] = evidence;
-    capture.snapshot["diagnostics"] = diagnostics;
-    Ok(())
+    Ok(output.stdout)
 }
 
 fn complete_evidence(snapshot: &mut Value) {

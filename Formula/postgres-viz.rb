@@ -26,6 +26,7 @@ class PostgresViz < Formula
 
   def install
     bin.install "postgres-viz"
+    bin.install "postgres-viz-analyzer" if File.exist?("postgres-viz-analyzer")
     pkgshare.install "THIRD-PARTY-NOTICES.txt"
   end
 

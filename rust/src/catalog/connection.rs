@@ -3,6 +3,7 @@ use postgres::config::{Host, SslMode};
 use postgres::{Client, Config};
 use postgres_native_tls::MakeTlsConnector;
 use std::collections::BTreeMap;
+use std::error::Error as _;
 use std::path::{Path, PathBuf};
 
 type Settings = BTreeMap<String, String>;
@@ -29,6 +30,10 @@ const ENV: &[(&str, &str)] = &[
     ("PGTARGETSESSIONATTRS", "target_session_attrs"),
     ("PGOPTIONS", "options"),
     ("PGCHANNELBINDING", "channel_binding"),
+    ("PGMINPROTOCOLVERSION", "min_protocol_version"),
+    ("PGMAXPROTOCOLVERSION", "max_protocol_version"),
+    ("PGREQUIREAUTH", "require_auth"),
+    ("PGTZ", "timezone"),
 ];
 
 fn key(name: &str) -> &str {
@@ -112,9 +117,9 @@ fn defaults(home: Option<&Path>) -> Settings {
     if let Some(home) = home {
         let (passfile, servicefile, cert_dir) = if cfg!(windows) {
             (
-                "PostgreSQL/pgpass.conf",
-                "PostgreSQL/.pg_service.conf",
-                "PostgreSQL",
+                "postgresql/pgpass.conf",
+                "postgresql/.pg_service.conf",
+                "postgresql",
             )
         } else {
             (".pgpass", ".pg_service.conf", ".postgresql")
@@ -136,7 +141,7 @@ fn defaults(home: Option<&Path>) -> Settings {
     settings
 }
 
-fn options(uri: &str, mut settings: Settings) -> Result<(Config, Settings), String> {
+fn resolve_settings(uri: &str, mut settings: Settings) -> Result<Settings, String> {
     let fail = || CONNECT_ERROR.to_owned();
     let (base, query) = uri.split_once('?').unwrap_or((uri, ""));
     if uri.contains('\0')
@@ -212,6 +217,15 @@ fn options(uri: &str, mut settings: Settings) -> Result<(Config, Settings), Stri
     if !query.is_empty() && query.split('&').any(|p| p.split_once('=').is_none()) {
         return Err(fail());
     }
+    // PostgreSQL connection URIs use percent encoding without HTML form's
+    // special treatment of '+', which can occur in unescaped passwords.
+    let escaped;
+    let query = if query.contains('+') {
+        escaped = query.replace('+', "%2B");
+        &escaped
+    } else {
+        query
+    };
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
         if name == "ssl" && value == "true" {
             put(&mut explicit, "sslmode", "require");
@@ -235,6 +249,55 @@ fn options(uri: &str, mut settings: Settings) -> Result<(Config, Settings), Stri
     if settings.values().any(|value| value.contains('\0')) {
         return Err(fail());
     }
+    Ok(settings)
+}
+
+pub(super) fn compatibility_option(settings: &Settings) -> Option<&'static str> {
+    let get = |name| settings.get(name).map(String::as_str);
+    if matches!(
+        get("target_session_attrs"),
+        Some("primary" | "standby" | "prefer-standby")
+    ) {
+        return Some("target_session_attrs");
+    }
+    if get("sslmode") == Some("allow") {
+        return Some("sslmode");
+    }
+    let system_roots = get("sslrootcert") == Some("system");
+    if matches!(get("sslmode"), None | Some("" | "prefer"))
+        && !system_roots
+        && get("sslnegotiation") != Some("direct")
+        && get("channel_binding") != Some("require")
+        && settings["host"].contains(',')
+    {
+        // pgx tries TLS and then plaintext on each host before moving to the
+        // next host. tokio-postgres performs its own host iteration.
+        return Some("multi-host sslmode=prefer");
+    }
+    if get("sslcertmode") == Some("require") {
+        return Some("sslcertmode");
+    }
+    if get("sslcertmode") != Some("disable")
+        && (system_roots || get("sslmode") != Some("disable"))
+        && let Some(key) = ["sslcert", "sslkey", "sslpassword"]
+            .into_iter()
+            .find(|key| get(key).is_some_and(|s| !s.is_empty()))
+    {
+        return Some(key);
+    }
+    [
+        "min_protocol_version",
+        "max_protocol_version",
+        "require_auth",
+        "krbsrvname",
+        "krbspn",
+    ]
+    .into_iter()
+    .find(|key| settings.contains_key(*key))
+}
+
+fn driver_config(settings: &Settings) -> Result<Config, String> {
+    let fail = || CONNECT_ERROR.to_owned();
     let mut query = form_urlencoded::Serializer::new(String::new());
     let local_options = [
         "host",
@@ -268,7 +331,7 @@ fn options(uri: &str, mut settings: Settings) -> Result<(Config, Settings), Stri
         "user",
     ];
     let mut startup = settings.get("options").cloned().unwrap_or_default();
-    for (name, value) in &settings {
+    for (name, value) in settings {
         if local_options.contains(&name.as_str()) || name == "options" {
             continue;
         }
@@ -342,10 +405,10 @@ fn options(uri: &str, mut settings: Settings) -> Result<(Config, Settings), Stri
             config.password(password);
         }
     }
-    Ok((config, settings))
+    Ok(config)
 }
 
-pub(super) fn connect(uri: &str) -> Result<Client, String> {
+pub(super) fn settings(uri: &str) -> Result<Settings, String> {
     let home = std::env::var_os(if cfg!(windows) { "APPDATA" } else { "HOME" }).map(PathBuf::from);
     let mut settings = defaults(home.as_deref());
     for &(env, name) in ENV {
@@ -355,7 +418,11 @@ pub(super) fn connect(uri: &str) -> Result<Client, String> {
             put(&mut settings, name, value);
         }
     }
-    let (mut config, settings) = options(uri, settings)?;
+    resolve_settings(uri, settings)
+}
+
+pub(super) fn connect(settings: &Settings) -> Result<Client, String> {
+    let mut config = driver_config(settings)?;
     let get = |name| {
         settings
             .get(name)
@@ -379,7 +446,7 @@ pub(super) fn connect(uri: &str) -> Result<Client, String> {
         mode
     };
     let ssl_mode = match mode {
-        "disable" | "allow" => SslMode::Disable,
+        "disable" => SslMode::Disable,
         "prefer" => SslMode::Prefer,
         "require" | "verify-ca" | "verify-full" => SslMode::Require,
         _ => return Err(CONNECT_ERROR.into()),
@@ -408,7 +475,7 @@ pub(super) fn connect(uri: &str) -> Result<Client, String> {
                 return Err(CONNECT_ERROR.into());
             }
         }
-        if matches!(mode, "allow" | "prefer") || mode == "require" && root.is_none() {
+        if mode == "prefer" || mode == "require" && root.is_none() {
             tls.danger_accept_invalid_certs(true);
             tls.danger_accept_invalid_hostnames(true);
         } else if mode == "verify-ca" || mode == "require" && root.is_some() {
@@ -420,40 +487,31 @@ pub(super) fn connect(uri: &str) -> Result<Client, String> {
         if direct {
             tls.request_alpns(&["postgresql"]);
         }
-        if client_cert_mode != "disable" {
-            match (get("sslcert"), get("sslkey")) {
-                (Some(cert), Some(key)) => {
-                    let cert = std::fs::read(cert).map_err(|_| CONNECT_ERROR)?;
-                    let key = std::fs::read(key).map_err(|_| CONNECT_ERROR)?;
-                    tls.identity(
-                        native_tls::Identity::from_pkcs8(&cert, &key).map_err(|_| CONNECT_ERROR)?,
-                    );
-                }
-                (None, None) => {}
-                _ => return Err(CONNECT_ERROR.into()),
-            }
-        }
     }
     let tls = MakeTlsConnector::new(tls.build().map_err(|_| CONNECT_ERROR)?);
-    match config.connect(tls.clone()) {
+    match config.connect(tls) {
         Err(err)
-            if mode == "allow"
-                && !err
-                    .code()
-                    .is_some_and(|code| matches!(code.code(), "28P01" | "3D000")) =>
+            if mode == "prefer"
+                && config.get_channel_binding() != postgres::config::ChannelBinding::Require
+                && err
+                    .source()
+                    .is_some_and(|cause| cause.is::<native_tls::Error>()) =>
         {
-            config
-                .ssl_mode(SslMode::Require)
-                .connect(tls)
-                .map_err(stage(CONNECT_ERROR))
+            config.ssl_mode(SslMode::Disable).connect(postgres::NoTls)
         }
-        result => result.map_err(stage(CONNECT_ERROR)),
+        result => result,
     }
+    .map_err(stage(CONNECT_ERROR))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn options(uri: &str, settings: Settings) -> Result<(Config, Settings), String> {
+        let settings = resolve_settings(uri, settings)?;
+        Ok((driver_config(&settings)?, settings))
+    }
 
     #[test]
     fn resolves_service_before_uri_overrides_and_uses_matching_passfile_entry() {
@@ -508,6 +566,100 @@ mod tests {
             config.get_options(),
             Some(r#"-c jit=off -c search_path=one,\ "with\ space""#)
         );
+    }
+
+    #[test]
+    fn query_password_preserves_literal_plus() {
+        let (config, _) = options(
+            "postgresql://test@localhost/test?password=a+b%2Bc%20d",
+            defaults(None),
+        )
+        .unwrap();
+        assert_eq!(config.get_password(), Some(b"a+b+c d".as_slice()));
+    }
+
+    #[test]
+    fn resolves_compatibility_options_before_driver_parsing() {
+        let files = tempfile::tempdir().unwrap();
+        let service = files.path().join("pg_service.conf");
+        std::fs::write(&service, "[cluster]\ntarget_session_attrs=prefer-standby\n").unwrap();
+        let mut settings = defaults(None);
+        put(&mut settings, "servicefile", service.to_str().unwrap());
+        let resolved = resolve_settings(
+            "postgresql://test@localhost/test?service=cluster",
+            settings.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            compatibility_option(&resolved),
+            Some("target_session_attrs")
+        );
+        let resolved = resolve_settings(
+            "postgresql://test@localhost/test?service=cluster&target_session_attrs=read-only",
+            settings,
+        )
+        .unwrap();
+        assert_eq!(compatibility_option(&resolved), None);
+        assert!(driver_config(&resolved).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a loopback listener"]
+    fn prefer_retries_after_a_tls_handshake_failure() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let settings = resolve_settings(
+            &format!("postgresql://test@{address}/test?sslmode=prefer&connect_timeout=2"),
+            defaults(None),
+        )
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let accept = || -> TcpStream {
+                let timeout = Duration::from_secs(3);
+                let deadline = Instant::now() + timeout;
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(Some(timeout)).unwrap();
+                            return stream;
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("expected a PostgreSQL connection: {e}"),
+                    }
+                }
+            };
+            let mut stream = accept();
+            let mut request = [0; 8];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+            // Accept the SSLRequest, then reject the TLS handshake.
+            stream.write_all(b"S\x15\x03\x03\x00\x02\x02\x28").unwrap();
+            drop(stream);
+
+            let mut stream = accept();
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request[4..], [0, 3, 0, 0]);
+            let len = u32::from_be_bytes(request[..4].try_into().unwrap()) as usize;
+            stream.read_exact(&mut vec![0; len - 8]).unwrap();
+            // AuthenticationOk and ReadyForQuery.
+            stream
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+        });
+        let result = connect(&settings);
+        server.join().unwrap();
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 
     #[test]

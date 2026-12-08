@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import vsce from "@vscode/vsce";
 
@@ -9,8 +9,8 @@ const output = resolve("release/assets");
 await mkdir(output, { recursive: true });
 const stage = await mkdtemp(resolve("release/.pack-"));
 const artifacts = [];
-const go = process.env.GO || "go";
-const goText = (...args) => execFileSync(go, args, { encoding: "utf8" }).trim();
+const host = (process.platform === "win32" ? "windows" : process.platform) + "-" +
+  (process.arch === "x64" ? "amd64" : process.arch);
 
 function zip(name, cwd, files) {
   execFileSync("zip", ["-q", "-X", "-9", join(stage, name), ...files], { cwd });
@@ -18,28 +18,6 @@ function zip(name, cwd, files) {
 }
 
 try {
-  const notices = [await readFile(join(goText("env", "GOROOT"), "LICENSE"), "utf8")];
-  const modules = goText(
-    "list",
-    "-deps",
-    "-f",
-    "{{with .Module}}{{if not .Main}}{{.Path}}\t{{.Version}}\t{{.Dir}}{{end}}{{end}}",
-    ".",
-  );
-  for (const line of [...new Set(modules.split("\n").filter(Boolean))].sort()) {
-    const [module, version, dir] = line.split("\t");
-    const files = (await readdir(dir))
-      .filter((name) => /^(LICENSE|NOTICE|COPYRIGHT)(\.|$)/.test(name))
-      .sort();
-    if (module === "github.com/pganalyze/pg_query_go/v6") files.push("parser/COPYRIGHT");
-    if (module === "github.com/wasilibs/go-pgquery") files.push("internal/cparser/COPYRIGHT");
-    for (const file of files) {
-      notices.push(`${module} ${version} / ${file}\n\n${await readFile(join(dir, file), "utf8")}`);
-    }
-  }
-  const notice = join(stage, "THIRD-PARTY-NOTICES.txt");
-  await writeFile(notice, "Go runtime and standard library\n\n" + notices.join("\n\n"));
-
   for (const [os, vscodeOS] of [
     ["darwin", "darwin"],
     ["linux", "linux"],
@@ -50,13 +28,19 @@ try {
       ["arm64", "arm64"],
     ]) {
       const platform = os + "-" + arch;
-      const exe = os === "windows" ? "postgres-viz.exe" : "postgres-viz";
+      if (process.argv.includes("--host") && platform !== host) continue;
+      const suffix = os === "windows" ? ".exe" : "";
+      const binaries = ["postgres-viz" + suffix, "postgres-viz-analyzer" + suffix];
+      const notice = "THIRD-PARTY-NOTICES.txt";
       const cli = join(stage, platform);
       await mkdir(cli);
-      await cp(join("release", platform, exe), join(cli, exe));
-      await cp(notice, join(cli, "THIRD-PARTY-NOTICES.txt"));
+      for (const binary of binaries) {
+        await cp(join("release", platform, binary), join(cli, binary));
+        if (os !== "windows") await chmod(join(cli, binary), 0o755);
+      }
+      await cp(join("release", platform, notice), join(cli, notice));
       await cp("LICENSE", join(cli, "LICENSE"));
-      zip("postgres-viz-" + platform + ".zip", cli, [exe, "LICENSE", "THIRD-PARTY-NOTICES.txt"]);
+      zip("postgres-viz-" + platform + ".zip", cli, [...binaries, "LICENSE", notice]);
 
       const extension = join(cli, "extension");
       await mkdir(join(extension, "dist"), { recursive: true });
@@ -65,8 +49,8 @@ try {
       await cp("LICENSE", join(extension, "LICENSE"));
       await cp("editors/vscode/dist/extension.js", join(extension, "dist/extension.js"));
       await cp("dist/viewer", join(extension, "dist/viewer"), { recursive: true });
-      await cp(join(cli, exe), join(extension, "dist", exe));
-      await cp(notice, join(extension, "THIRD-PARTY-NOTICES.txt"));
+      for (const binary of binaries) await cp(join(cli, binary), join(extension, "dist", binary));
+      await cp(join(cli, notice), join(extension, notice));
       const target = vscodeOS + "-" + vscodeArch;
       const name = "postgres-viz-" + target + ".vsix";
       await vsce.createVSIX({

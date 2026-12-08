@@ -18,15 +18,13 @@ pub struct Capture {
 
 fn filters(include: &[String], exclude: &[String]) -> (Option<Vec<String>>, Vec<String>) {
     let mut seen = HashSet::new();
-    let mut unique = |values: &[String]| -> Vec<String> {
+    let [include, exclude] = [include, exclude].map(|values| -> Vec<String> {
         values
             .iter()
-            .filter(|v| !v.is_empty() && seen.insert((*v).clone()))
+            .filter(|v| !v.is_empty() && seen.insert(v.as_str()))
             .cloned()
             .collect()
-    };
-    let include = unique(include);
-    let exclude = unique(exclude);
+    });
     ((!include.is_empty()).then_some(include), exclude)
 }
 
@@ -59,14 +57,27 @@ fn stage(name: &'static str) -> impl FnOnce(Error) -> String {
     }
 }
 
-pub fn capture(
+pub fn scan(
     conn: &str,
+    include: &[String],
+    exclude: &[String],
+    include_fk: bool,
+) -> Result<Value, String> {
+    let settings = connection::settings(conn)?;
+    if let Some(option) = connection::compatibility_option(&settings) {
+        return crate::analysis::compatible_capture(option, conn, include, exclude, include_fk);
+    }
+    let db = connection::connect(&settings)?;
+    crate::analysis::analyze(capture(db, include, exclude, include_fk)?)
+}
+
+fn capture(
+    mut db: postgres::Client,
     include: &[String],
     exclude: &[String],
     include_fk: bool,
 ) -> Result<Capture, String> {
     let (include, exclude) = filters(include, exclude);
-    let mut db = connection::connect(conn)?;
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)

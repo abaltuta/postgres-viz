@@ -56,3 +56,16 @@ func TestProtocol(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureProtocol(t *testing.T) {
+	var out bytes.Buffer
+	if err := runCapture(t.Context(), strings.NewReader(`[42, [], [], true]`), &out); err == nil {
+		t.Fatal("accepted a non-string connection")
+	}
+	if err := runCapture(t.Context(), strings.NewReader(`["postgresql://test:secret@[", [], [], true]`), &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(out.String()); got != `[null,"cannot connect to PostgreSQL; check DATABASE_URL and server availability"]` {
+		t.Fatalf("unexpected capture error: %s", got)
+	}
+}

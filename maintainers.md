@@ -11,7 +11,7 @@ pnpm release:cut patch
 
 Choose `patch` for a fix, `minor` for a feature, or `major` for a breaking change. From `0.10.0`, these produce `0.10.1`, `0.11.0`, and `1.0.0` respectively. The preview prints the next version without changing files or contacting GitHub.
 
-The command updates the project, VS Code and Zed versions, creates a release commit and pushes the commit and version tag together. The tag starts **Draft release** in GitHub Actions. It builds six CLI ZIPs, six matching VSIX packages, the Zed and Vim ZIPs and `SHA256SUMS`. It verifies the archives and attaches them to a draft with generated release notes.
+The command updates the project, VS Code and Zed versions, creates a release commit and pushes the commit and version tag together. The tag starts **Draft release** in GitHub Actions. Native runners build and test each of the six platform targets. The workflow assembles six CLI ZIPs, six matching VSIX packages, the Zed and Vim ZIPs and `SHA256SUMS`. Each CLI ZIP and VSIX includes the Rust executable and its Go compatibility helper. The workflow verifies the archives and attaches them to a draft with generated release notes.
 
 Open [GitHub Releases](https://github.com/abaltuta/postgres-viz/releases), review the notes and downloads, then publish the draft as the latest release. **Update release installers** updates the Homebrew formula, Scoop manifest and mise command on `main` using the published ZIPs' SHA-256 digests. The snapshot format has its own version.
 
@@ -23,14 +23,14 @@ Open [GitHub Releases](https://github.com/abaltuta/postgres-viz/releases), revie
 
 ## Build packages locally
 
-On macOS or Linux, use the Go version in `mise.toml`, Node.js 24, the pinned pnpm version and `zip`.
+On macOS or Linux, use the Rust and Go versions in `mise.toml`, a C toolchain, libclang, Node.js 24, the pinned pnpm version and `zip`. Linux release builds compile OpenSSL into the binary.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm release
 ```
 
-This writes the same set of packages to `release/assets/` without bumping versions or publishing. From that directory, verify with `shasum -a 256 -c SHA256SUMS` on macOS or `sha256sum -c SHA256SUMS` on Linux.
+This writes the host CLI ZIP and VSIX, the Zed and Vim ZIPs, and `SHA256SUMS` to `release/assets/`. The GitHub workflow assembles the six-platform release. From the output directory, verify with `shasum -a 256 -c SHA256SUMS` on macOS or `sha256sum -c SHA256SUMS` on Linux.
 
 ## Refresh the commerce example
 
