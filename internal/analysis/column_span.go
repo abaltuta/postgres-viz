@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
+	"postgres-viz/internal/pgquery"
 )
 
 // Run the PostgreSQL lexer in the parser worker. Comments between name parts
@@ -28,12 +28,26 @@ func columnTokens(sql string) (string, error) {
 }
 
 func (a *analyzer) identifierSpan(pos int, parts []string, call bool) (int, int) {
+	// callStatementSource can replace a.sql directly.
+	if a.columnSource != a.sql {
+		a.columnSource = a.sql
+		a.columnSourcePlain = plainIdentifierSource(a.sql)
+		a.columnTokens = nil
+	}
+	if a.columnTokens == nil && a.columnSourcePlain {
+		if end, ok := plainIdentifierEnd(a.sql, pos, parts, call); ok {
+			return pos, end
+		}
+	}
+	return a.scannedIdentifierSpan(pos, parts, call)
+}
+
+func (a *analyzer) scannedIdentifierSpan(pos int, parts []string, call bool) (int, int) {
 	if a.columnTokens == nil {
 		tree, _ := a.p.run(request{SQL: a.sql, ScanColumns: true})
-		a.columnTokens = make([][2]int, 0, len(items(tree)))
-		for _, v := range items(tree) {
-			b := items(v)
-			a.columnTokens = append(a.columnTokens, [2]int{int(b[0].(float64)), int(b[1].(float64))})
+		a.columnTokens, _ = tree.([][2]int)
+		if a.columnTokens == nil {
+			a.columnTokens = [][2]int{}
 		}
 	}
 	ts := a.columnTokens
@@ -81,4 +95,56 @@ func (a *analyzer) identifierSpan(pos int, parts []string, call bool) (int, int)
 		return pos, pos
 	}
 	return ts[start][0], ts[i-1][1]
+}
+
+// The source has already been parsed. Rule out syntax that could put identifier
+// text inside a quote or comment, or make token boundaries depend on encoding.
+func plainIdentifierSource(sql string) bool {
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		switch {
+		case c >= 0x7f || c == '\'' || c == '"' || c < ' ' && c != '\t' && c != '\n' && c != '\r':
+			return false
+		case c == '$':
+			if i+1 == len(sql) || sql[i+1] < '0' || sql[i+1] > '9' {
+				return false
+			}
+		case i+1 < len(sql) && (c == '-' && sql[i+1] == '-' || c == '/' && sql[i+1] == '*'):
+			return false
+		}
+	}
+	return true
+}
+
+func plainIdentifierEnd(sql string, pos int, parts []string, call bool) (int, bool) {
+	if pos < 0 || pos >= len(sql) || len(parts) == 0 || pos > 0 && strings.IndexByte(" (\t\n\r,=;", sql[pos-1]) < 0 {
+		return 0, false
+	}
+	end := pos
+	for i, part := range parts {
+		if i > 0 {
+			if end == len(sql) || sql[end] != '.' {
+				return 0, false
+			}
+			end++
+		}
+		if part == "" || len(part) >= maxIdentifierBytes || len(sql)-end < len(part) {
+			return 0, false
+		}
+		for j := 0; j < len(part); j++ {
+			c := part[j]
+			raw := sql[end+j]
+			if raw >= 'A' && raw <= 'Z' {
+				raw += 'a' - 'A'
+			}
+			if c != raw || !(c >= 'a' && c <= 'z' || c == '_' || j > 0 && c >= '0' && c <= '9') {
+				return 0, false
+			}
+		}
+		end += len(part)
+	}
+	if call {
+		return end, end < len(sql) && sql[end] == '('
+	}
+	return end, end == len(sql) || strings.IndexByte(" \t\r\n),=;:+-*/<>", sql[end]) >= 0
 }

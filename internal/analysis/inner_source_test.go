@@ -97,7 +97,9 @@ func TestNamedConflictKeyReads(t *testing.T) {
 	}
 	for _, r := range routines {
 		var got, want []string
-		if r.ID != "DO NOTHING" {
+		if r.ID == "DO NOTHING" {
+			want = []string{"orders.total"}
+		} else {
 			want = []string{"orders.customer_id", "orders.id"}
 		}
 		for _, e := range s.Relationships {

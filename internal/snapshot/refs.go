@@ -6,12 +6,13 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
 	"golang.org/x/text/cases"
+	"postgres-viz/internal/pgquery"
 )
 
 const sqlWhitespace = " \t\n\r\f\v"
@@ -286,10 +287,13 @@ func (s *Snapshot) References(selector string, depth int) (References, error) {
 	return s.QueryReferences(ReferenceQuery{Column: selector, Depth: depth, Direction: "incoming"})
 }
 
-// ObjectReferences follows edges to the exact object named by its viewer label.
-func (s *Snapshot) ObjectReferences(label string, depth int) (References, error) {
-	return s.QueryReferences(ReferenceQuery{Object: label, Depth: depth, Direction: "incoming"})
+// ObjectReferences follows edges to the object named by its selector.
+func (s *Snapshot) ObjectReferences(selector string, depth int) (References, error) {
+	return s.QueryReferences(ReferenceQuery{Object: selector, Depth: depth, Direction: "incoming"})
 }
+
+// ObjectIDSelectorPrefix starts an ID selector and cannot begin an object label.
+const ObjectIDSelectorPrefix = "@id:"
 
 type Match struct {
 	Kind     string
@@ -298,6 +302,10 @@ type Match struct {
 
 func (s *Snapshot) Find(term string) []Match {
 	labels, _ := s.referenceLabels()
+	objectLabelCounts := make(map[string]int, len(s.Objects))
+	for _, o := range s.Objects {
+		objectLabelCounts[labels[o.ID]]++
+	}
 	fold := cases.Fold()
 	foldSearch := func(value string) string {
 		// Cherokee case folds to uppercase. x/text can leave lowercase output.
@@ -313,17 +321,24 @@ func (s *Snapshot) Find(term string) []Match {
 		}, fold.String(value))
 	}
 	term = foldSearch(term)
+	contains := func(label, name string) bool {
+		return strings.Contains(foldSearch(label), term) || strings.Contains(foldSearch(name), term)
+	}
 	var matches []Match
-	add := func(id, kind string) {
-		if label := labels[id]; strings.Contains(foldSearch(label), term) {
-			matches = append(matches, Match{kind, label})
+	for _, o := range s.Objects {
+		label := labels[o.ID]
+		if contains(label, o.Name) {
+			selector := label
+			if objectLabelCounts[label] > 1 {
+				selector = ObjectIDSelectorPrefix + strconv.Quote(o.ID)
+			}
+			matches = append(matches, Match{o.Kind, selector})
 		}
 	}
-	for _, o := range s.Objects {
-		add(o.ID, o.Kind)
-	}
 	for _, c := range s.Columns {
-		add(c.ID, "column")
+		if label := labels[c.ID]; contains(label, c.Name) {
+			matches = append(matches, Match{"column", label})
+		}
 	}
 	slices.SortFunc(matches, func(a, b Match) int {
 		if a.Selector == b.Selector {
@@ -357,12 +372,24 @@ func (s *Snapshot) QueryReferences(q ReferenceQuery) (References, error) {
 	labels, owners := s.referenceLabels()
 	result := References{Database: s.Database, Paths: [][]Hop{}, direction: q.Direction}
 	var endpoint string
-	for _, o := range s.Objects {
-		if columnNames == nil && labels[o.ID] == selector {
-			if endpoint != "" {
-				return References{}, fmt.Errorf("ambiguous object label %q (%s and %s)", selector, result.Object.Kind, o.Kind)
+	if columnNames == nil {
+		if quotedID, ok := strings.CutPrefix(selector, ObjectIDSelectorPrefix); ok {
+			id, err := strconv.Unquote(quotedID)
+			if err != nil || id == "" {
+				return References{}, fmt.Errorf("invalid object ID selector")
 			}
-			endpoint, result.Object = o.ID, o
+			result.Object = owners[id]
+			endpoint = result.Object.ID
+		} else {
+			for _, o := range s.Objects {
+				if labels[o.ID] != selector {
+					continue
+				}
+				if endpoint != "" {
+					return References{}, fmt.Errorf("ambiguous object label %q (%s and %s)", selector, result.Object.Kind, o.Kind)
+				}
+				endpoint, result.Object = o.ID, o
+			}
 		}
 	}
 	columnOwners := make(map[string]string, len(s.Columns))

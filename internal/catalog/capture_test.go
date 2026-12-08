@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -12,6 +13,103 @@ import (
 	"github.com/jackc/pgx/v5"
 	"postgres-viz/internal/snapshot"
 )
+
+func TestCaptureRows(t *testing.T) {
+	for _, count := range []int{0, 511, 512, 513, 1024, 1025} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			rows := captureRows[int]{current: []int{}}
+			for i := range count {
+				rows.add(i)
+			}
+			got := rows.finish()
+			if got == nil || len(got) != count {
+				t.Fatalf("got %d rows (nil=%t), want %d non-nil rows", len(got), got == nil, count)
+			}
+			for i, row := range got {
+				if row != i {
+					t.Fatalf("row %d = %d", i, row)
+				}
+			}
+			if count > 0 && count <= 512 && &got[0] != &rows.current[0] {
+				t.Fatal("result copied a single block")
+			}
+			if count > 512 && cap(got) != count {
+				t.Fatalf("result capacity = %d, want %d", cap(got), count)
+			}
+		})
+	}
+}
+
+func TestCaptureRowsReserve(t *testing.T) {
+	rows := captureRows[int]{current: []int{}}
+	for _, count := range []int64{-1, 0, 1 << 62} {
+		if rows.reserve(count) || rows.finish() == nil || cap(rows.finish()) != 0 {
+			t.Fatalf("reserved capacity for hint %d", count)
+		}
+	}
+	const count = captureBlockSize + 1
+	if !rows.reserve(count) || cap(rows.current) != count {
+		t.Fatalf("capacity = %d, want %d", cap(rows.current), count)
+	}
+	for i := range count + 1 {
+		rows.add(i)
+	}
+	got := rows.finish()
+	if len(got) != count+1 || &got[0] != &rows.current[0] {
+		t.Fatalf("reserved rows were lost or copied after an underestimate: got %d", len(got))
+	}
+	for i, row := range got {
+		if row != i {
+			t.Fatalf("row %d = %d", i, row)
+		}
+	}
+
+	rows = captureRows[int]{current: []int{}}
+	rows.add(7)
+	if rows.reserve(count) || !slices.Equal(rows.finish(), []int{7}) {
+		t.Fatal("late capacity hint affected buffered rows")
+	}
+}
+
+func TestCatalogRowDecoder(t *testing.T) {
+	var decoder catalogRowDecoder
+	type row struct {
+		Name string
+		Args []string
+	}
+	data := []byte(`{"Name":"first","Args":["one","two"]}`)
+	var first, next row
+	if err := decoder.decode(data, &first); err != nil {
+		t.Fatal(err)
+	}
+	clear(data)
+	large := strings.Repeat("a", maxBufferedCatalogRow+1)
+	for _, data := range []string{
+		`"scalar"`,
+		`"` + large + `"`,
+		"\n\"whitespace\"\t ",
+		`"extra" "value"`,
+		`"incomplete`,
+		`{"wrong":"type"}`,
+		`"after"`,
+	} {
+		var got, want string
+		wantErr := json.Unmarshal([]byte(data), &want)
+		err := decoder.decode([]byte(data), &got)
+		if fmt.Sprint(err) != fmt.Sprint(wantErr) {
+			t.Fatalf("decode error = %v, want %v", err, wantErr)
+		}
+		if err == nil && got != want {
+			t.Fatalf("decoded value differs from expected %d-byte string", len(want))
+		}
+	}
+	if err := decoder.decode([]byte(`{"Name":"next"}`), &next); err != nil {
+		t.Fatal(err)
+	}
+	if first.Name != "first" || !slices.Equal(first.Args, []string{"one", "two"}) || next.Name != "next" || next.Args != nil {
+		t.Fatalf("rows retained incorrect data: first=%+v next=%+v", first, next)
+	}
+}
 
 func TestConnectionErrorRedactsPassword(t *testing.T) {
 	_, _, err := Capture(context.Background(), "postgres://user:secret-canary@%invalid", nil, nil, true)
@@ -59,6 +157,8 @@ func TestCapturePostgres(t *testing.T) {
 	sql := `CREATE SCHEMA APP; CREATE SCHEMA AUX; SET search_path=APP;
  CREATE TABLE "Parent.A"(b int,a int,PRIMARY KEY(b,a));
  CREATE TABLE child(x int,y int,unused text, amount int, double_amount int GENERATED ALWAYS AS (amount*2) STORED, CONSTRAINT "paired FK" FOREIGN KEY (x,y) REFERENCES "Parent.A"(b,a));
+ CREATE TABLE AUX.hidden_argument(value int);
+ CREATE FUNCTION mixed_argument(IN captured child, IN scalar int, IN hidden AUX.hidden_argument, OUT result "Parent.A") LANGUAGE sql AS 'SELECT $1.x, $1.y';
  CREATE FUNCTION AUX.twice(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1*2';
  CREATE FUNCTION AUX.is_positive(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1>0';
  CREATE FUNCTION AUX.can_insert(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1>=0';
@@ -77,6 +177,10 @@ func TestCapturePostgres(t *testing.T) {
 	if _, err = db.Exec(ctx, strings.NewReplacer("APP", schema, "AUX", helper).Replace(sql)); err != nil {
 		t.Fatal(err)
 	}
+	largeBody := "SELECT 1 /* " + strings.Repeat("x", maxBufferedCatalogRow) + " */"
+	if _, err = db.Exec(ctx, "CREATE FUNCTION "+schema+".large_definition() RETURNS integer LANGUAGE sql AS $body$"+largeBody+"$body$"); err != nil {
+		t.Fatal(err)
+	}
 	var version int
 	if err = db.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
 		t.Fatal(err)
@@ -91,9 +195,27 @@ func TestCapturePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	i := slices.IndexFunc(routines, func(r snapshot.Routine) bool { return r.Name == "large_definition" })
+	if i == -1 || routines[i].Body != largeBody || !strings.Contains(routines[i].Definition, largeBody) {
+		t.Fatal("large routine definition was not captured intact")
+	}
 	objs := map[string]string{}
 	for _, o := range s.Objects {
 		objs[o.Name] = o.ID
+	}
+	for name, want := range map[string][]string{
+		"mixed_argument": {objs["child"], "", "", objs["Parent.A"]},
+		"twice":          {""},
+		"run":            {},
+	} {
+		i := slices.IndexFunc(routines, func(r snapshot.Routine) bool { return r.Name == name })
+		if i == -1 {
+			t.Errorf("missing routine %s", name)
+			continue
+		}
+		if got := routines[i].ArgRelations; got == nil || !slices.Equal(got, want) {
+			t.Errorf("%s argument relations = %#v, want %#v", name, got, want)
+		}
 	}
 	cols := map[string]string{}
 	for _, c := range s.Columns {
@@ -259,9 +381,9 @@ func TestCaptureForeignKeyDetails(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Run the capture SQL inside the fixture transaction so the temporary tables are visible.
-	sql := strings.ReplaceAll(catalogSQL, "/*HAS_SQL_BODY*/", "p.prosqlbody IS NOT NULL")
-	rows, err := tx.Query(ctx, `SELECT data->>'name', data->>'detail' FROM (`+sql+`) capture
- WHERE category='object' AND data->>'id' LIKE 'fk:%'`, []string{schema}, []string{}, true)
+	sql := catalogQuery(version)
+	rows, err := tx.Query(ctx, `SELECT data::jsonb->>'name', data::jsonb->>'detail' FROM (`+sql+`) capture
+ WHERE category='object' AND data::jsonb->>'id' LIKE 'fk:%'`, []string{schema}, []string{}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,6 +435,7 @@ func TestCaptureSchemaFilters(t *testing.T) {
 		{name: "exclude padded schema", exclude: []string{dependency}, child: true},
 		{name: "exclude dependent", exclude: []string{app}, parent: true},
 		{name: "include both", include: []string{app, dependency}, child: true, parent: true, fk: true},
+		{name: "include no relations", include: []string{app + "_missing"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, err := Capture(ctx, url, tc.include, tc.exclude, true)
@@ -330,6 +453,16 @@ func TestCaptureSchemaFilters(t *testing.T) {
 			}
 			if child != tc.child || parent != tc.parent {
 				t.Errorf("captured child=%t, parent=%t; want child=%t, parent=%t", child, parent, tc.child, tc.parent)
+			}
+			var wantColumns int
+			if tc.child {
+				wantColumns++
+			}
+			if tc.parent {
+				wantColumns++
+			}
+			if tc.include != nil && (s.Columns == nil || len(s.Columns) != wantColumns || len(s.ColumnTypes) != wantColumns) {
+				t.Errorf("captured columns = %#v and types = %v, want %d", s.Columns, s.ColumnTypes, wantColumns)
 			}
 			if (fk != "") != tc.fk {
 				t.Errorf("foreign key constraint present = %t, want %t", fk != "", tc.fk)

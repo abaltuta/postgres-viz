@@ -29,7 +29,7 @@ const usage = `Usage:
   postgres-viz open FILE [--no-browser]
   postgres-viz export-structure FILE --out FILE
   postgres-viz find --file FILE TERM
-  postgres-viz refs --file FILE (--column SCHEMA.TABLE.COLUMN | --object LABEL) [--direction incoming|outgoing] [--depth 1|2] [--json]
+  postgres-viz refs --file FILE (--column SCHEMA.TABLE.COLUMN | --object SELECTOR) [--direction incoming|outgoing] [--depth 1|2] [--json]
   postgres-viz demo [--no-browser]
 
 With a connection, capture the database and open the viewer. DATABASE_URL supplies
@@ -204,6 +204,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		}
 		if command == "refs" {
 			for _, selector := range []*string{&column, &object} {
+				if selector == &object && strings.HasPrefix(object, snapshot.ObjectIDSelectorPrefix) {
+					continue
+				}
 				if escaped, ok := strings.CutPrefix(*selector, escapedSelectorPrefix); ok {
 					decoded, err := strconv.Unquote(escaped)
 					if err != nil {
@@ -218,7 +221,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 				return err
 			}
 			if asJSON {
-				return json.NewEncoder(out).Encode(refs)
+				return refs.WriteJSON(out)
 			}
 			return refs.Print(out)
 		}
@@ -247,18 +250,18 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 			return err
 		}
 		s.CompleteEvidence()
+		if command == "scan" {
+			if err = snapshot.WriteWithWarnings(ctx, output, s, errOut); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(errOut, "Saved", output)
+			return nil
+		}
 		if err = s.Validate(); err != nil {
 			return err
 		}
 		for _, warning := range s.Diagnostics.Warnings {
 			_, _ = fmt.Fprintln(errOut, warning)
-		}
-		if command == "scan" {
-			if err = snapshot.Write(ctx, output, s); err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintln(errOut, "Saved", output)
-			return nil
 		}
 		data, err = json.Marshal(s)
 		if err != nil {

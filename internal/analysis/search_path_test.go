@@ -51,6 +51,20 @@ func TestSearchPathOverloads(t *testing.T) {
 	}
 }
 
+func TestFilteredPathWithNoCatalogOverloads(t *testing.T) {
+	s := snapshot.New("test", []string{"app"}, nil)
+	s.Objects = append(s.Objects, snapshot.Object{ID: "pick", Schema: "app", Kind: "function"})
+	routines := []snapshot.Routine{{ID: "pick", Name: "pick", Schema: "app"}}
+	a := analyzer{catalog: index(s, routines), r: snapshot.Routine{SearchPath: []string{"filtered", "app"}}}
+	if got := a.matches(a.functions, []string{"pick"}); len(got) > 0 {
+		t.Errorf("call matches with missing overload metadata = %v, want none", got)
+	}
+	s.CatalogOverloads = []snapshot.Routine{}
+	if got := a.matches(a.functions, []string{"pick"}); !slices.Equal(got, []string{"pick"}) {
+		t.Errorf("call matches with empty overload inventory = %v, want [pick]", got)
+	}
+}
+
 func TestFilteredRoutineSearchPathCount(t *testing.T) {
 	s := scopeCatalog()
 	s.Schemas.Include = []string{"public"}

@@ -195,6 +195,135 @@ func TestExactCompetingCalls(t *testing.T) {
 	}
 }
 
+func TestCallResolutionByPath(t *testing.T) {
+	for _, filtered := range []bool{false, true} {
+		name := "full"
+		if filtered {
+			name = "filtered"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := snapshot.New("test", nil, nil)
+			if filtered {
+				s.Schemas.Include = []string{"app"}
+			}
+			s.CallTypes = map[string]map[string]string{"int4": {"pg_catalog": "23"}}
+			var routines []snapshot.Routine
+			for _, entry := range []struct{ id, schema, name, types string }{
+				{"app_int", "app", "pick", "23"}, {"app_date", "app", "pick", "1082"},
+				{"extra_int", "extra", "pick", "23"}, {"extra_other", "extra", "other", "23"},
+				{"app_other", "app", "other", "1082"},
+			} {
+				r := snapshot.Routine{ID: entry.id, Schema: entry.schema, Name: entry.name, Kind: "function", InputTypes: &entry.types, CallParameters: []snapshot.CallParameter{{}}}
+				if filtered && r.Schema == "extra" {
+					s.CatalogOverloads = append(s.CatalogOverloads, r)
+				} else {
+					routines = append(routines, r)
+					s.Objects = append(s.Objects, snapshot.Object{ID: r.ID, Schema: r.Schema, Kind: r.Kind})
+				}
+			}
+			var extraInt, extraOther string
+			if !filtered {
+				extraInt, extraOther = "extra_int", "extra_other"
+			}
+			cases := []struct {
+				id, call, target string
+				path             []string
+				ambiguous        bool
+			}{
+				{"qualified", "app.pick(12)", "app_int", nil, false},
+				{"qualified_shadow", "app.pick(12)", "app_int", []string{"extra", "app"}, false},
+				{"qualified_hidden", "test.extra.pick(12)", extraInt, []string{"app", "extra"}, false},
+				{"qualified_unknown", "app.pick(NULL)", "", nil, true},
+				{"fixed", "pick(12)", "app_int", []string{"app"}, false},
+				{"empty_schema", "pick(12)", "app_int", []string{"empty", "app"}, false},
+				{"same_signature_later", "pick(12)", "app_int", []string{"app", "extra"}, false},
+				{"same_signature_earlier", "pick(12)", extraInt, []string{"extra", "app"}, false},
+				{"different_signature_later", "other(12)", extraOther, []string{"app", "extra"}, false},
+				{"dynamic", "pick(12)", "", []string{"app", "$user"}, false},
+			}
+			for _, tc := range cases {
+				sql := "SELECT " + tc.call
+				routines = append(routines, snapshot.Routine{ID: tc.id, Schema: "app", Name: tc.id, Language: "sql", Body: sql, Definition: sql, SearchPath: tc.path})
+			}
+			if err := Analyze(t.Context(), s, routines); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range cases {
+				t.Run(tc.id, func(t *testing.T) {
+					var targets, wantTargets []string
+					for _, e := range s.Relationships {
+						if e.Source == tc.id && e.Kind == "calls" {
+							targets = append(targets, e.Target)
+						}
+					}
+					if tc.target != "" {
+						wantTargets = []string{tc.target}
+					}
+					if !slices.Equal(targets, wantTargets) {
+						t.Errorf("call targets = %v, want %v", targets, wantTargets)
+					}
+					var wantCandidates []string
+					if tc.ambiguous {
+						wantCandidates = []string{"app_int", "app_date"}
+					}
+					var candidates []string
+					for _, d := range s.Diagnostics.Unresolved {
+						if d.OwnerID == tc.id && d.Reason == "ambiguous" {
+							candidates = append(candidates, d.CandidateIDs...)
+						}
+					}
+					if !slices.Equal(candidates, wantCandidates) {
+						t.Errorf("ambiguous candidates = %v, want %v", candidates, wantCandidates)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRecursiveCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, definition, want string
+		catalog                      bool
+	}{
+		{"string", "SELECT app.recur(3)", "SELECT app.recur(3)", "parsed", false},
+		{"catalog", "", "CREATE FUNCTION app.recur(n integer) RETURNS integer LANGUAGE sql RETURN app.recur(n - 1)", "catalog", true},
+		{"fallback", "SELECT app.recur(3) broken !", "SELECT app.recur(3) broken !", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const edgeID = "calls|recur|recur"
+			s := snapshot.New("test", nil, nil)
+			s.Objects = append(s.Objects, snapshot.Object{ID: "recur", Schema: "app", Name: "recur", Kind: "function"})
+			r := snapshot.Routine{ID: "recur", Name: "recur", Schema: "app", Language: "sql", Body: tc.body, Definition: tc.definition, HasSQLBody: tc.catalog, CallParameters: []snapshot.CallParameter{{}}}
+			if tc.catalog {
+				s.Relationships = append(s.Relationships, snapshot.Relationship{ID: edgeID, Kind: "calls", Source: "recur", Target: "recur", Provenance: "catalog"})
+			}
+			if err := Analyze(t.Context(), s, []snapshot.Routine{r}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if !slices.Contains(s.Diagnostics.Warnings, "1 routines required fallback analysis") {
+					t.Errorf("warnings = %v, want fallback analysis", s.Diagnostics.Warnings)
+				}
+				if len(s.Relationships) != 0 {
+					t.Errorf("unexpected fallback calls: %+v", s.Relationships)
+				}
+				return
+			}
+			if len(s.Relationships) != 1 || s.Relationships[0].ID != edgeID || s.Relationships[0].Provenance != tc.want {
+				t.Errorf("relationships = %+v, want %s %s", s.Relationships, tc.want, edgeID)
+			}
+			if len(s.Evidence) != 1 || s.Evidence[0].RelationshipID != edgeID || s.Evidence[0].Start == nil || s.Evidence[0].End == nil {
+				t.Fatalf("evidence = %+v, want a location for %s", s.Evidence, edgeID)
+			}
+			ev := s.Evidence[0]
+			if got := tc.definition[*ev.Start:*ev.End]; got != "app.recur" {
+				t.Errorf("call evidence = %q, want app.recur", got)
+			}
+		})
+	}
+}
+
 func TestParsedCallCandidates(t *testing.T) {
 	s := &snapshot.Snapshot{}
 	var routines []snapshot.Routine

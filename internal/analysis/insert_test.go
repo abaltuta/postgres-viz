@@ -2,11 +2,53 @@ package analysis
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"postgres-viz/internal/snapshot"
 )
+
+func TestWideExplicitWriteTargets(t *testing.T) {
+	s := snapshot.New("test", nil, nil)
+	s.Objects = []snapshot.Object{{ID: "wide", Kind: "table", Schema: "public", Name: "wide"}}
+	var names, values, assignments []string
+	for i := 1; i <= 64; i++ {
+		name := fmt.Sprintf("c%02d", i)
+		s.Columns = append(s.Columns, snapshot.Column{ID: name, ObjectID: "wide", Name: name, Position: i, Type: "integer"})
+		names = append(names, name)
+		values = append(values, "1")
+		assignments = append(assignments, name+" = 1")
+	}
+	sql := "INSERT INTO wide (" + strings.Join(names, ",\n") + ") VALUES (" + strings.Join(values, ", ") + ");\n" +
+		"UPDATE wide AS w SET " + strings.Join(assignments, ",\n")
+	r := snapshot.Routine{ID: "put", Language: "sql", Schema: "public", Body: sql, Definition: sql}
+	if err := Analyze(t.Context(), s, []snapshot.Routine{r}); err != nil {
+		t.Fatal(err)
+	}
+	edges := make(map[string]snapshot.Relationship, len(s.Relationships))
+	for _, edge := range s.Relationships {
+		edges[edge.ID] = edge
+	}
+	writes := map[string][]string{}
+	for _, evidence := range s.Evidence {
+		edge := edges[evidence.RelationshipID]
+		if evidence.Start == nil || evidence.End == nil || sql[*evidence.Start:*evidence.End] != edge.Target {
+			t.Fatalf("incorrect write evidence for %s: %+v", edge.ID, evidence)
+		}
+		writes[edge.Kind] = append(writes[edge.Kind], edge.Target)
+	}
+	for _, kind := range []string{"inserts", "updates"} {
+		slices.Sort(writes[kind])
+		if !slices.Equal(writes[kind], names) {
+			t.Errorf("%s targets with evidence: got %v, want %v", kind, writes[kind], names)
+		}
+	}
+	if len(edges) != 2*len(names) || len(writes) != 2 || len(s.Diagnostics.Unresolved) != 0 {
+		t.Errorf("got %d relationships, %d write kinds, unresolved %v", len(edges), len(writes), s.Diagnostics.Unresolved)
+	}
+}
 
 func TestInsertColumnWrites(t *testing.T) {
 	cases := []struct {

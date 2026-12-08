@@ -1,7 +1,6 @@
 package analysis
 
 import (
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -10,23 +9,52 @@ import (
 )
 
 type columnOrigins struct {
-	ids   []string
-	whole []string // Fields contributed by a resolved whole-row value.
-	typ   string   // Catalog type of a single, resolved value.
+	// Treat origin IDs as read-only. Appending to a borrowed slice must allocate.
+	ids         []string
+	whole       []string // Fields contributed by a resolved whole-row value.
+	nullable    []string // Inputs that can null-extend this value through an outer join.
+	typ         string   // Catalog type of a single, resolved value.
+	record      *binding // Field layout of a record value with known origins.
+	systemOwner string   // Owner of a direct DML system column reference.
+	setMethod   bool     // An implicit routine call in this column or indirection.
+}
+
+func appendOrigins(dst, src []string) []string {
+	if len(dst) == 0 && len(src) > 0 {
+		return slices.Clip(src)
+	}
+	return append(dst, src...)
 }
 
 func (o *columnOrigins) append(other columnOrigins) {
-	o.ids = append(o.ids, other.ids...)
-	o.whole = append(o.whole, other.whole...)
+	o.ids = appendOrigins(o.ids, other.ids)
+	o.whole = appendOrigins(o.whole, other.whole)
+	o.nullable = appendOrigins(o.nullable, other.nullable)
 	o.typ = ""
+	o.record = nil
+	if other.systemOwner != "" {
+		o.systemOwner = other.systemOwner
+	}
+}
+
+func uniqueOrigins(ids []string) []string {
+	if len(ids) == 1 && ids[0] != "" {
+		return slices.Clip(ids)
+	}
+	return unique(ids)
 }
 
 func (o columnOrigins) unique() columnOrigins {
-	return columnOrigins{ids: unique(o.ids), whole: unique(o.whole), typ: o.typ}
+	o.ids, o.whole = uniqueOrigins(o.ids), uniqueOrigins(o.whole)
+	o.nullable = uniqueOrigins(o.nullable)
+	return o
 }
 
 func (o columnOrigins) merged(other columnOrigins) columnOrigins {
-	return columnOrigins{ids: unique(slices.Concat(o.ids, other.ids)), whole: unique(slices.Concat(o.whole, other.whole))}
+	return columnOrigins{
+		ids: uniqueOrigins(slices.Concat(o.ids, other.ids)), whole: uniqueOrigins(slices.Concat(o.whole, other.whole)),
+		nullable: uniqueOrigins(slices.Concat(o.nullable, other.nullable)),
+	}
 }
 
 type output struct {
@@ -38,8 +66,13 @@ type output struct {
 }
 type binding struct {
 	columns      []output
+	rowExistence columnOrigins // Inputs that affect whether the binding supplies rows.
+	rowCount     columnOrigins // Inputs that affect how many rows the binding supplies.
 	unknownWidth bool
 	baseRow      bool
+	rowType      string
+	systemCols   bool
+	systemOwner  string
 }
 
 func (b *binding) append(other binding) {
@@ -48,12 +81,13 @@ func (b *binding) append(other binding) {
 }
 
 // VALUES rows and set operations combine corresponding output columns.
-func (b *binding) mergeRow(other binding, includeOrigins bool) {
+func (b *binding) mergeRow(other binding, includeOrigins, recursive bool) {
 	b.unknownWidth = b.unknownWidth || other.unknownWidth || len(b.columns) != len(other.columns)
 	for i := range min(len(b.columns), len(other.columns)) {
 		col, operand := &b.columns[i], other.columns[i]
 		typ := col.typ
-		if b.unknownWidth || typ != operand.typ {
+		// PostgreSQL fixes a recursive CTE's output type from its anchor.
+		if b.unknownWidth || (!recursive && typ != operand.typ) {
 			typ = ""
 		}
 		col.expr = nil
@@ -70,19 +104,41 @@ func (b binding) lookup(name string) ([]string, int) {
 }
 func (b binding) lookupOrigins(name string) (columnOrigins, int) {
 	var origins columnOrigins
-	var typ string
+	var field columnOrigins
 	hits := 0
 	for _, c := range b.columns {
 		if c.name == name {
 			hits++
 			origins.append(c.columnOrigins)
-			typ = c.typ
+			field = c.columnOrigins
 		}
 	}
 	if hits == 1 && !b.unknownWidth {
-		origins.typ = typ
+		origins.typ, origins.record = field.typ, field.record
 	}
 	return origins.unique(), hits
+}
+func (b binding) lookupReference(name string) (columnOrigins, int) {
+	origins, hits := b.lookupOrigins(name)
+	if hits == 0 && b.systemCols {
+		// These system columns are present in PostgreSQL's pg_attribute
+		// but omitted from captured columns and star expansions.
+		var typ string
+		switch name {
+		case "tableoid":
+			typ = "26"
+		case "ctid":
+			typ = "27"
+		case "xmin", "xmax":
+			typ = "28"
+		case "cmin", "cmax":
+			typ = "29"
+		}
+		if typ != "" {
+			return columnOrigins{typ: typ, systemOwner: b.systemOwner}, 1
+		}
+	}
+	return origins, hits
 }
 func (b binding) refs() columnOrigins {
 	var origins columnOrigins
@@ -94,12 +150,16 @@ func (b binding) refs() columnOrigins {
 func (b binding) scalarRefs() columnOrigins {
 	origins := b.refs()
 	if !b.unknownWidth && len(b.columns) == 1 {
-		origins.typ = b.columns[0].typ
+		origins.typ, origins.record = b.columns[0].typ, b.columns[0].record
 	}
 	return origins
 }
 func (b binding) wholeRowRefs() columnOrigins {
 	origins := b.refs()
+	origins.typ = b.rowType
+	if b.rowType == recordOID {
+		origins.record = &b
+	}
 	if b.baseRow {
 		origins.whole = origins.ids
 	}
@@ -125,6 +185,17 @@ func (b binding) renamed(aliases []string) binding {
 	return b
 }
 
+func (b binding) withNullableColumns(ids []string) binding {
+	if len(ids) == 0 {
+		return b
+	}
+	b.columns = slices.Clone(b.columns)
+	for i := range b.columns {
+		b.columns[i].nullable = uniqueOrigins(slices.Concat(b.columns[i].nullable, ids))
+	}
+	return b
+}
+
 type scope struct {
 	parent  *scope
 	names   []rangeName
@@ -135,15 +206,21 @@ type scope struct {
 
 // Recursive WITH exposes sibling names before their queries have been visited.
 type cteBinding struct {
-	columns   binding
-	generated []output
-	resolve   func() binding
+	columns        binding
+	generated      []output
+	resolve        func() binding
+	resolving      bool
+	selfReferenced bool
 }
 
 func (c *cteBinding) get() binding {
-	if resolve := c.resolve; resolve != nil {
+	if c.resolving {
+		c.selfReferenced = true
+	} else if resolve := c.resolve; resolve != nil {
 		c.resolve = nil // Self-references see the current anchor binding.
+		c.resolving = true
 		c.columns = resolve()
+		c.resolving = false
 	}
 	return c.columns
 }
@@ -180,20 +257,20 @@ func (s *scope) qualified(schema, name string) []binding {
 }
 func (s *scope) local(name string) (columnOrigins, int) {
 	var origins columnOrigins
-	var typ string
+	var field columnOrigins
 	total := 0
 	unknown := false
 	for _, b := range s.sources {
-		c, n := b.lookupOrigins(name)
+		c, n := b.lookupReference(name)
 		total += n
 		origins.append(c)
 		if n > 0 {
-			typ = c.typ
+			field = c
 		}
 		unknown = unknown || b.unknownWidth
 	}
 	if total == 1 && !unknown {
-		origins.typ = typ
+		origins.typ, origins.record = field.typ, field.record
 	}
 	return origins.unique(), total
 }
@@ -224,7 +301,8 @@ func expandsStar(fields any) bool {
 }
 
 func (a *analyzer) columnRef(n node, s *scope, consumeRow bool) (binding, columnOrigins) {
-	parts := names(n["fields"])
+	var scratch [3]string
+	parts := collectNames(n["fields"], scratch[:0])
 	if len(parts) == 0 {
 		return binding{unknownWidth: true}, columnOrigins{}
 	}
@@ -237,7 +315,7 @@ func (a *analyzer) columnRef(n node, s *scope, consumeRow bool) (binding, column
 	}
 	var source binding
 	var origins columnOrigins
-	var candidates []string
+	var candidates, methodIDs []string
 	var hits int
 	var variableBinding bool
 	if len(parts) == 1 {
@@ -250,8 +328,12 @@ func (a *analyzer) columnRef(n node, s *scope, consumeRow bool) (binding, column
 			if hits == 0 {
 				matches := s.qualified("", name)
 				hits = len(matches)
-				for _, row := range matches {
-					origins.append(row.wholeRowRefs())
+				if hits == 1 {
+					origins = matches[0].wholeRowRefs()
+				} else {
+					for _, row := range matches {
+						origins.append(row.wholeRowRefs())
+					}
 				}
 			}
 		}
@@ -264,12 +346,15 @@ func (a *analyzer) columnRef(n node, s *scope, consumeRow bool) (binding, column
 		boundVariable := n["boundVariable"] == true
 		matches := s.qualified(schema, qual)
 		multipleShapes := false
-		if rows, exists := a.variables[variableName{schema, qual}]; exists && qualifiedLength <= 3 {
+		variable := variableName{schema, qual}
+		if variable, exists := a.variables[variable]; exists && qualifiedLength <= 3 {
 			var records []binding
-			for _, row := range rows {
-				records = append(records, a.base(row))
+			for _, row := range variable.rows {
+				record := a.base(row)
+				record.rowType = variable.typ
+				records = append(records, record)
 			}
-			if len(rows) == 0 && (len(matches) == 0 || a.conflict == "use_variable") {
+			if len(records) == 0 && (len(matches) == 0 || a.conflict == "use_variable") {
 				return binding{unknownWidth: true}, columnOrigins{}
 			}
 			if len(records) > 0 {
@@ -277,7 +362,7 @@ func (a *analyzer) columnRef(n node, s *scope, consumeRow bool) (binding, column
 					if star || starOperand {
 						return true
 					}
-					_, n := b.lookup(name)
+					_, n := b.lookupReference(name)
 					return n > 0
 				}
 				// PL/pgSQL considers a qualified column and a record field
@@ -304,21 +389,34 @@ func (a *analyzer) columnRef(n node, s *scope, consumeRow bool) (binding, column
 				fields := b.star()
 				source.append(fields)
 				if consumeRow {
-					origins.append(fields.wholeRowRefs())
+					if len(matches) == 1 {
+						origins = fields.wholeRowRefs()
+					} else {
+						origins.append(fields.wholeRowRefs())
+					}
 				}
 				hits++
 				continue
 			}
-			refs, n := b.lookupOrigins(name)
+			refs, n := b.lookupReference(name)
 			origins.append(refs)
 			hits += n
 			if len(matches) == 1 {
-				origins.typ = refs.typ
+				origins.typ, origins.record = refs.typ, refs.record
 			}
 			if n == 0 && !multipleShapes {
 				for _, id := range b.refs().ids {
 					candidates = append(candidates, a.parents[id])
 				}
+			}
+		}
+		if !star && hits == 0 && len(matches) == 1 && !matches[0].unknownWidth {
+			methodIDs = a.compositeCalls([]string{name}, matches[0].rowType)
+			if len(methodIDs) > 0 {
+				origins = matches[0].wholeRowRefs()
+				origins.typ = a.callResult(methodIDs, nil, origins.typ)
+				origins.record = nil
+				hits = 1
 			}
 		}
 		if multipleShapes && hits > 0 {
@@ -337,24 +435,32 @@ func (a *analyzer) columnRef(n node, s *scope, consumeRow bool) (binding, column
 		if len(parts) == 2 {
 			whole.label = parts[0]
 		}
-		if rows, ok := a.variables[whole]; ok {
+		if variable, ok := a.variables[whole]; ok {
 			if hits == 0 || a.conflict == "use_variable" || n["boundVariable"] == true {
+				methodIDs = nil
 				variableBinding = true
 				origins, hits = columnOrigins{}, 1
-				for _, row := range rows {
+				for _, row := range variable.rows {
 					origins.append(a.base(row).wholeRowRefs())
 				}
-				origins.typ = a.parameterTypes[whole]
+				origins.typ = variable.typ
 			} else if a.conflict == "error" {
 				hits++
 			}
 		}
 	}
 	origins = origins.unique()
+	origins.setMethod = false
 	parameter := variableBinding && a.body != nil && a.r.ArgRelations != nil
+	if hits == 1 && len(methodIDs) > 0 {
+		a.callEvidence(methodIDs, []string{name}, parts, loc, false)
+		origins.setMethod = a.nonScalarCall(methodIDs)
+		parts = parts[:len(parts)-1]
+	}
 	if !a.readReference(parts, loc, origins, hits, candidates, parameter) {
 		return binding{unknownWidth: true}, columnOrigins{}
 	}
+	origins.systemOwner = ""
 	// The catalog deparser uses a qualified star for whole-row variables.
 	// Catalog capture already accounts for ordinary field reads.
 	if a.wholeRowParent != "" && star && len(parts) >= 2 && (a.wholeRowScope == nil || a.wholeRowScope == s) {
@@ -376,7 +482,7 @@ func (a *analyzer) directColumn(v any, s *scope) node {
 	if p := child(v, "ParamRef"); p != nil {
 		name := "$" + strconv.Itoa(num(p, "number"))
 		key := variableName{name: name}
-		if len(a.variables[key]) > 0 || a.parameterTypes[key] != "" {
+		if _, bound := a.variables[key]; bound {
 			return node{"fields": []any{node{"String": node{"sval": name}}}, "location": p["location"], "boundVariable": true}
 		}
 		return nil
@@ -388,7 +494,7 @@ func (a *analyzer) directColumn(v any, s *scope) node {
 	}
 	if p := child(ind, "arg", "ParamRef"); p != nil {
 		name := "$" + strconv.Itoa(num(p, "number"))
-		if len(a.variables[variableName{name: name}]) == 0 {
+		if len(a.variables[variableName{name: name}].rows) == 0 {
 			return nil
 		}
 		return node{
@@ -403,13 +509,13 @@ func (a *analyzer) directColumn(v any, s *scope) node {
 		return node{"fields": slices.Concat(items(cr["fields"]), fields), "location": cr["location"], "starOperand": true}
 	}
 	if len(parts) == 2 {
-		rows := a.variables[variableName{label: parts[0], name: parts[1]}]
+		rows := a.variables[variableName{label: parts[0], name: parts[1]}].rows
 		if len(rows) == 0 {
 			return nil
 		}
 		if a.conflict != "use_variable" {
 			for _, b := range s.qualified("", parts[0]) {
-				if _, hits := b.lookup(parts[1]); hits > 0 {
+				if _, hits := b.lookupReference(parts[1]); hits > 0 {
 					return nil
 				}
 			}
@@ -422,9 +528,9 @@ func (a *analyzer) directColumn(v any, s *scope) node {
 	name := parts[0]
 	_, columns := s.unqualified(name)
 	ranges := len(s.qualified("", name))
-	rows, variable := a.variables[variableName{name: name}]
+	bound, variable := a.variables[variableName{name: name}]
 	useVariable := variable && (a.conflict == "use_variable" || (columns == 0 && ranges == 0))
-	if useVariable && len(rows) == 0 {
+	if useVariable && len(bound.rows) == 0 {
 		return nil
 	}
 	if !useVariable && (columns > 0 || ranges == 0 || (variable && a.conflict == "error")) {
@@ -444,7 +550,7 @@ func (a *analyzer) readReference(parts []string, loc int, origins columnOrigins,
 			reason = "ambiguous"
 			candidates = origins.ids
 		}
-		snippet := snippetAt(a.sql, loc+a.delta)
+		snippet := a.snippetAt(loc + a.delta)
 		if snippet == "" {
 			snippet = label
 		}
@@ -462,6 +568,12 @@ func (a *analyzer) readReference(parts []string, loc int, origins columnOrigins,
 	}
 	for _, id := range origins.ids {
 		a.columnEdge("reads", id, loc, columnProof{whole: slices.Contains(origins.whole, id), parameter: parameter}, parts...)
+	}
+	if origins.systemOwner != "" && a.wholeRowParent == "" {
+		edge := a.addEdge("reads", origins.systemOwner, "parsed")
+		if edge != "" && a.body == nil {
+			a.columnEvidence(edge, loc, parts)
+		}
 	}
 	return true
 }
@@ -486,44 +598,109 @@ func (a *analyzer) expr(v any, s *scope) columnOrigins {
 		if ind := child(n, "A_Indirection"); ind != nil {
 			return a.indirectField(ind, s)
 		}
-		if link := child(n, "SubLink"); str(link, "subLinkType") == "EXISTS_SUBLINK" {
-			q := child(link, "subselect", "SelectStmt")
-			out := a.selectStmt(q, s)
-			if simpleExistsTargets(q) {
-				return columnOrigins{}
-			}
-			return out.refs()
+		if cast := child(n, "TypeCast"); cast != nil {
+			return a.castOrigins(cast, s)
 		}
-		if link := child(n, "SubLink"); str(link, "subLinkType") == "EXPR_SUBLINK" {
-			return a.selectStmt(child(link, "subselect", "SelectStmt"), s).scalarRefs()
+		if collate := child(n, "CollateClause"); collate != nil {
+			return a.expr(collate["arg"], s)
+		}
+		if coalesce := child(n, "CoalesceExpr"); coalesce != nil {
+			return a.commonResult(items(coalesce["args"]), s)
+		}
+		if minmax := child(n, "MinMaxExpr"); minmax != nil {
+			return a.commonResult(items(minmax["args"]), s)
+		}
+		if operation := child(n, "A_Expr"); str(operation, "kind") == "AEXPR_NULLIF" {
+			left := a.expr(operation["lexpr"], s)
+			right := a.expr(operation["rexpr"], s)
+			origins := left.merged(right)
+			if a.typeShape(left.typ).Relation != "" {
+				origins.typ = left.typ
+			}
+			return origins
+		}
+		if c := child(n, "CaseExpr"); c != nil {
+			conditions := a.expr(c["arg"], s)
+			results := []any{c["defresult"]}
+			for _, arm := range items(c["args"]) {
+				when := child(arm, "CaseWhen")
+				conditions.append(a.expr(when["expr"], s))
+				results = append(results, when["result"])
+			}
+			origins := a.commonResult(results, s)
+			conditions.append(origins)
+			conditions.typ = origins.typ
+			return conditions.unique()
+		}
+		if array := child(n, "A_ArrayExpr"); array != nil {
+			origins := a.commonResult(items(array["elements"]), s)
+			if a.typeShape(origins.typ).Element == "" {
+				origins.typ = a.s.TypeShapes[origins.typ].Array
+			}
+			return origins
+		}
+		if f := child(n, "FuncCall"); f != nil {
+			return a.functionExpr(f, s)
+		}
+		if link := child(n, "SubLink"); str(link, "subLinkType") == "EXISTS_SUBLINK" {
+			out := a.selectQuery(child(link, "subselect", "SelectStmt"), s, nil, selectLineage{cardinality: true})
+			return out.rowExistence
+		}
+		if link := child(n, "SubLink"); link != nil {
+			q := child(link, "subselect", "SelectStmt")
+			switch str(link, "subLinkType") {
+			case "EXPR_SUBLINK":
+				return a.selectStmt(q, s).scalarRefs()
+			case "ARRAY_SUBLINK":
+				var ordering columnOrigins
+				out := a.selectQuery(q, s, nil, selectLineage{ordering: &ordering})
+				scalar := out.scalarRefs()
+				origins := scalar.merged(ordering)
+				origins.typ = a.s.TypeShapes[scalar.typ].Array
+				return origins
+			}
 		}
 		if q := child(n, "SelectStmt"); q != nil {
 			return a.selectStmt(q, s).refs()
 		}
-		var origins columnOrigins
 		if row := child(n, "RowExpr"); row != nil {
 			// A row constructor expands qualified stars into separate fields.
+			b := binding{rowType: recordOID}
 			for _, arg := range items(row["args"]) {
 				if cr := child(arg, "ColumnRef"); expandsStar(cr["fields"]) {
-					_, fields := a.columnRef(cr, s, false)
-					origins.append(fields)
+					fields, _ := a.columnRef(cr, s, false)
+					b.append(fields)
 				} else {
-					origins.append(a.expr(arg, s))
+					b.columns = append(b.columns, output{columnOrigins: a.expr(arg, s)})
 				}
 			}
-			return origins.unique()
+			for i := range b.columns {
+				b.columns[i].name = "f" + strconv.Itoa(i+1)
+			}
+			return b.wholeRowRefs()
 		}
-		if f := child(n, "FuncCall"); f != nil {
-			a.parsedCall(f, "function")
-			if over := child(f, "over"); over != nil {
-				name := str(over, "name")
-				if name == "" {
-					name = str(over, "refname")
-				}
-				origins.append(s.windows[name])
+		var origins columnOrigins
+		over := child(n, "JsonArrayAgg", "constructor", "over")
+		if over == nil {
+			over = child(n, "JsonObjectAgg", "constructor", "over")
+		}
+		if over != nil {
+			name := str(over, "name")
+			if name == "" {
+				name = str(over, "refname")
+			}
+			origins.append(s.windows[name])
+		}
+		var scratch [8]string
+		keys := scratch[:0]
+		for key, value := range n {
+			switch value.(type) {
+			case map[string]any, []any:
+				keys = append(keys, key)
 			}
 		}
-		for _, key := range slices.Sorted(maps.Keys(n)) {
+		slices.Sort(keys)
+		for _, key := range keys {
 			origins.append(a.expr(n[key], s))
 		}
 		return origins.unique()
@@ -531,38 +708,141 @@ func (a *analyzer) expr(v any, s *scope) columnOrigins {
 	return columnOrigins{}
 }
 
-// Plain projected columns do not determine the row count of a simple SELECT.
-// Still analyze the query so references at their actual source sites survive.
-func simpleExistsTargets(q node) bool {
-	if str(q, "op") != "SETOP_NONE" || q["distinctClause"] != nil || q["groupClause"] != nil ||
-		q["havingClause"] != nil || q["valuesLists"] != nil {
-		return false
-	}
-	for _, target := range items(q["targetList"]) {
-		value := child(target, "ResTarget", "val")
-		if child(value, "ColumnRef") == nil && child(value, "A_Const") == nil {
-			return false
+// Keep a common type when every typed result agrees. PostgreSQL ignores
+// unknown literals during type selection and reduces mixed domains to bases.
+func (a *analyzer) commonResult(values []any, s *scope) columnOrigins {
+	var origins columnOrigins
+	var typ string
+	baseOnly, unresolved := false, false
+	for _, value := range values {
+		result := a.expr(value, s)
+		origins.append(result)
+		if result.typ == "" {
+			literal := child(value, "A_Const")
+			if value == nil || literal["isnull"] == true || literal["sval"] != nil {
+				baseOnly = true
+			} else {
+				unresolved = true
+			}
+		} else if typ == "" {
+			typ = result.typ
+		} else if typ != result.typ {
+			baseOnly = true
+			unresolved = unresolved || a.baseType(typ) != a.baseType(result.typ)
 		}
 	}
-	return true
+	if !unresolved {
+		if baseOnly {
+			typ = a.baseType(typ)
+		}
+		origins.typ = typ
+	}
+	return origins.unique()
 }
 
-func (a *analyzer) jsonTableOutputs(columns any, common columnOrigins, s *scope) binding {
-	var b binding
-	for _, item := range items(columns) {
-		c := child(item, "JsonTableColumn")
-		switch str(c, "coltype") {
-		case "JTC_NESTED":
-			refs := common.merged(a.expr(c["pathspec"], s))
-			b.append(a.jsonTableOutputs(c["columns"], refs, s))
-		case "JTC_FOR_ORDINALITY":
-			b.columns = append(b.columns, output{name: str(c, "name")})
-		default:
-			refs := common.merged(a.expr(c, s))
-			b.columns = append(b.columns, output{name: str(c, "name"), columnOrigins: refs})
+func (a *analyzer) scalarExistsTarget(v any, s *scope) bool {
+	var scratch [3]string
+	scalar := func(item any) bool { return a.scalarExistsTarget(item, s) }
+	if v == nil {
+		return true
+	}
+	if list, ok := v.([]any); ok {
+		return !slices.ContainsFunc(list, func(item any) bool { return !scalar(item) })
+	}
+	for tag, value := range obj(v) {
+		n := obj(value)
+		switch tag {
+		case "A_Const", "ParamRef", "SQLValueFunction", "A_Star", "String", "JsonArrayQueryConstructor":
+			return true
+		case "ColumnRef":
+			parts := collectNames(n["fields"], scratch[:0])
+			return len(parts) < 2 || !a.possibleSetMethod(last(parts)) || !a.resolvedSetMethod(v, s)
+		case "A_Indirection":
+			if !scalar(n["arg"]) || !scalar(n["indirection"]) {
+				return false
+			}
+			return !slices.ContainsFunc(names(n["indirection"]), a.possibleSetMethod) || !a.resolvedSetMethod(v, s)
+		case "A_Indices":
+			return scalar(n["lidx"]) && scalar(n["uidx"])
+		case "TypeCast", "CollateClause", "NullTest", "BooleanTest":
+			return scalar(n["arg"])
+		case "BoolExpr", "CoalesceExpr", "MinMaxExpr", "RowExpr":
+			return scalar(n["args"])
+		case "A_ArrayExpr":
+			return scalar(n["elements"])
+		case "A_Expr":
+			return !a.s.SetReturningOps[last(collectNames(n["name"], scratch[:0]))] && scalar(n["lexpr"]) && scalar(n["rexpr"])
+		case "List":
+			return scalar(n["items"])
+		case "CaseExpr":
+			return scalar(n["arg"]) && scalar(n["args"]) && scalar(n["defresult"])
+		case "CaseWhen":
+			return scalar(n["expr"]) && scalar(n["result"])
+		case "SubLink":
+			return scalar(n["testexpr"])
+		case "FuncCall":
+			return n["over"] != nil || a.aggregateFunction(n) || (a.scalarExistsFunction(n) && scalar(n["args"]))
+		case "NamedArgExpr":
+			return scalar(n["arg"])
+		case "JsonObjectAgg", "JsonArrayAgg":
+			return true
+		case "JsonObjectConstructor", "JsonArrayConstructor":
+			return scalar(n["exprs"])
+		case "JsonValueExpr":
+			return scalar(n["raw_expr"])
+		case "JsonKeyValue":
+			return scalar(n["key"]) && scalar(child(n, "value")["raw_expr"])
+		case "JsonSerializeExpr":
+			return scalar(child(n, "expr")["raw_expr"])
+		case "JsonFuncExpr":
+			return scalar(child(n, "context_item")["raw_expr"]) && scalar(n["pathspec"]) && scalar(n["passing"]) &&
+				scalar(child(n, "on_empty")["expr"]) && scalar(child(n, "on_error")["expr"])
+		case "JsonArgument":
+			return scalar(child(n, "val")["raw_expr"])
 		}
 	}
-	return b
+	return false
+}
+
+func (a *analyzer) possibleSetMethod(name string) bool {
+	return slices.ContainsFunc(a.functions[name], func(id string) bool {
+		return a.routineShapes[id].nonScalar() && acceptsCall(a.signatures[id], []string{""}, false)
+	})
+}
+
+func (a *analyzer) resolvedSetMethod(v any, s *scope) bool {
+	probe := *a
+	probe.lineageOnly = true
+	return probe.expr(v, s).setMethod
+}
+
+func (a *analyzer) nonScalarCall(ids []string) bool {
+	return slices.ContainsFunc(ids, func(id string) bool { return a.routineShapes[id].nonScalar() })
+}
+
+func (a *analyzer) aggregateFunction(f node) bool {
+	if f["over"] != nil {
+		return false
+	}
+	if f["agg_star"] == true || f["agg_distinct"] == true || f["agg_within_group"] == true ||
+		f["agg_filter"] != nil || f["agg_order"] != nil {
+		return true
+	}
+	ids := a.callCandidates(f, "function")
+	return len(ids) != 0 && !slices.ContainsFunc(ids, func(id string) bool { return !a.routineShapes[id].aggregate })
+}
+
+func (a *analyzer) scalarExistsFunction(f node) bool {
+	ids := a.callCandidates(f, "function")
+	if a.nonScalarCall(ids) {
+		return false
+	}
+	if len(ids) != 0 {
+		return true
+	}
+	parts := names(f["funcname"])
+	return (len(parts) == 1 || (len(parts) == 2 && parts[0] == "pg_catalog")) &&
+		a.s.ScalarBuiltinFunctions[last(parts)]
 }
 
 func (a *analyzer) functionOutputs(r node, s *scope) (binding, string) {
@@ -586,6 +866,11 @@ func (a *analyzer) functionOutputs(r node, s *scope) (binding, string) {
 		if i == 0 {
 			defaultName = name
 		}
+		call := child(expr, "FuncCall")
+		series := a.view && a.builtinSeries(call)
+		if a.view && len(refs.ids)+len(refs.whole) > 0 && (series || a.setReturningRange(call)) {
+			b.rowExistence.append(refs)
+		}
 		defs := items(child(definition, "List")["items"])
 		if len(functions) == 1 && len(defs) == 0 {
 			defs = items(r["coldeflist"])
@@ -596,8 +881,6 @@ func (a *analyzer) functionOutputs(r node, s *scope) (binding, string) {
 			}
 			continue
 		}
-		call := child(expr, "FuncCall")
-		series := a.view && a.builtinSeries(call)
 		knownWidth := series || a.scalarRangeFunction(call)
 		if a.view && a.s.SeriesOverloadViews != nil && last(names(call["funcname"])) == "generate_series" {
 			knownWidth = series
@@ -625,6 +908,8 @@ func (a *analyzer) functionOutputs(r node, s *scope) (binding, string) {
 	for len(b.columns) < len(aliases) {
 		b.columns = append(b.columns, output{})
 	}
+	b.rowExistence = b.rowExistence.unique()
+	b.rowCount = b.rowExistence
 	return b, defaultName
 }
 
@@ -639,9 +924,28 @@ func (a *analyzer) builtinSeries(call node) bool {
 		return false
 	}
 	argNames := callArgumentNames(args)
-	return !slices.ContainsFunc(a.s.SeriesOverloadViews[a.r.ID], func(candidate snapshot.SeriesOverload) bool {
+	return !slices.ContainsFunc(a.s.SeriesOverloadViews[a.r.ID], func(candidate snapshot.ViewOverload) bool {
 		return (!qualified || candidate.Schema == "pg_catalog") && acceptsCall(candidate.Parameters, argNames, call["func_variadic"] == true)
 	})
+}
+
+func (a *analyzer) setReturningRange(call node) bool {
+	parts := names(call["funcname"])
+	name := last(parts)
+	qualified := len(parts) == 2 && parts[0] == "pg_catalog"
+	builtinName := len(parts) == 1 || qualified
+	if builtinName && a.s.PinnedSetFunctions[name] {
+		argNames := callArgumentNames(items(call["args"]))
+		return !slices.ContainsFunc(a.s.ScalarRangeShadows[a.r.ID], func(candidate snapshot.ViewOverload) bool {
+			return candidate.Name == name && ((qualified && candidate.Schema == "pg_catalog") || (!qualified && candidate.Visible)) &&
+				acceptsCall(candidate.Parameters, argNames, call["func_variadic"] == true)
+		})
+	}
+	ids := a.callCandidates(call, "function")
+	if len(ids) == 0 {
+		return name == "unnest" && builtinName && a.s.PinnedSetFunctions == nil
+	}
+	return !slices.ContainsFunc(ids, func(id string) bool { return !a.routineShapes[id].nonScalar() })
 }
 
 func (a *analyzer) scalarRangeFunction(call node) bool {
@@ -680,9 +984,11 @@ func (a *analyzer) from(item node, s *scope) binding {
 	switch {
 	case child(item, "RangeTableSample") != nil:
 		sample := child(item, "RangeTableSample")
-		a.expr(sample["args"], s)
-		a.expr(sample["repeatable"], s)
-		return a.from(child(sample, "relation"), s)
+		refs := a.expr([]any{sample["args"], sample["repeatable"]}, s)
+		b := a.from(child(sample, "relation"), s)
+		b.rowExistence = b.rowExistence.merged(refs)
+		b.rowCount = b.rowCount.merged(refs)
+		return b
 	case child(item, "RangeVar") != nil:
 		r := child(item, "RangeVar")
 		alias = child(r, "alias")
@@ -695,6 +1001,7 @@ func (a *analyzer) from(item node, s *scope) binding {
 		transition, transitionAlias := a.r.TransitionRelations[defaultName]
 		if cte != nil {
 			b = cte.get()
+			b.rowType = recordOID
 			generated = cte.generated
 		} else if schema == "" && transitionAlias {
 			a.table("reads", transition)
@@ -702,7 +1009,7 @@ func (a *analyzer) from(item node, s *scope) binding {
 		} else {
 			id := a.sqlRelation(r)
 			a.table("reads", id)
-			b = a.base(id)
+			b = a.relationBinding(id)
 			schema = a.objs[id].Schema
 		}
 	case child(item, "RangeSubselect") != nil:
@@ -714,6 +1021,7 @@ func (a *analyzer) from(item node, s *scope) binding {
 			parent = &scope{parent: s.parent, ctes: s.ctes}
 		}
 		b = a.statement(child(r, "subquery"), parent)
+		b.rowType = recordOID
 	case child(item, "RangeFunction") != nil:
 		r := child(item, "RangeFunction")
 		alias = child(r, "alias")
@@ -722,13 +1030,13 @@ func (a *analyzer) from(item node, s *scope) binding {
 		r := child(item, "JsonTable")
 		alias = child(r, "alias")
 		defaultName = "json_table"
-		common := a.expr([]any{r["context_item"], r["pathspec"], r["passing"], r["on_error"]}, s)
-		b = a.jsonTableOutputs(r["columns"], common, s)
+		b = a.jsonTable(r, s)
 	case child(item, "RangeTableFunc") != nil:
 		r := child(item, "RangeTableFunc")
 		alias = child(r, "alias")
 		defaultName = "xmltable"
 		common := a.expr([]any{r["docexpr"], r["rowexpr"], r["namespaces"]}, s)
+		b.rowExistence, b.rowCount = common, common
 		for _, item := range items(r["columns"]) {
 			c := child(item, "RangeTableFuncCol")
 			col := output{name: str(c, "colname")}
@@ -740,17 +1048,42 @@ func (a *analyzer) from(item node, s *scope) binding {
 	case child(item, "JoinExpr") != nil:
 		j := child(item, "JoinExpr")
 		alias = child(j, "alias")
+		b.rowType = recordOID
 		// The operands share the current query level for lateral references.
 		locals := *s
 		locals.names = slices.Clip(s.names)
 		locals.sources = slices.Clip(s.sources)
 		l := a.from(child(j, "larg"), &locals)
+		leftNames := len(locals.names) - len(s.names)
 		locals.sources = append(locals.sources, l)
 		r := a.from(child(j, "rarg"), &locals)
-		// ON sees only the joined operands and enclosing queries.
+		b.rowCount = l.rowCount.merged(r.rowCount)
+		// ON sees the original operands. Filters above this join may see NULLs
+		// in columns from an operand that did not match.
 		locals.names = locals.names[len(s.names):]
 		locals.sources = []binding{l, r}
-		a.expr(j["quals"], &locals)
+		quals := a.expr(j["quals"], &locals)
+		nullExtend := func(side *binding, names []rangeName) {
+			ids := side.rowExistence.ids
+			*side = side.withNullableColumns(ids)
+			for i := range names {
+				names[i].columns = names[i].columns.withNullableColumns(ids)
+			}
+		}
+		joinType := str(j, "jointype")
+		switch joinType {
+		case "JOIN_LEFT":
+			b.rowExistence = l.rowExistence
+			nullExtend(&r, locals.names[leftNames:])
+		case "JOIN_RIGHT":
+			b.rowExistence = r.rowExistence
+			nullExtend(&l, locals.names[:leftNames])
+		default:
+			b.rowExistence = l.rowExistence.merged(r.rowExistence)
+			if joinType == "JOIN_INNER" || joinType == "" {
+				b.rowExistence.append(columnOrigins{ids: quals.nullable})
+			}
+		}
 		keys := names(j["usingClause"])
 		if j["isNatural"] == true {
 			for _, col := range l.columns {
@@ -767,14 +1100,22 @@ func (a *analyzer) from(item node, s *scope) binding {
 			for _, id := range origins.ids {
 				a.columnEdge("reads", id, -1, columnProof{whole: slices.Contains(origins.whole, id)}, name)
 			}
-			switch str(j, "jointype") {
+			switch joinType {
 			case "JOIN_LEFT":
 				origins = left
 			case "JOIN_RIGHT":
 				origins = right
+			default:
+				if joinType == "JOIN_INNER" || joinType == "" {
+					b.rowExistence.append(columnOrigins{ids: origins.nullable})
+				}
+				if left.typ == right.typ {
+					origins.typ = left.typ
+				}
 			}
 			merged.columns = append(merged.columns, output{name: name, columnOrigins: origins})
 		}
+		b.rowCount = b.rowCount.merged(b.rowExistence)
 		for i := range merged.columns {
 			merged.columns[i].slot = &merged.columns[i]
 		}
@@ -794,6 +1135,7 @@ func (a *analyzer) from(item node, s *scope) binding {
 		if alias == nil {
 			s.names = append(s.names, locals.names...)
 			if usingAlias := str(child(j, "join_using_alias"), "aliasname"); usingAlias != "" {
+				merged.rowType = recordOID
 				s.names = append(s.names, rangeName{name: usingAlias, columns: merged})
 			}
 		}
@@ -828,8 +1170,22 @@ func (a *analyzer) from(item node, s *scope) binding {
 }
 
 func (a *analyzer) outputs(targets any, s *scope) binding {
+	return a.selectOutputs(targets, s, nil)
+}
+
+type targetCardinality struct {
+	origins       columnOrigins
+	expands       bool
+	usesAggregate bool
+}
+
+func (a *analyzer) selectOutputs(targets any, s *scope, cardinality *targetCardinality) binding {
 	var out binding
-	for _, target := range items(targets) {
+	list := items(targets)
+	if len(list) > 1 {
+		out.columns = make([]output, 0, len(list))
+	}
+	for _, target := range list {
 		t := child(target, "ResTarget")
 		value := t["val"]
 		start := len(out.columns)
@@ -842,6 +1198,13 @@ func (a *analyzer) outputs(targets any, s *scope) binding {
 		} else if len(out.columns) == start+1 {
 			out.columns[start].expr = obj(value)
 		}
+		if cardinality != nil && !a.scalarExistsTarget(value, s) {
+			for _, col := range out.columns[start:] {
+				cardinality.origins.append(col.columnOrigins)
+			}
+			cardinality.expands = true
+			cardinality.usesAggregate = cardinality.usesAggregate || a.queryAggregate(value, s)
+		}
 	}
 	return out
 }
@@ -852,7 +1215,9 @@ func (a *analyzer) project(value any, name string, s *scope) binding {
 		if expandsStar(cr["fields"]) {
 			return b
 		}
-		if name == "" {
+		if name == "" && child(value, "ParamRef") != nil {
+			name = "?column?"
+		} else if name == "" {
 			name = last(names(cr["fields"]))
 		}
 		return binding{columns: []output{{name: name, columnOrigins: origins}}}
@@ -1020,7 +1385,8 @@ func expressionName(value any) string {
 		return "xmlserialize"
 	}
 	// Other expression forms may have their own PostgreSQL labels.
-	if child(value, "A_Const") != nil || child(value, "A_Expr") != nil ||
+	if child(value, "A_Const") != nil || child(value, "A_Expr") != nil || child(value, "ParamRef") != nil ||
+		child(value, "SubLink") != nil ||
 		child(value, "NullTest") != nil || child(value, "BooleanTest") != nil || child(value, "BoolExpr") != nil {
 		if fallbackName != "" {
 			return fallbackName
@@ -1084,10 +1450,11 @@ func (a *analyzer) with(n node, s *scope) {
 			markRefs := a.expr(cycle["cycle_mark_value"], s).merged(a.expr(cycle["cycle_mark_default"], s))
 			var b binding
 			if sel := child(query, "SelectStmt"); sel != nil && n["recursive"] == true {
-				b = a.selectWithAnchor(sel, s, func(origins binding) {
+				anchor := &selectAnchor{entry, func(origins binding) {
 					entry.columns = origins.renamed(aliases)
 					entry.generated = cteGeneratedOutputs(entry.columns, search, cycle, markRefs)
-				})
+				}}
+				b = a.selectQuery(sel, s, anchor, selectLineage{})
 			} else {
 				b = a.statement(query, s)
 			}
@@ -1217,19 +1584,21 @@ func (a *analyzer) sameNamedExpressions(b binding, name string, s *scope) bool {
 
 // A standalone name in ORDER BY or DISTINCT ON prefers a select-list name.
 // GROUP BY first checks the local FROM items. Expressions use ordinary scope.
-func (a *analyzer) clauseExpr(v any, s *scope, out binding, group bool) {
+func (a *analyzer) clauseExpr(v any, s *scope, out binding, group bool) columnOrigins {
 	if group {
 		if set := child(v, "GroupingSet"); set != nil {
+			var origins columnOrigins
 			for _, item := range items(set["content"]) {
-				a.clauseExpr(item, s, out, true)
+				origins.append(a.clauseExpr(item, s, out, true))
 			}
-			return
+			return origins
 		}
 		if row := child(v, "RowExpr"); str(row, "row_format") == "COERCE_IMPLICIT_CAST" {
+			var origins columnOrigins
 			for _, item := range items(row["args"]) {
-				a.clauseExpr(item, s, out, true)
+				origins.append(a.clauseExpr(item, s, out, true))
 			}
-			return
+			return origins
 		}
 	}
 	cr := child(v, "ColumnRef")
@@ -1244,32 +1613,53 @@ func (a *analyzer) clauseExpr(v any, s *scope, out binding, group bool) {
 				if hits > 1 && a.sameNamedExpressions(out, name, s) {
 					hits = 1
 				}
-				a.readReference([]string{name}, num(cr, "location"), origins, hits, nil, false)
-				return
+				if a.readReference([]string{name}, num(cr, "location"), origins, hits, nil, false) {
+					return origins
+				}
+				return columnOrigins{}
 			}
 		}
 	}
-	a.expr(v, s)
+	if ordinal := child(v, "A_Const", "ival"); ordinal != nil {
+		if position := num(ordinal, "ival"); !out.unknownWidth && position > 0 && position <= len(out.columns) {
+			return out.columns[position-1].columnOrigins
+		}
+	}
+	return a.expr(v, s)
 }
 
 func (a *analyzer) selectStmt(n node, parent *scope) binding {
-	return a.selectWithAnchor(n, parent, nil)
+	return a.selectQuery(n, parent, nil, selectLineage{})
 }
 
-func (a *analyzer) selectWithAnchor(n node, parent *scope, bindSelf func(binding)) binding {
+type selectAnchor struct {
+	cte  *cteBinding
+	bind func(binding)
+}
+
+type selectLineage struct {
+	ordering    *columnOrigins
+	cardinality bool
+}
+
+func (a *analyzer) selectQuery(n node, parent *scope, anchor *selectAnchor, lineage selectLineage) binding {
 	s := newScope(parent)
 	a.with(child(n, "withClause"), s)
 	var out binding
+	var existence, count columnOrigins
+	var fixedGroupCount bool
+	lineage.cardinality = lineage.cardinality || a.view
 	if op := str(n, "op"); op != "" && op != "SETOP_NONE" {
-		out = a.selectStmt(child(n, "larg"), s)
-		if bindSelf != nil {
-			bindSelf(out)
+		operands := selectLineage{cardinality: lineage.cardinality}
+		out = a.selectQuery(child(n, "larg"), s, nil, operands)
+		if anchor != nil {
+			anchor.bind(out)
 			if op == "SETOP_UNION" && !out.unknownWidth {
 				probe := *a
 				probe.lineageOnly = true
 				for {
 					right := probe.selectStmt(child(n, "rarg"), s)
-					if right.unknownWidth || len(out.columns) != len(right.columns) {
+					if !anchor.cte.selfReferenced || right.unknownWidth || len(out.columns) != len(right.columns) {
 						break
 					}
 					// Only add origins. Each slot can gain each input column once.
@@ -1277,22 +1667,38 @@ func (a *analyzer) selectWithAnchor(n node, parent *scope, bindSelf func(binding
 					for i, col := range right.columns {
 						before := out.columns[i].columnOrigins
 						after := before.merged(col.columnOrigins)
+						after.typ = before.typ
 						out.columns[i].columnOrigins = after
-						changed = changed || len(after.ids) > len(before.ids) || len(after.whole) > len(before.whole)
+						changed = changed || len(after.ids) > len(before.ids) || len(after.whole) > len(before.whole) || len(after.nullable) > len(before.nullable)
 					}
 					if !changed {
 						break
 					}
-					bindSelf(out)
+					anchor.bind(out)
 				}
 			}
 		}
-		right := a.selectStmt(child(n, "rarg"), s)
-		out.mergeRow(right, op != "SETOP_EXCEPT")
+		right := a.selectQuery(child(n, "rarg"), s, nil, operands)
+		existence = out.rowExistence.merged(right.rowExistence)
+		count = out.rowCount.merged(right.rowCount)
+		if lineage.cardinality && (op != "SETOP_UNION" || n["all"] != true) {
+			values := out.refs().merged(right.refs())
+			if op != "SETOP_UNION" {
+				existence.append(values)
+				if op == "SETOP_EXCEPT" && n["all"] == true {
+					existence.append(count)
+				}
+			} else {
+				count.append(values)
+			}
+		}
+		out.mergeRow(right, op != "SETOP_EXCEPT", anchor != nil && anchor.cte.selfReferenced)
 	} else {
 		for _, f := range items(n["fromClause"]) {
 			b := a.from(obj(f), s)
 			s.sources = append(s.sources, b)
+			existence.append(b.rowExistence)
+			count.append(b.rowCount)
 		}
 		if windows := items(n["windowClause"]); len(windows) > 0 {
 			s.windows = make(map[string]columnOrigins, len(windows))
@@ -1303,29 +1709,81 @@ func (a *analyzer) selectWithAnchor(n node, parent *scope, bindSelf func(binding
 				s.windows[str(w, "name")] = inherited.merged(a.expr(w, s))
 			}
 		}
-		out = a.outputs(n["targetList"], s)
+		distinct := items(n["distinctClause"])
+		var targetCount *targetCardinality
+		if lineage.cardinality {
+			targetCount = &targetCardinality{}
+		}
+		out = a.selectOutputs(n["targetList"], s, targetCount)
 		for i, row := range items(n["valuesLists"]) {
 			values := a.valuesRow(child(row, "List")["items"], s)
 			if i == 0 {
 				out = values
 				continue
 			}
-			out.mergeRow(values, true)
+			out.mergeRow(values, true, false)
+		}
+		where := a.expr(n["whereClause"], s)
+		having := a.expr(n["havingClause"], s)
+		if lineage.cardinality {
+			existence.append(columnOrigins{ids: where.nullable})
+			inputCount := count.merged(existence)
+			singleGroup := len(items(n["groupClause"])) == 0 && (n["havingClause"] != nil ||
+				a.queryAggregate([]any{n["targetList"], n["sortClause"], n["distinctClause"], n["windowClause"]}, s))
+			if singleGroup {
+				existence, count = columnOrigins{}, columnOrigins{}
+			}
+			fixedGroupCount = singleGroup && !targetCount.expands
+			existence.append(targetCount.origins)
+			existence.append(columnOrigins{ids: having.nullable})
+			existence.append(having)
+			// Aggregate predicates and set-returning targets can observe row
+			// multiplicity even when the query produces a single group.
+			if targetCount.usesAggregate || a.queryAggregate(n["havingClause"], s) || !a.scalarExistsTarget(n["havingClause"], s) {
+				existence.append(inputCount)
+			}
+		}
+		if lineage.cardinality && !fixedGroupCount && len(distinct) == 1 && len(obj(distinct[0])) == 0 {
+			count.append(out.refs())
 		}
 		for _, item := range items(n["groupClause"]) {
-			a.clauseExpr(item, s, out, true)
-		}
-		for _, key := range []string{"whereClause", "havingClause"} {
-			a.expr(n[key], s)
+			origins := a.clauseExpr(item, s, out, true)
+			if lineage.cardinality {
+				count.append(origins)
+				if n["havingClause"] != nil {
+					existence.append(origins)
+				}
+			}
 		}
 	}
-	a.expr(n["limitOffset"], s)
-	a.expr(n["limitCount"], s)
+	for _, key := range []string{"limitOffset", "limitCount"} {
+		origins := a.expr(n[key], s)
+		if lineage.cardinality {
+			existence.append(origins)
+		}
+	}
 	for _, item := range items(n["sortClause"]) {
-		a.clauseExpr(child(item, "SortBy")["node"], s, out, false)
+		origins := a.clauseExpr(child(item, "SortBy")["node"], s, out, false)
+		if lineage.ordering != nil {
+			lineage.ordering.append(origins)
+		}
+		if lineage.cardinality && !fixedGroupCount && str(n, "limitOption") == "LIMIT_OPTION_WITH_TIES" {
+			count.append(origins)
+		}
 	}
 	for _, item := range items(n["distinctClause"]) {
-		a.clauseExpr(item, s, out, false)
+		origins := a.clauseExpr(item, s, out, false)
+		if lineage.cardinality && !fixedGroupCount {
+			count.append(origins)
+		}
+	}
+	out.rowCount = count.merged(existence)
+	out.rowExistence = existence.unique()
+	if offset := n["limitOffset"]; offset != nil {
+		literal := child(offset, "A_Const")
+		if literal["isnull"] != true && (child(literal, "ival") == nil || num(child(literal, "ival"), "ival") != 0) {
+			out.rowExistence = out.rowCount
+		}
 	}
 	return out
 }

@@ -9,31 +9,35 @@ import (
 
 func (a *analyzer) namedConflictKeys(rel, name string) {
 	for _, e := range a.s.Relationships {
-		if e.Kind != "constrains" {
+		if e.Kind != "constrains" && e.Kind != "reads" {
 			continue
 		}
 		k := a.objs[e.Source]
-		if k.ParentID == rel && k.Name == name && (strings.HasPrefix(k.Detail, "PRIMARY KEY ") || strings.HasPrefix(k.Detail, "UNIQUE ")) {
+		if k.Kind != "constraint" || k.ParentID != rel || k.Name != name {
+			continue
+		}
+		if strings.HasPrefix(k.Detail, "EXCLUDE ") ||
+			e.Kind == "constrains" && (strings.HasPrefix(k.Detail, "PRIMARY KEY ") || strings.HasPrefix(k.Detail, "UNIQUE ")) {
 			a.column("reads", e.Target, -1)
 		}
 	}
 }
 
-func (a *analyzer) targets(list any, rel, kind string) {
+func (a *analyzer) targets(list any, rel, kind string, target binding) {
 	a.table(kind, rel)
 	for _, v := range items(list) {
 		t := child(v, "ResTarget")
 		name := str(t, "name")
-		ids, _ := a.base(rel).lookup(name)
+		ids, _ := target.lookup(name)
 		for _, id := range ids {
 			a.column(kind, id, num(t, "location"), name)
 		}
 	}
 }
 
-func (a *analyzer) insertTargets(list any, rel string, source binding) {
+func (a *analyzer) insertTargets(list any, rel string, target, source binding) {
 	if len(items(list)) > 0 {
-		a.targets(list, rel, "inserts")
+		a.targets(list, rel, "inserts", target)
 		return
 	}
 	columns := a.cols[rel]
@@ -60,7 +64,10 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 		rv := child(n, "relation")
 		rel := a.sqlRelation(rv)
 		a.with(child(n, "withClause"), s)
-		target := a.base(rel)
+		target := a.relationBinding(rel)
+		if target.systemCols {
+			target.systemOwner = rel
+		}
 		name := str(child(rv, "alias"), "aliasname")
 		var schema string
 		if name == "" {
@@ -76,7 +83,7 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 		switch tag {
 		case "InsertStmt":
 			source := a.statement(child(n, "selectStmt"), s)
-			a.insertTargets(n["cols"], rel, source)
+			a.insertTargets(n["cols"], rel, target, source)
 			a.expr(n["cols"], s)
 			bindTarget()
 			if conflict := child(n, "onConflictClause"); conflict != nil {
@@ -97,14 +104,17 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 					}
 				}
 				if len(items(conflict["targetList"])) > 0 {
-					a.targets(conflict["targetList"], rel, "updates")
+					a.targets(conflict["targetList"], rel, "updates", target)
 				}
 				cs := newScope(s)
-				cs.names = append(cs.names, rangeName{name: "excluded", columns: target})
+				excluded := target
+				excluded.systemCols = false
+				excluded.systemOwner = ""
+				cs.names = append(cs.names, rangeName{name: "excluded", columns: excluded})
 				a.expr(conflict["infer"], s)
 				if str(conflict, "action") == "ONCONFLICT_SELECT" {
 					a.table("reads", rel)
-					cs.sources = []binding{target, target}
+					cs.sources = []binding{target, excluded}
 				}
 				a.expr(conflict["targetList"], cs)
 				a.expr(conflict["whereClause"], cs)
@@ -118,7 +128,7 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 			}
 			switch tag {
 			case "UpdateStmt":
-				a.targets(n["targetList"], rel, "updates")
+				a.targets(n["targetList"], rel, "updates", target)
 				a.expr(n["targetList"], s)
 			case "DeleteStmt":
 				a.table("deletes", rel)
@@ -138,15 +148,15 @@ func (a *analyzer) statement(stmt node, parent *scope) binding {
 					switch str(w, "commandType") {
 					case "CMD_INSERT":
 						if len(items(w["targetList"])) > 0 {
-							a.targets(w["targetList"], rel, "inserts")
+							a.targets(w["targetList"], rel, "inserts", target)
 							break
 						}
 						a.expr(w["condition"], &arm)
 						values := a.valuesRow(w["values"], &arm)
-						a.insertTargets(nil, rel, values)
+						a.insertTargets(nil, rel, target, values)
 						continue
 					case "CMD_UPDATE":
-						a.targets(w["targetList"], rel, "updates")
+						a.targets(w["targetList"], rel, "updates", target)
 					case "CMD_DELETE":
 						a.table("deletes", rel)
 					}

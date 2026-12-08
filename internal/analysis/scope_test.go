@@ -27,6 +27,91 @@ func scopeCatalog() *snapshot.Snapshot {
 	return s
 }
 
+func TestExprFallbackPreservesChildOrder(t *testing.T) {
+	a := analyzer{catalog: index(scopeCatalog(), nil), lineageOnly: true}
+	s := &scope{sources: []binding{a.base("orders")}}
+	ref := func(name string) node {
+		return node{"ColumnRef": node{"fields": []any{node{"String": node{"sval": name}}}}}
+	}
+	// Mix arrays, nested nodes and scalar metadata, with more than eight child keys.
+	expr := node{"location": 1.0, "flag": true, "label": "ignored", "nothing": nil,
+		"a": []any{ref("total"), ref("id")},
+		"z": node{"nested": ref("customer_id")},
+	}
+	for i := range 8 {
+		expr[fmt.Sprintf("b%d", i)] = ref("id")
+	}
+	want := []string{"orders.total", "orders.id", "orders.customer_id"}
+	if got := a.expr(expr, s).ids; !slices.Equal(got, want) {
+		t.Fatalf("origins = %v, want %v", got, want)
+	}
+}
+
+func TestExprFallbackScalarMetadataAllocations(t *testing.T) {
+	a := analyzer{}
+	expr := node{"location": 1.0, "flag": true, "label": "ignored", "nothing": nil}
+	if allocs := testing.AllocsPerRun(100, func() { a.expr(expr, nil) }); allocs != 0 {
+		t.Fatalf("scalar-only fallback used %g allocations, want 0", allocs)
+	}
+}
+
+func TestBaseColumnOriginsAreIsolated(t *testing.T) {
+	s := scopeCatalog()
+	s.ColumnTypes = map[string]string{"orders.id": "23", "orders.total": "1700"}
+	a := analyzer{catalog: index(s, nil)}
+	first, second := a.base("orders"), a.base("orders")
+	if !first.baseRow || first.unknownWidth || len(first.columns) != 4 {
+		t.Fatalf("unexpected orders binding: %+v", first)
+	}
+	id, total := first.columns[0], first.columns[1]
+	if id.name != "id" || id.typ != "23" || total.name != "total" || total.typ != "1700" {
+		t.Fatalf("unexpected first two columns: %+v, %+v", id, total)
+	}
+	id.columnOrigins.append(columnOrigins{ids: []string{"computed"}})
+	if !slices.Equal(id.ids, []string{"orders.id", "computed"}) || !slices.Equal(total.ids, []string{"orders.total"}) {
+		t.Fatalf("append left id origins %v and total origins %v", id.ids, total.ids)
+	}
+	first.columns[0].ids[0] = "changed"
+	if got := second.columns[0].ids; !slices.Equal(got, []string{"orders.id"}) {
+		t.Fatalf("second binding origin changed to %v", got)
+	}
+	if b := a.base(""); !b.unknownWidth || b.baseRow || b.columns != nil {
+		t.Fatalf("unexpected unresolved binding: %+v", b)
+	}
+	if b := a.base("no_columns"); b.unknownWidth || !b.baseRow || b.columns != nil {
+		t.Fatalf("unexpected empty base binding: %+v", b)
+	}
+}
+
+func TestColumnOriginsReuseSingletonStorage(t *testing.T) {
+	ids, whole, nullable := []string{"id", "spare"}, []string{"whole", "spare"}, []string{"nullable", "spare"}
+	source := columnOrigins{ids: ids[:1], whole: whole[:1], nullable: nullable[:1], systemOwner: "owner"}
+	record := &binding{}
+	var got columnOrigins
+	allocations := testing.AllocsPerRun(100, func() {
+		got = columnOrigins{typ: "23", record: record, systemOwner: "previous", setMethod: true}
+		got.append(source)
+		got = got.unique()
+	})
+	if allocations != 0 {
+		t.Fatalf("appending and deduplicating singleton origins used %g allocations, want 0", allocations)
+	}
+	if got.typ != "" || got.record != nil || got.systemOwner != "owner" || !got.setMethod {
+		t.Fatalf("unexpected metadata after append: %+v", got)
+	}
+	got.append(columnOrigins{ids: []string{"next", "id", ""}, whole: []string{"next"}, nullable: []string{"next"}})
+	got = got.unique()
+	if !slices.Equal(got.ids, []string{"id", "next"}) || !slices.Equal(got.whole, []string{"whole", "next"}) || !slices.Equal(got.nullable, []string{"nullable", "next"}) {
+		t.Fatalf("unexpected origins after a second append: %+v", got)
+	}
+	if ids[1] != "spare" || whole[1] != "spare" || nullable[1] != "spare" {
+		t.Fatal("append overwrote source storage")
+	}
+	if empty := (columnOrigins{ids: []string{""}}).unique(); empty.ids != nil {
+		t.Fatalf("empty ID survived deduplication: %q", empty.ids)
+	}
+}
+
 func TestSQLScopesAndWrites(t *testing.T) {
 	cases := []struct {
 		name, sql string

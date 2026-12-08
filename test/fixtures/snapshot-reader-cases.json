@@ -3,6 +3,13 @@
   { "path": "database", "value": null },
   { "path": "database", "rename": "DATABASE" },
   { "path": "database", "value": "", "valid": true },
+  { "path": "databaseIdentity", "value": null },
+  { "path": "databaseIdentity", "value": "" },
+  {
+    "path": "databaseIdentity",
+    "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "valid": true
+  },
   { "path": "capturedAt", "value": "2026-02-28" },
   { "path": "capturedAt", "value": "2026-02-28T10:15:30" },
   { "path": "capturedAt", "value": "2026-02-30T10:15:30Z" },
