@@ -1,0 +1,25 @@
+[package]
+name = "postgres-viz-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+caseless = "=0.2.2"
+ctrlc = { version = "3.4", features = ["termination"] }
+httparse = "1.10"
+form_urlencoded = "1.2"
+native-tls = { version = "0.2", features = ["alpn"] }
+postgres = "0.19.15"
+postgres-native-tls = "0.5"
+pg_query = "=6.1.1"
+regex = "1"
+unicode-general-category = "=0.6.0"
+same-file = "1"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+sqlparser = "0.64"
+tempfile = "3.27"
+whoami = "2.1.3"
+
+[profile.release]
+strip = true

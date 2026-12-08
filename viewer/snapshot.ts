@@ -60,6 +60,7 @@ export interface Snapshot {
   version: 1;
   capturedAt: string;
   database: string;
+  databaseIdentity?: string;
   schemas: { include: string[] | null; exclude: string[] };
   objects: SnapshotObject[];
   columns: SnapshotColumn[];
@@ -166,6 +167,8 @@ export function readSnapshot(value: unknown): Snapshot {
   check(typeof root.version === "number", "version must be a number");
   check(root.version === 1, "unsupported version " + root.version + " (supported: 1)");
   string(root, "database");
+  if (root.databaseIdentity !== undefined)
+    check(/^[0-9a-f]{64}$/.test(string(root, "databaseIdentity")), "invalid databaseIdentity");
   check(validCaptureTimestamp(string(root, "capturedAt")), "invalid capturedAt");
   const schemas = record(root.schemas, "schemas");
   if (schemas.include !== null) strings(schemas.include, "schemas.include");
