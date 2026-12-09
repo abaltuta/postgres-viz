@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -38,23 +38,52 @@ fn sql_json(sql: &str) -> Option<Value> {
 }
 
 pub(crate) fn worker() -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let (mode, sql): (Value, String) = serde_json::from_str(&line?)?;
-        let tree = parse_request(&mode, &sql);
-        serde_json::to_writer(&mut output, &tree)?;
+    let mut input = io::stdin().lock();
+    let mut output = BufWriter::new(io::stdout().lock());
+    let mut line = String::new();
+    while input.read_line(&mut line)? != 0 {
+        let (mode, sql): (Value, String) = serde_json::from_str(&line)?;
+        match request_mode(&mode) {
+            Some((mode, _)) if *mode == "scan" => {
+                serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
+            }
+            Some((mode, version)) => {
+                serde_json::to_writer(&mut output, &parse_request(mode, &sql, version))?;
+            }
+            None => output.write_all(b"null")?,
+        }
         output.write_all(b"\n")?;
         output.flush()?;
+        line.clear();
     }
     Ok(())
 }
 
-fn parse_request(mode: &Value, sql: &str) -> Option<Value> {
-    let (mode, version) = if let Some(spec) = mode.as_array() {
-        (spec.first()?, spec.get(1)?.as_i64()? as i32)
+fn request_mode(mode: &Value) -> Option<(&Value, i32)> {
+    if let Some(spec) = mode.as_array() {
+        Some((spec.first()?, spec.get(1)?.as_i64()? as i32))
     } else {
-        (mode, 0)
-    };
+        Some((mode, 0))
+    }
+}
+
+fn scan_tokens(sql: &str) -> Option<Vec<[i32; 2]>> {
+    let scan = pg_query::scan(sql).ok()?;
+    Some(
+        scan.tokens
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t.token(),
+                    pg_query::protobuf::Token::SqlComment | pg_query::protobuf::Token::CComment
+                )
+            })
+            .map(|t| [t.start, t.end])
+            .collect(),
+    )
+}
+
+fn parse_request(mode: &Value, sql: &str, version: i32) -> Option<Value> {
     let parse_sql = || sql_json(sql).or_else(|| modern::sql(sql, version));
     let parse_pl = || {
         pg_query::parse_plpgsql(sql).or_else(|err| match err {
@@ -75,21 +104,6 @@ fn parse_request(mode: &Value, sql: &str) -> Option<Value> {
             Ok(tree) => serde_json::json!({"tree":tree}),
             Err(pg_query::Error::Parse(error)) => serde_json::json!({"error":error}),
             Err(_) => return None,
-        })
-    } else if *mode == "scan" {
-        pg_query::scan(sql).ok().map(|scan| {
-            let tokens: Vec<_> = scan
-                .tokens
-                .iter()
-                .filter(|t| {
-                    !matches!(
-                        t.token(),
-                        pg_query::protobuf::Token::SqlComment | pg_query::protobuf::Token::CComment
-                    )
-                })
-                .map(|t| [t.start, t.end])
-                .collect();
-            serde_json::json!(tokens)
         })
     } else {
         parse_sql()
@@ -112,7 +126,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .spawn()
             .ok()?;
-        let mut input = child.stdin.take()?;
+        let mut input = BufWriter::new(child.stdin.take()?);
         let mut output = BufReader::new(child.stdout.take()?);
         let (request, requests) = mpsc::sync_channel::<(Value, String)>(1);
         let (replies, response) = mpsc::channel();
@@ -122,6 +136,7 @@ impl Worker {
                 line.clear();
                 if serde_json::to_writer(&mut input, &req).is_err()
                     || input.write_all(b"\n").is_err()
+                    || input.flush().is_err()
                     || output.read_until(b'\n', &mut line).unwrap_or(0) == 0
                 {
                     break;
@@ -174,10 +189,10 @@ impl Parser {
         }
     }
     fn exchange(&mut self, mode: Value, sql: &str) -> Option<Value> {
-        let mode = serde_json::json!([mode, self.version]);
         if cfg!(test) {
-            return parse_request(&mode, sql);
+            return parse_request(&mode, sql, self.version);
         }
+        let mode = serde_json::json!([mode, self.version]);
         if self.worker.as_ref().is_none_or(|w| w.count >= 500) {
             self.worker = Worker::start();
         }
@@ -211,6 +226,12 @@ impl Parser {
         }
     }
     pub(crate) fn scan(&mut self, sql: &str) -> Option<Vec<[usize; 2]>> {
+        if cfg!(test) {
+            return scan_tokens(sql)?
+                .into_iter()
+                .map(|[start, end]| Some([start.try_into().ok()?, end.try_into().ok()?]))
+                .collect();
+        }
         serde_json::from_value(self.exchange("scan".into(), sql)?).ok()
     }
 }
