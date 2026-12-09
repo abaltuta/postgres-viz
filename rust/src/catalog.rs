@@ -255,6 +255,11 @@ impl Rows {
             "catalog_overload" => "catalog_overload",
             "call_type" => "call_type",
             "explicit_cast" => "explicit_cast",
+            "type_shape" => "type_shape",
+            "inherited_row_type" => "inherited_row_type",
+            "implicit_row_cast" => "implicit_row_cast",
+            "pinned_set_function" => "pinned_set_function",
+            "scalar_builtin_function" => "scalar_builtin_function",
             _ => {
                 let value =
                     serde_json::from_str(data).map_err(|_| "invalid PostgreSQL catalog JSON")?;

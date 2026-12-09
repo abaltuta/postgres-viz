@@ -124,27 +124,20 @@ impl<'a> Catalog<'a> {
             implicit: HashSet::new(),
             has_overloads: c.has_inventory("catalog_overload"),
         };
-        for (kind, r) in &c.metadata {
-            match kind.as_str() {
-                "type_shape" => {
-                    result.shapes.insert(field(r, "oid"), r);
-                    if let Some(rel) = r["relation"].as_str() {
-                        result.relation_types.insert(rel, field(r, "oid"));
-                    }
-                }
-                "inherited_row_type" => {
-                    result
-                        .ancestors
-                        .insert((field(r, "child"), field(r, "parent")));
-                }
-                "implicit_row_cast" => {
-                    result
-                        .implicit
-                        .insert((field(r, "source"), field(r, "target")));
-                }
-                _ => (),
+        for r in c.inventory("type_shape") {
+            result.shapes.insert(field(r, "oid"), r);
+            if let Some(rel) = r["relation"].as_str() {
+                result.relation_types.insert(rel, field(r, "oid"));
             }
         }
+        result.ancestors.extend(
+            c.inventory("inherited_row_type")
+                .map(|r| (field(r, "child"), field(r, "parent"))),
+        );
+        result.implicit.extend(
+            c.inventory("implicit_row_cast")
+                .map(|r| (field(r, "source"), field(r, "target"))),
+        );
         result
     }
 

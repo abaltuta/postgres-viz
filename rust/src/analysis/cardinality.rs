@@ -136,9 +136,8 @@ fn pinned_set(a: &Resolver, call: &Value) -> bool {
     };
     if !a
         .capture
-        .metadata
-        .iter()
-        .any(|(kind, row)| kind == "pinned_set_function" && row == name)
+        .inventory("pinned_set_function")
+        .any(|row| row == name)
     {
         return false;
     }
@@ -226,9 +225,8 @@ fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
             return FunctionShape::Aggregate;
         }
         if a.capture
-            .metadata
-            .iter()
-            .any(|(kind, row)| kind == "scalar_builtin_function" && row == *name)
+            .inventory("scalar_builtin_function")
+            .any(|row| row == *name)
         {
             return FunctionShape::Scalar;
         }

@@ -165,6 +165,10 @@ routine_links(caller,callee,kind) AS (
 permitted AS (
   SELECT p.oid,n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prokind IN ('f','p')
    AND NOT(n.nspname=ANY($2::text[]))
+   -- The recursive arm and ordinary dependency seeds exclude these schemas.
+   -- Explicit schema scans and exported trigger attachments can still need them.
+   AND (n.nspname NOT IN ('pg_catalog','information_schema') OR n.nspname=ANY($1::text[])
+        OR p.oid IN (SELECT tgfoid FROM trg))
    AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_proc'::regclass AND x.objid=p.oid AND x.deptype='e')
 ),
 routine_ids(oid) AS (

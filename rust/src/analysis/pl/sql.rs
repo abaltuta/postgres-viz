@@ -258,11 +258,10 @@ impl State<'_> {
                     {
                         return None;
                     }
-                    if let Some((_, shape)) = self
+                    if let Some(shape) = self
                         .capture
-                        .metadata
-                        .iter()
-                        .find(|(k, v)| k == "type_shape" && v["relation"] == row)
+                        .inventory("type_shape")
+                        .find(|v| v["relation"] == row)
                     {
                         types.push(shape["oid"].as_str()?.to_owned());
                     }

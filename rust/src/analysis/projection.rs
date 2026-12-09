@@ -4,8 +4,9 @@ use sqlparser::ast::{
     TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Location;
+use sqlparser::tokenizer::{Location, Token};
 use std::borrow::Cow;
 use std::fmt::Write;
 
@@ -69,6 +70,69 @@ fn normalizes_and_truncates_source_lines_by_character() {
     assert_eq!(snippet(&text), expected);
     let canonical = format!("   {} β   ", "é".repeat(240));
     assert_eq!(snippet(&canonical), "é".repeat(240));
+}
+
+#[test]
+fn repeated_numbered_tables_rebind_through_catalog() {
+    let input = Capture {
+        deferred: Default::default(),
+        version: 160000,
+        metadata: vec![],
+        snapshot: json!({
+            "objects":[
+                {"id":"a","schema":"s","name":"tbl_9","kind":"table"},
+                {"id":"b","schema":"s","name":"tbl_10","kind":"table"},
+                {"id":"x","schema":"s","name":"view_x","kind":"view"},
+                {"id":"y","schema":"s","name":"view_y","kind":"view"}
+            ],
+            "columns":[
+                {"id":"a1","objectId":"a","name":"id","position":1},
+                {"id":"b1","objectId":"b","name":"id","position":1},
+                {"id":"x1","objectId":"x","name":"label","position":1},
+                {"id":"y1","objectId":"y","name":"label","position":1}
+            ],
+            "relationships":[
+                {"id":"selects|x|a1","source":"x","target":"a1","kind":"selects","provenance":"catalog"},
+                {"id":"selects|y|b1","source":"y","target":"b1","kind":"selects","provenance":"catalog"}
+            ],
+            "definitions":[
+                {"ownerId":"x","sql":"SELECT '🐘' = id AS label FROM s.tbl_9;"},
+                {"ownerId":"y","sql":"SELECT '🐘' = id AS label FROM s.tbl_10;"}
+            ]
+        }),
+    };
+    let sql = |index: usize| {
+        input.snapshot["definitions"][index]["sql"]
+            .as_str()
+            .unwrap()
+    };
+    let mut parser = ViewParser::default();
+    assert_eq!(parser.parse(sql(0)).unwrap().1, None);
+    assert_eq!(parser.parse(sql(1)).unwrap().1, Some("tbl_10"));
+    let (rels, proofs) = analyze(&input).unwrap();
+    assert_eq!(rels[0]["id"], "selects|x1|a1");
+    assert_eq!(rels[1]["id"], "selects|y1|b1");
+    assert_eq!(proofs[0]["start"], 14);
+    assert_eq!(proofs[1]["start"], 14);
+    assert_eq!(proofs[1]["relationshipId"], "selects|y|b1");
+    assert_eq!(proofs[1]["snippet"], sql(1));
+}
+
+#[test]
+fn table_like_text_outside_final_table_token_is_not_reused() {
+    let mut parser = ViewParser::default();
+    for sql in [
+        "SELECT id FROM s.tbl_1 -- tbl_1;",
+        "SELECT id FROM s.tbl_1 -- tbl_2;",
+        "SELECT id FROM s.tbl_1 t_1;",
+        "SELECT id FROM s.tbl_1 t_2;",
+        "SELECT id FROM s.\"tbl_1\";",
+        "SELECT id FROM s.\"tbl_2\";",
+        "SELECT id FROM s.tbl_1 CROSS JOIN s.tbl_3;",
+        "SELECT id FROM s.tbl_1 CROSS JOIN s.tbl_4;",
+    ] {
+        assert_eq!(parser.parse(sql).unwrap().1, None);
+    }
 }
 
 struct Catalog<'a> {
@@ -173,6 +237,7 @@ struct Source<'a> {
 struct Line<'a> {
     sql: &'a str,
     offset: usize,
+    ascii: bool,
     snippet: Option<Cow<'a, str>>,
 }
 
@@ -212,10 +277,16 @@ impl<'a> Source<'a> {
             .split('\n')
             .map(|line| {
                 let start = offset;
-                offset += line.encode_utf16().count() + 1;
+                let ascii = line.is_ascii();
+                offset += if ascii {
+                    line.len()
+                } else {
+                    line.encode_utf16().count()
+                } + 1;
                 Line {
                     sql: line,
                     offset: start,
+                    ascii,
                     snippet: None,
                 }
             })
@@ -227,6 +298,9 @@ impl<'a> Source<'a> {
             .lines
             .get(usize::try_from(loc.line).ok()?.checked_sub(1)?)?;
         let col = usize::try_from(loc.column).ok()?.checked_sub(1)?;
+        if line.ascii {
+            return Some(line.offset + col.min(line.sql.len()));
+        }
         Some(
             line.offset
                 + line
@@ -252,7 +326,11 @@ struct Binding<'a> {
     name: &'a str,
 }
 
-fn bind<'a: 'b, 'b>(c: &mut Catalog<'a>, from: &'b TableFactor) -> Option<Binding<'b>> {
+fn bind<'a: 'b, 'b>(
+    c: &mut Catalog<'a>,
+    from: &'b TableFactor,
+    table_name: Option<&str>,
+) -> Option<Binding<'b>> {
     let TableFactor::Table {
         name,
         alias,
@@ -267,7 +345,7 @@ fn bind<'a: 'b, 'b>(c: &mut Catalog<'a>, from: &'b TableFactor) -> Option<Bindin
     let rel = match name.0.as_slice() {
         [schema, table] => *c.relations.get(&(
             schema.as_ident()?.value.as_str(),
-            table.as_ident()?.value.as_str(),
+            table_name.unwrap_or(table.as_ident()?.value.as_str()),
         ))?,
         [table] => *c.visible.get(table.as_ident()?.value.as_str())?,
         _ => return None,
@@ -362,20 +440,85 @@ fn select_id(source: &str, target: &str) -> String {
     id
 }
 
-fn view(
+#[derive(Default)]
+struct ViewParser<'a> {
+    ast: Vec<Statement>,
+    table_prefix: Option<(&'a str, usize)>,
+}
+
+fn numbered_table(sql: &str) -> Option<(&str, &str)> {
+    let body = sql.strip_suffix(';')?;
+    let prefix = body.trim_end_matches(|c: char| c.is_ascii_digit());
+    (prefix.ends_with('_') && prefix != body).then_some((prefix, body))
+}
+
+fn numbered_table_prefix<'a>(sql: &'a str, ast: &[Statement]) -> Option<(&'a str, usize)> {
+    let (prefix, body) = numbered_table(sql)?;
+    let [Statement::Query(q)] = ast else {
+        return None;
+    };
+    let SetExpr::Select(select) = q.body.as_ref() else {
+        return None;
+    };
+    let [from] = select.from.as_slice() else {
+        return None;
+    };
+    let TableFactor::Table {
+        name, alias: None, ..
+    } = &from.relation
+    else {
+        return None;
+    };
+    let [_, table] = name.0.as_slice() else {
+        return None;
+    };
+    let table = table.as_ident()?;
+    let line = body.rsplit('\n').next()?;
+    let end = Location::new(
+        body.split('\n').count() as u64,
+        line.chars().count() as u64 + 1,
+    );
+    if !from.joins.is_empty() || table.quote_style.is_some() || table.span.end != end {
+        return None;
+    }
+    let before_table = body.strip_suffix(&table.value)?;
+    Some((prefix, before_table.len()))
+}
+
+impl<'a> ViewParser<'a> {
+    fn parse(&mut self, sql: &'a str) -> Option<(&[Statement], Option<&'a str>)> {
+        // The reused prefix includes every expression and its original span.
+        // Only the final table identifier changes, and bind resolves it anew.
+        if let Some((cached_prefix, start)) = self.table_prefix
+            && let Some((prefix, body)) = numbered_table(sql)
+            && prefix == cached_prefix
+            && let Some(table) = body.get(start..)
+            && table.len() <= 63
+            && matches!(Token::make_word(table, None), Token::Word(word) if word.keyword == Keyword::NoKeyword)
+        {
+            return Some((&self.ast, Some(table)));
+        }
+        self.ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+        self.table_prefix = numbered_table_prefix(sql, &self.ast);
+        Some((&self.ast, None))
+    }
+}
+
+fn view<'a>(
     c: &mut Catalog,
     owner: &str,
-    sql: &str,
+    sql: &'a str,
     edges: &mut Vec<Value>,
     proofs: &mut Vec<Value>,
+    parser: &mut ViewParser<'a>,
 ) -> Option<()> {
     // PostgreSQL deparses views to one SELECT. Very large definitions use the
     // existing parser worker, which enforces a hard deadline.
     if sql.len() > 64 * 1024 {
         return None;
     }
-    let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
-    let [Statement::Query(q)] = ast.as_slice() else {
+    let (ast, table_name) = parser.parse(sql)?;
+    let [Statement::Query(q)] = ast else {
         return None;
     };
     if q.with.is_some()
@@ -409,9 +552,9 @@ fn view(
         if !v.tables.is_empty() && !from.joins.is_empty() {
             return None;
         }
-        v.tables.push(bind(v.catalog, &from.relation)?);
+        v.tables.push(bind(v.catalog, &from.relation, table_name)?);
         for join in &from.joins {
-            v.tables.push(bind(v.catalog, &join.relation)?);
+            v.tables.push(bind(v.catalog, &join.relation, None)?);
             match &join.join_operator {
                 JoinOperator::Join(JoinConstraint::On(on))
                 | JoinOperator::Inner(JoinConstraint::On(on)) => {
@@ -461,11 +604,19 @@ pub(super) fn analyze(input: &Capture) -> Option<(Vec<Value>, Vec<Value>)> {
         return Some((edges, proofs));
     }
     let mut catalog = Catalog::new(input)?;
+    let mut parser = ViewParser::default();
     for def in definitions {
         let owner = text(def, "ownerId");
         let sql = text(def, "sql");
         match text(catalog.objects.get(owner)?, "kind") {
-            "view" | "matview" => view(&mut catalog, owner, sql, &mut edges, &mut proofs)?,
+            "view" | "matview" => view(
+                &mut catalog,
+                owner,
+                sql,
+                &mut edges,
+                &mut proofs,
+                &mut parser,
+            )?,
             "function" | "procedure" | "index" | "policy" | "trigger" => {}
             _ => return None,
         }
