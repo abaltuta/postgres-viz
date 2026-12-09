@@ -45,6 +45,7 @@ fn native(capture: &Capture) -> Option<Changes> {
 pub fn analyze(mut capture: Capture) -> Result<Value, String> {
     if let Some(changes) = native(&capture) {
         apply_changes(&mut capture.snapshot, changes);
+        capture.strip_column_types(false);
     } else {
         compatible(&mut capture)?;
     }
@@ -72,6 +73,7 @@ fn apply_changes(snapshot: &mut Value, changes: Changes) {
 }
 
 fn compatible(capture: &mut Capture) -> Result<(), String> {
+    capture.prepare_helper_metadata();
     let output = helper(
         &[],
         "this capture requires SQL analysis outside the native Rust subset",

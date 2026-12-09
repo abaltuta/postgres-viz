@@ -1,6 +1,7 @@
 use super::{Mode, Resolver, Scope, field, list, names};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 struct Parameter<'a> {
@@ -88,64 +89,48 @@ struct Routine<'a> {
     params: Vec<Parameter<'a>>,
 }
 pub(in crate::analysis) struct Catalog<'a> {
-    names: HashMap<&'a str, Vec<Routine<'a>>>,
-    types: HashMap<&'a str, Vec<&'a Value>>,
-    type_info: HashMap<&'a str, &'a Value>,
+    capture: &'a Capture,
+    names: OnceCell<RoutineNames<'a>>,
+    types: OnceCell<CallTypes<'a>>,
     pub(super) shapes: HashMap<&'a str, &'a Value>,
     pub(super) columns: HashMap<&'a str, &'a str>,
     pub(super) relation_types: HashMap<&'a str, &'a str>,
-    casts: HashMap<(&'a str, &'a str), &'a str>,
+    casts: OnceCell<CastMap<'a>>,
     ancestors: HashSet<(&'a str, &'a str)>,
     implicit: HashSet<(&'a str, &'a str)>,
     has_overloads: bool,
 }
 
+type RoutineNames<'a> = HashMap<&'a str, Vec<Routine<'a>>>;
+type CastMap<'a> = HashMap<(&'a str, &'a str), &'a str>;
+
+#[derive(Default)]
+struct CallTypes<'a> {
+    names: HashMap<&'a str, Vec<&'a Value>>,
+    by_oid: HashMap<&'a str, &'a Value>,
+}
+
 impl<'a> Catalog<'a> {
     pub(in crate::analysis) fn new(c: &'a Capture) -> Self {
         let mut result = Self {
-            names: HashMap::new(),
-            types: HashMap::new(),
-            type_info: HashMap::new(),
+            capture: c,
+            names: OnceCell::new(),
+            types: OnceCell::new(),
             shapes: HashMap::new(),
-            columns: HashMap::new(),
+            columns: c.column_types().collect(),
             relation_types: HashMap::new(),
-            casts: HashMap::new(),
+            casts: OnceCell::new(),
             ancestors: HashSet::new(),
             implicit: HashSet::new(),
-            has_overloads: false,
+            has_overloads: c.has_inventory("catalog_overload"),
         };
         for (kind, r) in &c.metadata {
             match kind.as_str() {
-                "routine" | "catalog_overload" => {
-                    let hidden = kind == "catalog_overload";
-                    result.has_overloads |= hidden;
-                    result
-                        .names
-                        .entry(field(r, "name"))
-                        .or_default()
-                        .push(Routine {
-                            row: r,
-                            hidden,
-                            params: parameters(r),
-                        });
-                }
-                "call_type" => {
-                    result.types.entry(field(r, "name")).or_default().push(r);
-                    result.type_info.insert(field(r, "oid"), r);
-                }
                 "type_shape" => {
                     result.shapes.insert(field(r, "oid"), r);
                     if let Some(rel) = r["relation"].as_str() {
                         result.relation_types.insert(rel, field(r, "oid"));
                     }
-                }
-                "column" => {
-                    result.columns.insert(field(r, "id"), field(r, "typeOID"));
-                }
-                "explicit_cast" => {
-                    result
-                        .casts
-                        .insert((field(r, "source"), field(r, "target")), field(r, "method"));
                 }
                 "inherited_row_type" => {
                     result
@@ -160,12 +145,49 @@ impl<'a> Catalog<'a> {
                 _ => (),
             }
         }
-        for group in result.names.values_mut() {
-            // Go appends sorted captured routines, then hidden catalog rows in capture order.
-            group.sort_by_key(|r| (r.hidden, if r.hidden { "" } else { field(r.row, "id") }));
-        }
         result
     }
+
+    fn names(&self) -> &RoutineNames<'a> {
+        self.names.get_or_init(|| {
+            let mut names = RoutineNames::new();
+            for (category, hidden) in [("routine", false), ("catalog_overload", true)] {
+                for r in self.capture.inventory(category) {
+                    names.entry(field(r, "name")).or_default().push(Routine {
+                        row: r,
+                        hidden,
+                        params: parameters(r),
+                    });
+                }
+            }
+            for group in names.values_mut() {
+                // Go appends sorted captured routines, then hidden catalog rows in capture order.
+                group.sort_by_key(|r| (r.hidden, if r.hidden { "" } else { field(r.row, "id") }));
+            }
+            names
+        })
+    }
+
+    fn types(&self) -> &CallTypes<'a> {
+        self.types.get_or_init(|| {
+            let mut types = CallTypes::default();
+            for row in self.capture.inventory("call_type") {
+                types.names.entry(field(row, "name")).or_default().push(row);
+                types.by_oid.insert(field(row, "oid"), row);
+            }
+            types
+        })
+    }
+
+    fn casts(&self) -> &CastMap<'a> {
+        self.casts.get_or_init(|| {
+            self.capture
+                .inventory("explicit_cast")
+                .map(|r| ((field(r, "source"), field(r, "target")), field(r, "method")))
+                .collect()
+        })
+    }
+
     pub(super) fn base<'b>(&'b self, mut oid: &'b str) -> &'b str {
         while let Some(next) = self
             .shapes
@@ -191,16 +213,16 @@ fn path(owner: &Value) -> Option<Vec<&str>> {
     Some(schemas)
 }
 
-struct Lookup<'a> {
-    calls: &'a Catalog<'a>,
+struct Lookup<'a, 'c> {
+    calls: &'a Catalog<'c>,
     capture: &'a Capture,
     owner: &'a Value,
     mode: Mode,
     existing: Option<&'a HashSet<String>>,
 }
 
-impl<'a> From<&'a Resolver<'_>> for Lookup<'a> {
-    fn from(a: &'a Resolver) -> Self {
+impl<'a, 'c> From<&'a Resolver<'c>> for Lookup<'a, 'c> {
+    fn from(a: &'a Resolver<'c>) -> Self {
         Self {
             calls: &a.calls,
             capture: a.capture,
@@ -212,7 +234,7 @@ impl<'a> From<&'a Resolver<'_>> for Lookup<'a> {
 }
 
 fn visible<'a>(
-    a: &Lookup<'_>,
+    a: &Lookup<'_, '_>,
     mut rows: Vec<&'a Routine<'a>>,
     parts: &[&str],
 ) -> Vec<&'a Routine<'a>> {
@@ -278,12 +300,12 @@ fn visible<'a>(
     selected
 }
 
-fn named_type<'a>(a: &Lookup<'a>, parts: &[&str], function: bool) -> Option<&'a str> {
+fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<&'a str> {
     let mut parts = parts;
     if function && parts.len() == 3 && a.capture.snapshot["database"] == parts[0] {
         parts = &parts[1..];
     }
-    let group = a.calls.types.get(*parts.last()?)?;
+    let group = a.calls.types().names.get(*parts.last()?)?;
     let by_schema = |s: &str| {
         group
             .iter()
@@ -324,7 +346,7 @@ pub(super) fn raw_type<'a>(a: &'a Resolver, arg: &Value) -> Option<&'a str> {
     raw(&a.into(), arg)
 }
 
-fn raw<'a>(a: &Lookup<'a>, arg: &Value) -> Option<&'a str> {
+fn raw<'a>(a: &Lookup<'a, '_>, arg: &Value) -> Option<&'a str> {
     if let Some(cast) = arg.get("TypeCast") {
         let typ = &cast["typeName"];
         let oid = named_type(a, &names(&typ["names"]), false)?;
@@ -351,12 +373,12 @@ fn raw<'a>(a: &Lookup<'a>, arg: &Value) -> Option<&'a str> {
 }
 
 fn routine_candidates<'a>(
-    a: &Lookup<'a>,
+    a: &Lookup<'a, '_>,
     f: &Value,
     parts: &[&str],
     procedure: bool,
 ) -> Vec<&'a Routine<'a>> {
-    let Some(group) = parts.last().and_then(|name| a.calls.names.get(*name)) else {
+    let Some(group) = parts.last().and_then(|name| a.calls.names().get(*name)) else {
         return Vec::new();
     };
     let accepted = group
@@ -426,14 +448,14 @@ fn input<'a>(r: &'a Routine) -> Option<&'a str> {
 
 // Function notation can denote a type coercion. Exact user routines take precedence.
 fn type_or_exact<'a>(
-    a: &Lookup<'a>,
+    a: &Lookup<'a, '_>,
     f: &Value,
     parts: &[&str],
     arg: &Value,
     arg_type: Option<&str>,
 ) -> Option<Vec<&'a Routine<'a>>> {
     let target = named_type(a, parts, true)?;
-    if a.calls.type_info.get(target)?["castTarget"] != true {
+    if a.calls.types().by_oid.get(target)?["castTarget"] != true {
         return None;
     }
     let Some(oid) = arg_type.or_else(|| raw(a, arg)) else {
@@ -463,11 +485,12 @@ fn type_or_exact<'a>(
     }
     let string_type = |id: &str| {
         a.calls
-            .type_info
+            .types()
+            .by_oid
             .get(id)
             .is_some_and(|t| t["stringType"] == true)
     };
-    match a.calls.casts.get(&(source, base)).copied() {
+    match a.calls.casts().get(&(source, base)).copied() {
         Some("b") => return Some(vec![]),
         Some("f") => return None,
         None if !string_type(source) && !string_type(base) => return None,
@@ -481,11 +504,11 @@ fn type_or_exact<'a>(
     (!(string_type(target) && composite)).then(Vec::new)
 }
 
-fn composite<'a>(a: &Lookup<'a>, parts: &[&str], oid: &str) -> Vec<&'a Routine<'a>> {
+fn composite<'a>(a: &Lookup<'a, '_>, parts: &[&str], oid: &str) -> Vec<&'a Routine<'a>> {
     if oid.is_empty() {
         return Vec::new();
     }
-    let Some(group) = parts.last().and_then(|name| a.calls.names.get(*name)) else {
+    let Some(group) = parts.last().and_then(|name| a.calls.names().get(*name)) else {
         return Vec::new();
     };
     let base = a.calls.base(oid);
@@ -559,7 +582,7 @@ fn candidates<'a>(
 }
 
 fn typed_candidates<'a>(
-    a: &Lookup<'a>,
+    a: &Lookup<'a, '_>,
     f: &Value,
     oid: Option<&str>,
     procedure: bool,
@@ -946,6 +969,7 @@ mod tests {
         let src = "select s.evaluate(x)";
         let owner = json!({"id":"caller","name":"caller","definition":src});
         let mut c = Capture {
+            deferred: Default::default(),
             version: 160000,
             snapshot: json!({"schemas":{"include":null,"exclude":[]}}),
             metadata: vec![],
@@ -974,6 +998,7 @@ mod tests {
         let src = "select pick(7), pick(null)";
         let owner = json!({"id":"caller","name":"caller","body":src,"definition":src,"searchPath":["first","second"]});
         let mut c = Capture {
+            deferred: Default::default(),
             version: 160000,
             snapshot: json!({"schemas":{"include":null,"exclude":[]}}),
             metadata: vec![],

@@ -268,13 +268,12 @@ impl State<'_> {
                     }
                 } else if let [proof] = &self.changes.proofs[before..] {
                     let id = proof["relationshipId"].as_str()?.rsplit('|').next()?;
-                    if let Some((_, col)) = self
+                    if let Some((_, oid)) = self
                         .capture
-                        .metadata
-                        .iter()
-                        .find(|(k, c)| k == "column" && c["id"] == id)
+                        .column_types()
+                        .find(|(column, _)| *column == id)
                     {
-                        types.push(col["typeOID"].as_str()?.to_owned());
+                        types.push(oid.to_owned());
                     }
                 }
             }
@@ -283,9 +282,8 @@ impl State<'_> {
                 && actual.get("TypeCast").is_none()
                 && self
                     .capture
-                    .metadata
-                    .iter()
-                    .any(|(k, r)| k == "call_type" && r["name"] == name)
+                    .inventory("call_type")
+                    .any(|r| r["name"] == name)
             {
                 return None;
             }

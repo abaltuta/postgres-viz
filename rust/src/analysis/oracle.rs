@@ -20,6 +20,7 @@ fn replay_live_integration_corpus() {
     for path in cases {
         let v = read(&path.join("input.json"));
         let mut c = Capture {
+            deferred: Default::default(),
             snapshot: v[0].clone(),
             version: v[1].as_i64().unwrap() as i32,
             metadata: serde_json::from_value(v[2].clone()).unwrap(),

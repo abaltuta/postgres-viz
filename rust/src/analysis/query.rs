@@ -753,6 +753,7 @@ fn replay_native_sql_owners() {
             serde_json::from_slice(&std::fs::read(dir.join(format!("{db}.go.json"))).unwrap())
                 .unwrap();
         let c = Capture {
+            deferred: Default::default(),
             snapshot: input[0].clone(),
             version: input[1].as_i64().unwrap() as i32,
             metadata: serde_json::from_value(input[2].clone()).unwrap(),
@@ -807,10 +808,11 @@ fn quantified_subquery_reads_inner_then_outer_columns() {
     let sql = "SELECT outer_row.n = ANY (SELECT inner_row.n FROM s.t inner_row) FROM s.t outer_row";
     let owner = json!({"id":"f","name":"f","language":"sql","definition":sql,"body":sql});
     let capture = Capture {
+        deferred: Default::default(),
         version: 160000,
         metadata: Vec::new(),
         snapshot: json!({"objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
-            "columns":[{"id":"col","objectId":"t","name":"n","position":1}],"relationships":[]}),
+        "columns":[{"id":"col","objectId":"t","name":"n","position":1}],"relationships":[]}),
     };
     let mut changes = Changes::default();
     routine(&capture, &mut Parser::new(), &owner, &mut changes).unwrap();
@@ -833,12 +835,13 @@ fn standard_classifies_catalog_reads_and_preserves_call_proof_order() {
     let r = json!({"id":"f","schema":"s","name":"f","hasSQLBody":true,"language":"sql","definition":def,"argRelations":[""],"argTypes":["20"],"inputCount":1});
     let g = json!({"id":"g","name":"g","schema":"s","kind":"f","inputCount":1,"inputTypes":"20","visible":false});
     let capture = Capture {
+        deferred: Default::default(),
         version: 160000,
         metadata: vec![("routine".into(), r.clone()), ("routine".into(), g)],
         snapshot: json!({"objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
-        "columns":[{"id":"cn","name":"n","objectId":"t","position":1},{"id":"ci","name":"id","objectId":"t","position":2}],
-        "relationships":[{"id":"calls|f|g","kind":"calls","source":"f","target":"g","provenance":"catalog"},
-        {"id":"dep_cn","kind":"depends-on","source":"f","target":"cn","provenance":"catalog"},{"id":"dep_ci","kind":"depends-on","source":"f","target":"ci","provenance":"catalog"}]}),
+    "columns":[{"id":"cn","name":"n","objectId":"t","position":1},{"id":"ci","name":"id","objectId":"t","position":2}],
+    "relationships":[{"id":"calls|f|g","kind":"calls","source":"f","target":"g","provenance":"catalog"},
+    {"id":"dep_cn","kind":"depends-on","source":"f","target":"cn","provenance":"catalog"},{"id":"dep_ci","kind":"depends-on","source":"f","target":"ci","provenance":"catalog"}]}),
     };
     let mut changes = Changes::default();
     standard(&capture, &mut Parser::new(), &r, &mut changes).unwrap();

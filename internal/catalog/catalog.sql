@@ -74,7 +74,7 @@ defaults AS (
   WHERE NOT(d.refclassid='pg_class'::regclass AND d.refobjid=a.adrelid AND d.refobjsubid=a.adnum)
     AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_attrdef'::regclass AND x.objid=a.oid AND x.deptype='e')
 ),
-expression_sources(source,kind,classid,oid,tree,attached_proc) AS NOT MATERIALIZED (
+raw_expression_sources(source,kind,classid,oid,tree,attached_proc) AS NOT MATERIALIZED (
   SELECT 'r'||w.ev_class,'calls','pg_rewrite'::regclass,w.oid,w.ev_action::text,0::oid
     FROM pg_rewrite w JOIN rels v ON v.oid=w.ev_class WHERE w.rulename='_RETURN' AND v.relkind IN ('v','m')
   UNION ALL SELECT 'p'||p.oid,'calls','pg_policy'::regclass,p.oid,pg_catalog.concat_ws(' ',p.polqual,p.polwithcheck),0
@@ -90,6 +90,13 @@ expression_sources(source,kind,classid,oid,tree,attached_proc) AS NOT MATERIALIZ
     FROM expression_indexes e JOIN pg_index i ON i.indexrelid=e.oid
   UNION ALL SELECT 'f'||p.oid,'calls','pg_proc'::regclass,p.oid,pg_catalog.concat_ws(' ',p.proargdefaults,/*SQL_BODY*/),p.prosupport::oid
     FROM pg_proc p WHERE (/*SQL_BODY*/ IS NOT NULL OR p.pronargdefaults>0)
+),
+-- Only trees with a possible call dependency can affect expression links.
+expression_sources AS MATERIALIZED (
+  SELECT s.* FROM raw_expression_sources s
+  WHERE EXISTS (SELECT FROM pg_depend d WHERE d.classid=s.classid AND d.objid=s.oid
+    AND d.refclassid IN ('pg_proc'::regclass,'pg_operator'::regclass)
+    AND (d.deptype='n' OR (d.deptype='a' AND s.classid IN ('pg_attrdef'::regclass,'pg_policy'::regclass))))
 ),
 -- pg_depend records the same object dependency for an invocation and a
 -- regproc, regprocedure, regoper or regoperator Const. Inspect only trees
@@ -254,6 +261,9 @@ call_type_names AS (
     UNION SELECT castsource FROM pg_cast
   ) args JOIN pg_type t USING(oid)
 ),
+analysis_metadata AS (
+  SELECT /*NATIVE_ANALYSIS_METADATA*/true AS needed
+),
 -- Keep relation-level dependencies when no more specific column dependency exists.
 relation_refs(source,kind,rel,att) AS (
   SELECT 'r'||v.ev_class,'selects',v.refobjid,v.refobjsubid FROM vdeps v WHERE v.refclassid='pg_class'::regclass
@@ -347,17 +357,18 @@ UNION ALL SELECT 'rowtype_relation',jsonb_build_object('name',t.typname,'schema'
 UNION ALL SELECT 'catalog_overload',jsonb_build_object('id','f'||oid,'schema',nspname,'name',proname,'kind',prokind,'visible',pg_function_is_visible(oid),
   'inputTypes',proargtypes::text,'inputCount',pronargs,'defaultCount',pronargdefaults,'argModes',proargmodes,'argNames',proargnames,
   'returnType',prorettype::text,'variadicType',nullif(provariadic,0)::text,'setReturning',proretset,'aggregate',prokind='a')
-  FROM catalog_overloads
+  FROM catalog_overloads WHERE (SELECT needed FROM analysis_metadata)
 UNION ALL SELECT 'call_type',jsonb_build_object('schema',n.nspname,'name',t.typname,'oid',t.oid::text,'visible',pg_type_is_visible(t.oid),
   'stringType',t.typcategory='S','castTarget',t.typisdefined AND t.typrelid=0)
-  FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typname IN (SELECT typname FROM call_type_names)
+  FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
+  WHERE (SELECT needed FROM analysis_metadata) AND t.typname IN (SELECT typname FROM call_type_names)
 UNION ALL SELECT 'explicit_cast',jsonb_build_object('source',castsource::text,'target',casttarget::text,'method',castmethod)
-  FROM pg_cast
+  FROM pg_cast WHERE (SELECT needed FROM analysis_metadata)
 UNION ALL SELECT 'visible_relation', jsonb_build_object('id','r'||oid,'name',relname) FROM rels WHERE pg_table_is_visible(oid)
 UNION ALL SELECT DISTINCT 'set_returning_operator',to_jsonb(o.oprname)
   FROM pg_operator o JOIN pg_proc p ON p.oid=o.oprcode WHERE p.proretset
-UNION ALL SELECT 'scalar_builtin_function',to_jsonb(proname) FROM scalar_builtins
-UNION ALL SELECT 'pinned_set_function',to_jsonb(proname) FROM pinned_set_function_names
+UNION ALL SELECT 'scalar_builtin_function',to_jsonb(proname) FROM scalar_builtins WHERE (SELECT needed FROM analysis_metadata)
+UNION ALL SELECT 'pinned_set_function',to_jsonb(proname) FROM pinned_set_function_names WHERE (SELECT needed FROM analysis_metadata)
 UNION ALL SELECT DISTINCT 'scalar_range_shadow',jsonb_build_object('id',d.source,'name',p.proname,'schema',n.nspname,
   'visible',pg_function_is_visible(p.oid),'inputCount',p.pronargs,'defaultCount',p.pronargdefaults,
   'argModes',p.proargmodes,'argNames',p.proargnames)
@@ -379,12 +390,14 @@ UNION ALL SELECT 'type_shape',jsonb_build_object('oid',t.oid::text,'relation','r
   ) END)
   FROM shape_types s JOIN pg_type t ON t.oid=s.oid LEFT JOIN rels r ON r.oid=t.typrelid
   LEFT JOIN pg_type element ON element.oid=t.typelem AND element.typarray=t.oid
-  WHERE element.oid IS NOT NULL OR t.typtype IN ('c','d') OR t.typarray<>0
+  WHERE (SELECT needed FROM analysis_metadata)
+    AND (element.oid IS NOT NULL OR t.typtype IN ('c','d') OR t.typarray<>0)
 UNION ALL SELECT 'inherited_row_type',jsonb_build_object('child',r.child::text,'parent',c.reltype::text)
-  FROM inherited_row_types r JOIN pg_class c ON c.oid=r.parent WHERE c.reltype<>0
+  FROM inherited_row_types r JOIN pg_class c ON c.oid=r.parent
+  WHERE (SELECT needed FROM analysis_metadata) AND c.reltype<>0
 UNION ALL SELECT 'implicit_row_cast',jsonb_build_object('source',c.castsource::text,'target',c.casttarget::text)
   FROM shape_types s JOIN pg_type t ON t.oid=s.oid JOIN pg_cast c ON c.castsource=t.oid
-  WHERE t.typtype='c' AND c.castcontext='i'
+  WHERE (SELECT needed FROM analysis_metadata) AND t.typtype='c' AND c.castcontext='i'
 UNION ALL SELECT 'column_count',to_jsonb(count(*)) FROM cols
 UNION ALL SELECT 'edge_count',to_jsonb((SELECT count(*) FROM edges)+(SELECT coalesce(sum(cardinality(conkey)),0) FROM fk))
 UNION ALL SELECT 'constraint_index',jsonb_build_object('id','k'||k.oid,'sql',pg_get_indexdef(i.indexrelid,0,true))

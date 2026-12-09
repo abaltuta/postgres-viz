@@ -1,6 +1,7 @@
 use super::{Changes, parser::Parser, query::whole_predicate};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 fn list(v: &Value) -> &[Value] {
@@ -59,9 +60,8 @@ fn any_star(v: &Value) -> bool {
 
 struct Catalog<'a> {
     capture: &'a Capture,
-    owners: HashMap<&'a str, &'a Value>,
-    columns: HashMap<&'a str, Vec<&'a Value>>,
-    edges: HashSet<String>,
+    columns: Option<HashMap<&'a str, Vec<&'a Value>>>,
+    edges: Option<HashSet<Cow<'a, str>>>,
 }
 
 impl<'a> Catalog<'a> {
@@ -88,8 +88,15 @@ impl<'a> Catalog<'a> {
             match kind {
                 "trigger" => {
                     if trigger_row(&stmt["CreateTrigStmt"]["whenClause"]) {
+                        let columns = self.columns.get_or_insert_with(|| {
+                            let mut columns: HashMap<_, Vec<_>> = HashMap::new();
+                            for c in list(&self.capture.snapshot["columns"]) {
+                                columns.entry(text(c, "objectId")).or_default().push(c);
+                            }
+                            columns
+                        });
                         targets.extend(
-                            self.columns
+                            columns
                                 .get(parent_id)
                                 .into_iter()
                                 .flatten()
@@ -122,9 +129,22 @@ impl<'a> Catalog<'a> {
             )?);
         }
         for target in targets {
+            let edges = self.edges.get_or_insert_with(|| {
+                list(&self.capture.snapshot["relationships"])
+                    .iter()
+                    .map(|r| Cow::Borrowed(text(r, "id")))
+                    .chain(
+                        changes
+                            .edges
+                            .iter()
+                            .map(|r| Cow::Owned(text(r, "id").to_owned())),
+                    )
+                    .collect()
+            });
             let id = format!("reads|{owner}|{target}");
-            if self.edges.insert(id.clone()) {
+            if !edges.contains(id.as_str()) {
                 changes.edges.push(json!({"id":id,"kind":"reads","source":owner,"target":target,"provenance":"parsed"}));
+                edges.insert(Cow::Owned(id));
             }
         }
         Some(())
@@ -133,28 +153,20 @@ impl<'a> Catalog<'a> {
 
 pub(super) fn analyze(capture: &Capture, parser: &mut Parser, changes: &mut Changes) -> Option<()> {
     let s = &capture.snapshot;
+    let definitions = list(&s["definitions"]);
+    let objects = list(&s["objects"]);
+    let owners: HashMap<_, _> = if definitions.is_empty() {
+        HashMap::new()
+    } else {
+        objects.iter().map(|o| (text(o, "id"), o)).collect()
+    };
     let mut catalog = Catalog {
         capture,
-        owners: list(&s["objects"])
-            .iter()
-            .map(|o| (text(o, "id"), o))
-            .collect(),
-        columns: HashMap::new(),
-        edges: list(&s["relationships"])
-            .iter()
-            .chain(&changes.edges)
-            .map(|r| text(r, "id").to_owned())
-            .collect(),
+        columns: None,
+        edges: None,
     };
-    for c in list(&s["columns"]) {
-        catalog
-            .columns
-            .entry(text(c, "objectId"))
-            .or_default()
-            .push(c);
-    }
-    for d in list(&s["definitions"]) {
-        let owner = *catalog.owners.get(text(d, "ownerId"))?;
+    for d in definitions {
+        let owner = *owners.get(text(d, "ownerId"))?;
         let kind = text(owner, "kind");
         if matches!(kind, "trigger" | "policy" | "index") {
             catalog.definition(parser, owner, text(d, "sql"), kind, changes)?;
@@ -166,9 +178,11 @@ pub(super) fn analyze(capture: &Capture, parser: &mut Parser, changes: &mut Chan
         .filter(|(k, _)| k == "constraint_index")
         .map(|(_, r)| (text(r, "id"), text(r, "sql")))
         .collect();
-    for o in list(&s["objects"]) {
-        if let Some(sql) = constraints.get(text(o, "id")) {
-            catalog.definition(parser, o, sql, "index", changes)?;
+    if !constraints.is_empty() {
+        for o in objects {
+            if let Some(sql) = constraints.get(text(o, "id")) {
+                catalog.definition(parser, o, sql, "index", changes)?;
+            }
         }
     }
     Some(())
@@ -195,6 +209,7 @@ mod tests {
             let input = read("input.json");
             let oracle = read("go.json");
             let c = Capture {
+                deferred: Default::default(),
                 snapshot: input[0].clone(),
                 version: input[1].as_i64().unwrap() as i32,
                 metadata: serde_json::from_value(input[2].clone()).unwrap(),
@@ -211,6 +226,7 @@ mod tests {
             }) {
                 let id = text(o, "id");
                 let mut c = Capture {
+                    deferred: Default::default(),
                     snapshot: c.snapshot.clone(),
                     metadata: c.metadata.clone(),
                     version: c.version,
@@ -260,14 +276,15 @@ mod tests {
     #[test]
     fn predicate_adds_only_missing_whole_row_edges_in_column_order() {
         let capture = Capture {
+            deferred: Default::default(),
             version: 160000,
             metadata: vec![],
             snapshot: json!({"objects":[
-            {"id":"r","name":"orders","schema":"s","kind":"table"},
-            {"id":"p","name":"visible","schema":"s","kind":"policy","parentId":"r"}
-        ],"columns":[{"id":"c1","objectId":"r","name":"first"},{"id":"c2","objectId":"r","name":"last"}],
-        "definitions":[{"ownerId":"p","sql":"CREATE POLICY visible ON s.orders USING (row_to_json(orders.*) IS NOT NULL)"}],
-        "relationships":[{"id":"reads|p|c1","source":"p","target":"c1","kind":"reads","provenance":"catalog"}]}),
+        {"id":"r","name":"orders","schema":"s","kind":"table"},
+        {"id":"p","name":"visible","schema":"s","kind":"policy","parentId":"r"}
+                ],"columns":[{"id":"c1","objectId":"r","name":"first"},{"id":"c2","objectId":"r","name":"last"}],
+                "definitions":[{"ownerId":"p","sql":"CREATE POLICY visible ON s.orders USING (row_to_json(orders.*) IS NOT NULL)"}],
+                "relationships":[{"id":"reads|p|c1","source":"p","target":"c1","kind":"reads","provenance":"catalog"}]}),
         };
         let mut changes = Changes::default();
         analyze(&capture, &mut Parser::new(), &mut changes).unwrap();

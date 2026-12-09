@@ -135,17 +135,18 @@ mod tests {
             let def =
                 format!("CREATE FUNCTION s.f() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$");
             let c = Capture {
+                deferred: Default::default(),
                 version: version * 10000,
                 snapshot: json!({"objects":[
-                {"id":"C","schema":"s","name":"customers","kind":"table"},{"id":"O","schema":"s","name":"orders","kind":"table"},
-                {"id":"T","kind":"trigger","parentId":"C"},{"id":"F","kind":"function","schema":"s","name":"f"}],
-                "columns":[{"id":"c_id","objectId":"C","name":"id"},{"id":"c_name","objectId":"C","name":"name"},
-                {"id":"o_id","objectId":"O","name":"id"},{"id":"o_total","objectId":"O","name":"total"}],
-                "relationships":[{"id":"executes|T|F","source":"T","kind":"executes","target":"F"}]}),
+            {"id":"C","schema":"s","name":"customers","kind":"table"},{"id":"O","schema":"s","name":"orders","kind":"table"},
+            {"id":"T","kind":"trigger","parentId":"C"},{"id":"F","kind":"function","schema":"s","name":"f"}],
+            "columns":[{"id":"c_id","objectId":"C","name":"id"},{"id":"c_name","objectId":"C","name":"name"},
+            {"id":"o_id","objectId":"O","name":"id"},{"id":"o_total","objectId":"O","name":"total"}],
+            "relationships":[{"id":"executes|T|F","source":"T","kind":"executes","target":"F"}]}),
                 metadata: vec![(
                     "routine".into(),
                     json!({"id":"F","kind":"f","returns":"trigger","returnType":"2279",
-                "language":"plpgsql","schema":"s","name":"f","body":body,"definition":def,"argRelations":[],"argTypes":[],"inputCount":0}),
+            "language":"plpgsql","schema":"s","name":"f","body":body,"definition":def,"argRelations":[],"argTypes":[],"inputCount":0}),
                 )],
             };
             let Changes {

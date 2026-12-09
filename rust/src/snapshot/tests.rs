@@ -215,11 +215,16 @@ fn redact_and_validate_graph() {
     let mut s = read(COMMERCE).unwrap();
     s["databaseIdentity"] = json!("f".repeat(64));
     s["objects"][0]["detail"] = json!("private");
-    let redacted = structure(&s);
+    let redacted = structure(s.clone());
     assert!(redacted.get("databaseIdentity").is_none());
     assert!(redacted["objects"][0].get("detail").is_none());
     assert_eq!(redacted["definitions"], json!([]));
     assert!(read(&serde_json::to_vec(&redacted).unwrap()).is_ok());
+    let input = serde_json::to_vec(&s).unwrap();
+    assert_eq!(
+        crate::wire::marshal_snapshot(&read_structure(&input).unwrap()),
+        crate::wire::marshal_snapshot(&redacted)
+    );
     s["relationships"][2]["position"] = json!(2);
     assert!(read(&serde_json::to_vec(&s).unwrap()).is_err());
 }

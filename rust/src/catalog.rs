@@ -2,7 +2,8 @@ use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::ToSql;
 use postgres::{Error, IsolationLevel};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
 mod connection;
 
@@ -13,7 +14,91 @@ const CONNECT_ERROR: &str =
 pub struct Capture {
     pub snapshot: Value,
     pub metadata: Vec<(String, Value)>,
+    pub deferred: DeferredMetadata,
     pub version: i32,
+}
+
+#[derive(Default)]
+pub struct DeferredMetadata {
+    groups: HashMap<&'static str, DeferredGroup>,
+}
+
+#[derive(Default)]
+struct DeferredGroup {
+    json: String,
+    rows: OnceCell<Vec<Value>>,
+}
+
+impl DeferredGroup {
+    fn decode(&self) -> Vec<Value> {
+        // These bounded records come from jsonb_build_object in the catalog SQL.
+        serde_json::Deserializer::from_str(&self.json)
+            .into_iter()
+            .map(|row| row.expect("valid catalog JSON"))
+            .collect()
+    }
+
+    fn rows(&self) -> &[Value] {
+        self.rows.get_or_init(|| self.decode())
+    }
+}
+
+impl Capture {
+    pub fn inventory<'a>(&'a self, category: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.metadata
+            .iter()
+            .filter(move |(kind, _)| kind == category)
+            .map(|(_, row)| row)
+            .chain(
+                self.deferred
+                    .groups
+                    .get(category)
+                    .into_iter()
+                    .flat_map(DeferredGroup::rows),
+            )
+    }
+
+    pub fn has_inventory(&self, category: &str) -> bool {
+        self.deferred.groups.contains_key(category)
+            || self.metadata.iter().any(|(kind, _)| kind == category)
+    }
+
+    pub fn prepare_helper_metadata(&mut self) {
+        self.strip_column_types(true);
+        for (category, mut group) in self.deferred.groups.drain() {
+            let rows = group.rows.take().unwrap_or_else(|| group.decode());
+            self.metadata
+                .extend(rows.into_iter().map(|row| (category.to_owned(), row)));
+        }
+    }
+
+    pub fn column_types(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.metadata
+            .iter()
+            .filter(|(kind, _)| kind == "column")
+            .map(|(_, column)| (field(column, "id"), field(column, "typeOID")))
+            .chain(
+                self.snapshot["columns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|column| {
+                        Some((field(column, "id"), column.get("typeOID")?.as_str()?))
+                    }),
+            )
+    }
+
+    pub fn strip_column_types(&mut self, for_helper: bool) {
+        for column in self.snapshot["columns"].as_array_mut().unwrap() {
+            let column = column.as_object_mut().unwrap();
+            if let Some(oid) = column.remove("typeOID")
+                && for_helper
+            {
+                self.metadata
+                    .push(("column".into(), json!({"id": column["id"], "typeOID": oid})));
+            }
+        }
+    }
 }
 
 fn filters(include: &[String], exclude: &[String]) -> (Option<Vec<String>>, Vec<String>) {
@@ -30,6 +115,15 @@ fn filters(include: &[String], exclude: &[String]) -> (Option<Vec<String>>, Vec<
 
 fn catalog_query(version: i32) -> String {
     CATALOG_SQL
+        .replace(
+            "/*NATIVE_ANALYSIS_METADATA*/true",
+            "EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))
+             OR EXISTS (SELECT FROM procs WHERE lanname IN ('sql','plpgsql'))
+             OR EXISTS (SELECT FROM trg WHERE tgqual IS NOT NULL)
+             OR EXISTS (SELECT FROM policies)
+             OR EXISTS (SELECT FROM idx)
+             OR EXISTS (SELECT FROM cons WHERE contype='x')",
+        )
         .replace(
             "/*SQL_BODY*/",
             if version >= 140000 {
@@ -133,9 +227,7 @@ fn capture(
         {
             let category: &str = row.get(0);
             let json: &str = row.get(1);
-            let value =
-                serde_json::from_str(json).map_err(|_| "invalid PostgreSQL catalog JSON")?;
-            rows.add(category, value)?;
+            rows.add_json(category, json)?;
         }
     }
     tx.commit()
@@ -150,6 +242,7 @@ struct Rows {
     edges: Vec<Value>,
     definitions: Vec<Value>,
     metadata: Vec<(String, Value)>,
+    deferred: DeferredMetadata,
 }
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
@@ -157,6 +250,23 @@ fn field<'a>(row: &'a Value, key: &str) -> &'a str {
 }
 
 impl Rows {
+    fn add_json(&mut self, category: &str, data: &str) -> Result<(), String> {
+        let cold = match category {
+            "catalog_overload" => "catalog_overload",
+            "call_type" => "call_type",
+            "explicit_cast" => "explicit_cast",
+            _ => {
+                let value =
+                    serde_json::from_str(data).map_err(|_| "invalid PostgreSQL catalog JSON")?;
+                return self.add(category, value);
+            }
+        };
+        let group = self.deferred.groups.entry(cold).or_default();
+        group.json.push_str(data);
+        group.json.push('\n');
+        Ok(())
+    }
+
     fn add(&mut self, category: &str, mut value: Value) -> Result<(), String> {
         match category {
             "object" => {
@@ -180,12 +290,10 @@ impl Rows {
                 self.objects.push(value);
             }
             "column" => {
-                let col = value.as_object_mut().ok_or("invalid catalog column")?;
-                let oid = col.remove("typeOID").ok_or("missing catalog column type")?;
-                self.metadata.push((
-                    category.to_owned(),
-                    json!({"id": col["id"], "typeOID": oid}),
-                ));
+                let col = value.as_object().ok_or("invalid catalog column")?;
+                if !col.contains_key("typeOID") {
+                    return Err("missing catalog column type".into());
+                }
                 self.columns.push(value);
             }
             "edge" => self.edges.push(value),
@@ -271,6 +379,7 @@ impl Rows {
         Capture {
             snapshot,
             metadata: self.metadata,
+            deferred: self.deferred,
             version,
         }
     }
@@ -321,7 +430,7 @@ mod tests {
             json!({"id":"fk:1:1","constraintId":"fk:1","position":1}),
         )
         .unwrap();
-        let result = rows.finish("db", "stamp", None, None, vec![], 160000);
+        let mut result = rows.finish("db", "stamp", None, None, vec![], 160000);
         assert_eq!(
             result.snapshot["objects"][0],
             json!({"id":"f9","schema":"s","name":"f()",
@@ -331,6 +440,8 @@ mod tests {
             result.snapshot["objects"][1],
             json!({"id":"r2","schema":"s","name":"v","kind":"view"})
         );
+        assert_eq!(result.column_types().collect::<Vec<_>>(), [("c2_1", "23")]);
+        result.strip_column_types(true);
         assert!(result.snapshot["columns"][0].get("typeOID").is_none());
         assert_eq!(
             result.snapshot["definitions"][0],
@@ -340,8 +451,8 @@ mod tests {
         assert_eq!(
             result.metadata,
             vec![
-                ("column".into(), json!({"id":"c2_1","typeOID":"23"})),
-                ("routine".into(), routine)
+                ("routine".into(), routine),
+                ("column".into(), json!({"id":"c2_1","typeOID":"23"}))
             ]
         );
     }

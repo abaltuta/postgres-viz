@@ -371,6 +371,7 @@ mod tests {
             };
             let (snapshot, version, metadata) = serde_json::from_value(load("input")).unwrap();
             let c = Capture {
+                deferred: Default::default(),
                 snapshot,
                 version,
                 metadata,
@@ -453,18 +454,19 @@ mod tests {
         let definition =
             format!("CREATE FUNCTION s.capture() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$");
         let capture = Capture {
+            deferred: Default::default(),
             version: 160000,
             metadata: vec![(
                 "routine".into(),
                 json!({"id":"f","schema":"s","name":"capture","kind":"f",
-                "argRelations":[],"argTypes":[],"inputCount":0,"returnType":"2279","returns":"trigger",
-                "language":"plpgsql","body":body,"definition":definition}),
+            "argRelations":[],"argTypes":[],"inputCount":0,"returnType":"2279","returns":"trigger",
+            "language":"plpgsql","body":body,"definition":definition}),
             )],
             snapshot: json!({"objects":[{"id":"a","schema":"s","name":"origin","kind":"table"},
-                {"id":"b","schema":"s","name":"events","kind":"table"},
-                {"id":"tr","parentId":"a","kind":"trigger"},{"id":"f","kind":"function"}],
-                "columns":[{"id":"ca","objectId":"a","name":"key","position":1},{"id":"cb","objectId":"b","name":"actor","position":1}],
-                "relationships":[{"id":"executes|tr|f","kind":"executes","source":"tr","target":"f"}],"evidence":[]}),
+            {"id":"b","schema":"s","name":"events","kind":"table"},
+            {"id":"tr","parentId":"a","kind":"trigger"},{"id":"f","kind":"function"}],
+            "columns":[{"id":"ca","objectId":"a","name":"key","position":1},{"id":"cb","objectId":"b","name":"actor","position":1}],
+            "relationships":[{"id":"executes|tr|f","kind":"executes","source":"tr","target":"f"}],"evidence":[]}),
         };
         let (edges, proofs) = analyze(&capture).unwrap();
         assert_eq!(
@@ -490,6 +492,7 @@ mod tests {
         let definition =
             format!("CREATE PROCEDURE s.log_event(bigint) LANGUAGE {lang} AS $body$ {body} $body$");
         Capture {
+            deferred: Default::default(),
             version: 160000,
             metadata: vec![(
                 "routine".into(),
@@ -499,8 +502,8 @@ mod tests {
                 }),
             )],
             snapshot: json!({"objects":[{"id":"r1","schema":"s","name":"events","kind":"table"}],
-           "columns":[{"id":"c1","objectId":"r1","name":"when"},{"id":"c2","objectId":"r1","name":"actor"}],
-           "relationships":[],"evidence":[]}),
+                   "columns":[{"id":"c1","objectId":"r1","name":"when"},{"id":"c2","objectId":"r1","name":"actor"}],
+                   "relationships":[],"evidence":[]}),
         }
     }
     #[test]

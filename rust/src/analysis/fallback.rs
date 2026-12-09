@@ -112,12 +112,7 @@ impl<'a> Lookup<'a> {
             .map(|(_, r)| (false, r))
             .collect();
         routines.sort_by_key(|(_, r)| r["id"].as_str());
-        routines.extend(
-            c.metadata
-                .iter()
-                .filter(|(k, _)| k == "catalog_overload")
-                .map(|(_, r)| (true, r)),
-        );
+        routines.extend(c.inventory("catalog_overload").map(|r| (true, r)));
         Self {
             capture: c,
             routine: r,
@@ -300,6 +295,7 @@ mod tests {
 
     fn run(body: &str, routines: Vec<(String, Value)>, transition: Value) -> Changes {
         let c = Capture {
+            deferred: Default::default(),
             snapshot: json!({"relationships":[],"objects":[
                 {"id":"O","name":"orders","schema":"public","kind":"table"},
                 {"id":"C","name":"customers","schema":"public","kind":"table"},

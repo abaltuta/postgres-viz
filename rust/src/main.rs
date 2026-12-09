@@ -11,7 +11,6 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 fn save(path: &str, data: &Value) -> Result<(), String> {
-    snapshot::validate(data)?;
     for msg in data["diagnostics"]["warnings"]
         .as_array()
         .into_iter()
@@ -83,10 +82,10 @@ fn run() -> Result<(), Vec<u8>> {
                 args.values("exclude-schema"),
                 !args.enabled("no-fks"),
             )?;
+            snapshot::validate(&result)?;
             if let Some(path) = output {
                 return save(path, &result).map_err(String::into_bytes);
             }
-            snapshot::validate(&result)?;
             for warning in result["diagnostics"]["warnings"]
                 .as_array()
                 .into_iter()
@@ -124,10 +123,13 @@ fn run() -> Result<(), Vec<u8>> {
                 return Err("export-structure requires --out FILE".into());
             }
             let bytes = std::fs::read(file).map_err(|e| path_error("open", file, e))?;
-            let data = snapshot::read(&bytes)?;
             match command {
-                "open" => web::serve(bytes, !args.enabled("no-browser")),
+                "open" => {
+                    snapshot::read(&bytes)?;
+                    web::serve(bytes, !args.enabled("no-browser"))
+                }
                 "export-structure" => {
+                    let data = snapshot::read_structure(&bytes)?;
                     let dest = output.unwrap();
                     match same_file::is_same_file(file, dest) {
                         Ok(true) => {
@@ -141,11 +143,11 @@ fn run() -> Result<(), Vec<u8>> {
                         }
                         _ => {}
                     }
-                    save(dest, &snapshot::structure(&data))
+                    save(dest, &data)
                 }
-                "find" => print_output(snapshot::find(&data, &pos[0])?),
+                "find" => print_output(snapshot::find(&snapshot::read(&bytes)?, &pos[0])?),
                 "refs" => print_output(snapshot::refs(
-                    &data,
+                    &snapshot::read(&bytes)?,
                     args.get("column").or(args.get("object")).unwrap(),
                     args.get("column").is_some(),
                     args.get("direction").unwrap_or("incoming"),

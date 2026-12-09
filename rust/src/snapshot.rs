@@ -218,10 +218,17 @@ pub fn validate(s: &Value) -> Check {
     if !timestamp(field(s, "capturedAt")) {
         return Err("invalid capture timestamp".into());
     }
-    let mut ids = HashSet::new();
+    let objects_rows = rows(s, "objects");
+    let column_rows = rows(s, "columns");
+    let relationship_rows = rows(s, "relationships");
+    let definition_rows = rows(s, "definitions");
+    let evidence_rows = rows(s, "evidence");
+    let mut ids = HashSet::with_capacity(
+        objects_rows.len() + column_rows.len() + relationship_rows.len() + evidence_rows.len(),
+    );
     let mut insert = |id| !str::is_empty(id) && ids.insert(id);
-    let mut objects = HashMap::new();
-    for o in rows(s, "objects") {
+    let mut objects = HashMap::with_capacity(objects_rows.len());
+    for o in objects_rows {
         if !insert(field(o, "id")) || !OBJECT_KINDS.contains(&field(o, "kind")) {
             return Err(format!("invalid object {}", quote(field(o, "id"))));
         }
@@ -232,7 +239,7 @@ pub fn validate(s: &Value) -> Check {
             .get(id)
             .is_some_and(|o| matches!(field(o, "kind"), "table" | "foreign" | "view" | "matview"))
     };
-    for o in rows(s, "objects") {
+    for o in objects_rows {
         if let Some(parent) = o["parentId"].as_str()
             && (!relation(parent)
                 || !matches!(
@@ -243,9 +250,9 @@ pub fn validate(s: &Value) -> Check {
             return Err(format!("invalid parent for {}", quote(field(o, "id"))));
         }
     }
-    let mut cols = HashMap::new();
-    let mut positions = HashSet::new();
-    for c in rows(s, "columns") {
+    let mut cols = HashMap::with_capacity(column_rows.len());
+    let mut positions = HashSet::with_capacity(column_rows.len());
+    for c in column_rows {
         let owner = field(c, "objectId");
         let pos = number(&c["position"]).unwrap();
         if !insert(field(c, "id")) || !relation(owner) || pos < 1 || !positions.insert((owner, pos))
@@ -256,9 +263,9 @@ pub fn validate(s: &Value) -> Check {
     }
     let endpoint = |id: &str| objects.contains_key(id) || cols.contains_key(id);
     let origin = |r: &Value| matches!(field(r, "provenance"), "catalog" | "parsed" | "fallback");
-    let mut edges = HashMap::new();
+    let mut edges = HashMap::with_capacity(relationship_rows.len());
     let mut fks: HashMap<&str, (&str, HashSet<i64>)> = HashMap::new();
-    for r in rows(s, "relationships") {
+    for r in relationship_rows {
         let (source, target, kind) = (field(r, "source"), field(r, "target"), field(r, "kind"));
         if !insert(field(r, "id"))
             || !endpoint(source)
@@ -293,8 +300,8 @@ pub fn validate(s: &Value) -> Check {
             return Err(format!("missing foreign key position on {constraint}"));
         }
     }
-    let mut lengths = HashMap::new();
-    for d in rows(s, "definitions") {
+    let mut lengths = HashMap::with_capacity(definition_rows.len());
+    for d in definition_rows {
         let owner = field(d, "ownerId");
         if !objects.contains_key(owner)
             || lengths
@@ -304,7 +311,7 @@ pub fn validate(s: &Value) -> Check {
             return Err(format!("invalid definition {}", quote(owner)));
         }
     }
-    for e in rows(s, "evidence") {
+    for e in evidence_rows {
         let owner = field(e, "ownerId");
         let len = lengths.get(owner);
         if !insert(field(e, "id"))
@@ -344,9 +351,14 @@ fn retain(row: &mut Value, fields: &[&str]) {
         .retain(|k, _| fields.contains(&k.as_str()));
 }
 
-pub fn read(bytes: &[u8]) -> Result<Value, String> {
-    let mut s = json::decode(bytes).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+fn read_validated(bytes: &[u8]) -> Result<Value, String> {
+    let s = json::decode(bytes).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
     validate(&s)?;
+    Ok(s)
+}
+
+pub fn read(bytes: &[u8]) -> Result<Value, String> {
+    let mut s = read_validated(bytes)?;
     retain(
         &mut s,
         &[
@@ -392,7 +404,13 @@ pub fn read(bytes: &[u8]) -> Result<Value, String> {
             }
         }
     }
-    let procedures: HashSet<String> = rows(&s, "definitions")
+    normalize_procedures(&mut s);
+    Ok(s)
+}
+
+fn normalize_procedures(s: &mut Value) {
+    let mut objects = s["objects"].take();
+    let procedures: HashSet<&str> = rows(s, "definitions")
         .iter()
         .filter(|d| {
             let mut words = field(d, "sql").split_ascii_whitespace();
@@ -415,20 +433,47 @@ pub fn read(bytes: &[u8]) -> Result<Value, String> {
                 && (words.next().is_some()
                     || field(d, "sql").ends_with(|c: char| c.is_ascii_whitespace()))
         })
-        .map(|d| field(d, "ownerId").to_owned())
+        .map(|d| field(d, "ownerId"))
         .collect();
-    for o in s["objects"].as_array_mut().unwrap() {
-        if o["kind"] == "function" && procedures.contains(field(o, "id")) {
-            o["kind"] = json!("procedure");
+    if !procedures.is_empty() {
+        for o in objects.as_array_mut().unwrap() {
+            if o["kind"] == "function" && procedures.contains(field(o, "id")) {
+                o["kind"] = json!("procedure");
+            }
         }
     }
-    Ok(s)
+    s["objects"] = objects;
 }
 
-pub fn structure(s: &Value) -> Value {
-    let mut objects = s["objects"].clone();
-    for o in objects.as_array_mut().unwrap() {
+pub fn read_structure(bytes: &[u8]) -> Result<Value, String> {
+    let mut s = read_validated(bytes)?;
+    normalize_procedures(&mut s);
+    Ok(structure(s))
+}
+
+fn structure(mut s: Value) -> Value {
+    retain(
+        &mut s,
+        &[
+            "format",
+            "version",
+            "capturedAt",
+            "database",
+            "schemas",
+            "objects",
+            "columns",
+            "relationships",
+            "definitions",
+            "evidence",
+            "diagnostics",
+        ],
+    );
+    for o in s["objects"].as_array_mut().unwrap() {
         o.as_object_mut().unwrap().remove("detail");
     }
-    json!({"format":s["format"],"version":s["version"],"capturedAt":s["capturedAt"],"database":s["database"],"schemas":s["schemas"],"objects":objects,"columns":s["columns"],"relationships":s["relationships"],"definitions":[],"evidence":[],"diagnostics":{"warnings":[],"unresolved":[]}})
+    s["definitions"] = Value::Array(Vec::new());
+    s["evidence"] = Value::Array(Vec::new());
+    s["diagnostics"]["warnings"] = Value::Array(Vec::new());
+    s["diagnostics"]["unresolved"] = Value::Array(Vec::new());
+    s
 }

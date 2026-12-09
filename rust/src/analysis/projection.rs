@@ -6,6 +6,8 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Location;
+use std::borrow::Cow;
+use std::fmt::Write;
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
@@ -14,12 +16,13 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 #[test]
 fn records_column_reads_and_lineage_for_a_scalar_projection() {
     let input = Capture {
+        deferred: Default::default(),
         version: 160000,
         metadata: vec![],
         snapshot: json!({"objects":[{"id":"r1","schema":"s","name":"tbl","kind":"table"},{"id":"r2","schema":"s","name":"v","kind":"view"}],
-          "columns":[{"id":"c1","name":"x","objectId":"r1","position":1},{"id":"c2","name":"y","objectId":"r2","position":1}],
-          "relationships":[{"id":"selects|r2|c1","source":"r2","target":"c1","kind":"selects","provenance":"catalog"}],
-          "definitions":[{"ownerId":"r2","sql":" SELECT x + 1 AS y FROM s.tbl;"}]}),
+      "columns":[{"id":"c1","name":"x","objectId":"r1","position":1},{"id":"c2","name":"y","objectId":"r2","position":1}],
+      "relationships":[{"id":"selects|r2|c1","source":"r2","target":"c1","kind":"selects","provenance":"catalog"}],
+      "definitions":[{"ownerId":"r2","sql":" SELECT x + 1 AS y FROM s.tbl;"}]}),
     };
     let (rels, proofs) = analyze(&input).unwrap();
     assert_eq!(rels[0]["id"], "selects|c2|c1");
@@ -30,6 +33,7 @@ fn records_column_reads_and_lineage_for_a_scalar_projection() {
 #[test]
 fn joined_columns_and_filter_have_distinct_evidence_and_lineage() {
     let input = Capture {
+        deferred: Default::default(),
         version: 160000,
         metadata: vec![],
         snapshot: json!({
@@ -58,11 +62,21 @@ fn joined_columns_and_filter_have_distinct_evidence_and_lineage() {
     );
 }
 
+#[test]
+fn normalizes_and_truncates_source_lines_by_character() {
+    let text = format!("  α\t β    {}   ", "é".repeat(240));
+    let expected = format!("α β {}", "é".repeat(236));
+    assert_eq!(snippet(&text), expected);
+    let canonical = format!("   {} β   ", "é".repeat(240));
+    assert_eq!(snippet(&canonical), "é".repeat(240));
+}
+
 struct Catalog<'a> {
     objects: HashMap<&'a str, &'a Value>,
     relations: HashMap<(&'a str, &'a str), &'a str>,
     visible: HashMap<&'a str, &'a str>,
     columns: HashMap<&'a str, Vec<&'a Value>>,
+    named_columns: HashMap<&'a str, HashMap<&'a str, &'a str>>,
     dependencies: HashSet<(&'a str, &'a str)>,
     set_ops: HashSet<&'a str>,
 }
@@ -75,6 +89,7 @@ impl<'a> Catalog<'a> {
             relations: HashMap::new(),
             visible: HashMap::new(),
             columns: HashMap::new(),
+            named_columns: HashMap::new(),
             dependencies: HashSet::new(),
             set_ops: HashSet::new(),
         };
@@ -118,12 +133,12 @@ impl<'a> Catalog<'a> {
 fn references<'a>(
     expr: &'a Expr,
     set_ops: &HashSet<&str>,
-    found: &mut Vec<&'a [Ident]>,
+    found: &mut impl FnMut(&'a [Ident]) -> Option<()>,
 ) -> Option<()> {
     use sqlparser::ast::BinaryOperator::*;
     match expr {
-        Expr::Identifier(id) => found.push(std::slice::from_ref(id)),
-        Expr::CompoundIdentifier(ids) => found.push(ids),
+        Expr::Identifier(id) => found(std::slice::from_ref(id))?,
+        Expr::CompoundIdentifier(ids) => found(ids)?,
         Expr::Value(_) => {}
         Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => references(inner, set_ops, found)?,
         Expr::BinaryOp { left, op, right }
@@ -141,7 +156,7 @@ fn references<'a>(
                     | GtEq
                     | And
                     | Or
-            ) && !set_ops.contains(op.to_string().as_str()) =>
+            ) && (set_ops.is_empty() || !set_ops.contains(op.to_string().as_str())) =>
         {
             references(left, set_ops, found)?;
             references(right, set_ops, found)?;
@@ -152,47 +167,92 @@ fn references<'a>(
 }
 
 struct Source<'a> {
-    lines: Vec<&'a str>,
-    offsets: Vec<usize>,
+    lines: Vec<Line<'a>>,
+}
+
+struct Line<'a> {
+    sql: &'a str,
+    offset: usize,
+    snippet: Option<Cow<'a, str>>,
+}
+
+fn snippet(line: &str) -> Cow<'_, str> {
+    let line = line.trim();
+    let mut space = false;
+    for (index, (offset, ch)) in line.char_indices().enumerate() {
+        if index == 240 {
+            return Cow::Borrowed(&line[..offset]);
+        }
+        if ch.is_whitespace() {
+            if ch != ' ' || space {
+                let mut words = line.split_whitespace();
+                let mut normalized = String::with_capacity(line.len().min(240));
+                normalized.extend(
+                    words
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
+                        .take(240),
+                );
+                return Cow::Owned(normalized);
+            }
+            space = true;
+        } else {
+            space = false;
+        }
+    }
+    Cow::Borrowed(line)
 }
 
 impl<'a> Source<'a> {
     fn new(sql: &'a str) -> Self {
-        let lines: Vec<_> = sql.split('\n').collect();
         let mut offset = 0;
-        let offsets = lines
-            .iter()
+        let lines = sql
+            .split('\n')
             .map(|line| {
                 let start = offset;
                 offset += line.encode_utf16().count() + 1;
-                start
+                Line {
+                    sql: line,
+                    offset: start,
+                    snippet: None,
+                }
             })
             .collect();
-        Self { lines, offsets }
+        Self { lines }
     }
     fn position(&self, loc: Location) -> Option<usize> {
-        let i = usize::try_from(loc.line).ok()?.checked_sub(1)?;
+        let line = self
+            .lines
+            .get(usize::try_from(loc.line).ok()?.checked_sub(1)?)?;
         let col = usize::try_from(loc.column).ok()?.checked_sub(1)?;
         Some(
-            self.offsets.get(i)?
-                + self
-                    .lines
-                    .get(i)?
+            line.offset
+                + line
+                    .sql
                     .chars()
                     .take(col)
                     .map(char::len_utf16)
                     .sum::<usize>(),
         )
     }
+
+    fn snippet(&mut self, loc: Location) -> Option<&str> {
+        let line = self
+            .lines
+            .get_mut(usize::try_from(loc.line).ok()?.checked_sub(1)?)?;
+        Some(line.snippet.get_or_insert_with(|| snippet(line.sql)))
+    }
 }
 
 struct Binding<'a> {
+    relation: &'a str,
     schema: Option<&'a str>,
     name: &'a str,
-    columns: HashMap<&'a str, &'a str>,
 }
 
-fn bind<'a>(c: &Catalog<'a>, from: &'a TableFactor) -> Option<Binding<'a>> {
+fn bind<'a: 'b, 'b>(c: &mut Catalog<'a>, from: &'b TableFactor) -> Option<Binding<'b>> {
     let TableFactor::Table {
         name,
         alias,
@@ -204,14 +264,12 @@ fn bind<'a>(c: &Catalog<'a>, from: &'a TableFactor) -> Option<Binding<'a>> {
     else {
         return None;
     };
-    let parts: Vec<_> = name
-        .0
-        .iter()
-        .map(|p| p.as_ident().map(|id| id.value.as_str()))
-        .collect::<Option<_>>()?;
-    let rel = match parts.as_slice() {
-        [schema, table] => *c.relations.get(&(*schema, *table))?,
-        [table] => *c.visible.get(table)?,
+    let rel = match name.0.as_slice() {
+        [schema, table] => *c.relations.get(&(
+            schema.as_ident()?.value.as_str(),
+            table.as_ident()?.value.as_str(),
+        ))?,
+        [table] => *c.visible.get(table.as_ident()?.value.as_str())?,
         _ => return None,
     };
     let table = c.objects.get(rel)?;
@@ -220,21 +278,22 @@ fn bind<'a>(c: &Catalog<'a>, from: &'a TableFactor) -> Option<Binding<'a>> {
         Some(_) => return None,
         None => (Some(text(table, "schema")), text(table, "name")),
     };
-    let columns = c
-        .columns
-        .get(rel)?
-        .iter()
-        .map(|col| (text(col, "name"), text(col, "id")))
-        .collect();
+    let columns = c.columns.get(rel)?;
+    c.named_columns.entry(rel).or_insert_with(|| {
+        columns
+            .iter()
+            .map(|col| (text(col, "name"), text(col, "id")))
+            .collect()
+    });
     Some(Binding {
+        relation: rel,
         schema,
         name,
-        columns,
     })
 }
 
 struct View<'a, 'b> {
-    catalog: &'b Catalog<'a>,
+    catalog: &'b mut Catalog<'a>,
     owner: &'b str,
     source: Source<'b>,
     tables: Vec<Binding<'b>>,
@@ -242,11 +301,8 @@ struct View<'a, 'b> {
 }
 
 impl<'a, 'b> View<'a, 'b> {
-    fn read(&mut self, expr: &Expr) -> Option<Vec<&'b str>> {
-        let mut refs = Vec::new();
-        references(expr, &self.catalog.set_ops, &mut refs)?;
-        let mut origins = Vec::new();
-        for ids in refs {
+    fn read(&mut self, expr: &Expr, mut origin: impl FnMut(&str)) -> Option<()> {
+        references(expr, &self.catalog.set_ops, &mut |ids| {
             let col = ids.last()?;
             let mut candidates = self
                 .tables
@@ -259,7 +315,7 @@ impl<'a, 'b> View<'a, 'b> {
                     }
                     _ => false,
                 })
-                .filter_map(|t| t.columns.get(col.value.as_str()));
+                .filter_map(|t| self.catalog.named_columns[t.relation].get(col.value.as_str()));
             let target = *candidates.next()?;
             if candidates.next().is_some()
                 || !self.catalog.dependencies.contains(&(self.owner, target))
@@ -267,29 +323,47 @@ impl<'a, 'b> View<'a, 'b> {
                 return None;
             }
             let first = ids.first()?.span.start;
-            let snippet: String = self
-                .source
-                .lines
-                .get(first.line.checked_sub(1)? as usize)?
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(240)
-                .collect();
+            let start = self.source.position(first)?;
+            let end = self.source.position(col.span.end)?;
+            let snippet = self.source.snippet(first)?;
             let index = self.proofs.len();
-            self.proofs.push(json!({"id":format!("e{index}"),"ownerId":self.owner,"relationshipId":format!("selects|{}|{target}",self.owner),
-                "provenance":"parsed","snippet":snippet,"start":self.source.position(first)?,"end":self.source.position(col.span.end)?}));
-            if !origins.contains(&target) {
-                origins.push(target);
-            }
-        }
-        Some(origins)
+            let mut proof_id =
+                String::with_capacity(2 + index.checked_ilog10().unwrap_or(0) as usize);
+            write!(&mut proof_id, "e{index}").unwrap();
+            self.proofs.push(record([
+                ("id", proof_id.into()),
+                ("ownerId", self.owner.into()),
+                ("relationshipId", select_id(self.owner, target).into()),
+                ("provenance", "parsed".into()),
+                ("snippet", snippet.into()),
+                ("start", start.into()),
+                ("end", end.into()),
+            ]));
+            origin(target);
+            Some(())
+        })
     }
 }
 
+fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let mut row = serde_json::Map::new();
+    for (key, value) in fields {
+        row.insert(key.to_owned(), value);
+    }
+    Value::Object(row)
+}
+
+fn select_id(source: &str, target: &str) -> String {
+    let mut id = String::with_capacity("selects||".len() + source.len() + target.len());
+    id.push_str("selects|");
+    id.push_str(source);
+    id.push('|');
+    id.push_str(target);
+    id
+}
+
 fn view(
-    c: &Catalog,
+    c: &mut Catalog,
     owner: &str,
     sql: &str,
     edges: &mut Vec<Value>,
@@ -335,24 +409,24 @@ fn view(
         if !v.tables.is_empty() && !from.joins.is_empty() {
             return None;
         }
-        v.tables.push(bind(c, &from.relation)?);
+        v.tables.push(bind(v.catalog, &from.relation)?);
         for join in &from.joins {
-            v.tables.push(bind(c, &join.relation)?);
+            v.tables.push(bind(v.catalog, &join.relation)?);
             match &join.join_operator {
                 JoinOperator::Join(JoinConstraint::On(on))
                 | JoinOperator::Inner(JoinConstraint::On(on)) => {
-                    v.read(on)?;
+                    v.read(on, |_| {})?;
                 }
                 JoinOperator::CrossJoin(JoinConstraint::None) => {}
                 _ => return None,
             }
         }
     }
-    let output = c.columns.get(owner)?;
-    if output.len() != select.projection.len() {
+    if v.catalog.columns.get(owner)?.len() != select.projection.len() {
         return None;
     }
-    for (i, (item, output)) in select.projection.iter().zip(output).enumerate() {
+    for (i, item) in select.projection.iter().enumerate() {
+        let output = v.catalog.columns[owner][i];
         if output["position"].as_u64() != Some((i + 1) as u64) {
             return None;
         }
@@ -361,24 +435,37 @@ fn view(
             _ => return None,
         };
         let out = text(output, "id");
-        for target in v.read(expr)? {
-            edges.push(json!({"id":format!("selects|{out}|{target}"),"kind":"selects","source":out,"target":target,"provenance":"parsed"}));
-        }
+        let first = edges.len();
+        v.read(expr, |target| {
+            if !edges[first..].iter().any(|e| text(e, "target") == target) {
+                edges.push(record([
+                    ("id", select_id(out, target).into()),
+                    ("kind", "selects".into()),
+                    ("source", out.into()),
+                    ("target", target.into()),
+                    ("provenance", "parsed".into()),
+                ]));
+            }
+        })?;
     }
     if let Some(predicate) = &select.selection {
-        v.read(predicate)?;
+        v.read(predicate, |_| {})?;
     }
     Some(())
 }
 
 pub(super) fn analyze(input: &Capture) -> Option<(Vec<Value>, Vec<Value>)> {
-    let catalog = Catalog::new(input)?;
+    let definitions = input.snapshot["definitions"].as_array()?;
     let (mut edges, mut proofs) = (Vec::new(), Vec::new());
-    for def in input.snapshot["definitions"].as_array()? {
+    if definitions.is_empty() {
+        return Some((edges, proofs));
+    }
+    let mut catalog = Catalog::new(input)?;
+    for def in definitions {
         let owner = text(def, "ownerId");
         let sql = text(def, "sql");
         match text(catalog.objects.get(owner)?, "kind") {
-            "view" | "matview" => view(&catalog, owner, sql, &mut edges, &mut proofs)?,
+            "view" | "matview" => view(&mut catalog, owner, sql, &mut edges, &mut proofs)?,
             "function" | "procedure" | "index" | "policy" | "trigger" => {}
             _ => return None,
         }

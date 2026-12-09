@@ -63,8 +63,9 @@ fn derived_policy_stars_report_only_owner_origins_in_projection_order() {
     use serde_json::json;
     let owner = json!({"id":"p","parentId":"t","kind":"policy","name":"read_subset"});
     let cap = Capture {
+        deferred: Default::default(),
         snapshot: json!({"objects":[{"id":"t","kind":"table","name":"items","schema":"s"},owner],
-        "columns":[{"id":"a","objectId":"t","name":"a"},{"id":"b","objectId":"t","name":"b"},{"id":"c","objectId":"t","name":"c"}]}),
+    "columns":[{"id":"a","objectId":"t","name":"a"},{"id":"b","objectId":"t","name":"b"},{"id":"c","objectId":"t","name":"c"}]}),
         metadata: vec![],
         version: 160000,
     };

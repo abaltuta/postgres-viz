@@ -215,16 +215,14 @@ fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
     if builtin {
         let mut candidates = a
             .capture
-            .metadata
-            .iter()
-            .filter(|(kind, row)| {
-                kind == "catalog_overload"
-                    && row["name"] == *name
+            .inventory("catalog_overload")
+            .filter(|row| {
+                row["name"] == *name
                     && row["schema"] == "pg_catalog"
                     && accepts_positional(row, list(&call["args"]).len())
             })
             .peekable();
-        if candidates.peek().is_some() && candidates.all(|(_, row)| row["aggregate"] == true) {
+        if candidates.peek().is_some() && candidates.all(|row| row["aggregate"] == true) {
             return FunctionShape::Aggregate;
         }
         if a.capture
