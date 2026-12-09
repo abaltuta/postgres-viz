@@ -98,9 +98,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: |
-          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
-            echo "$TAG is already published; keeping its release assets."
-          else
-            gh release create "$TAG" release/assets/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
-          fi
+        run: gh release create "$TAG" release/assets/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes

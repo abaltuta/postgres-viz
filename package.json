@@ -1,6 +1,6 @@
 {
   "name": "postgres-viz",
-  "version": "0.20.0",
+  "version": "0.20.1",
   "license": "MIT",
   "description": "Capture PostgreSQL dependencies and explore them offline.",
   "private": true,
