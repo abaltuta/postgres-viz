@@ -22,7 +22,7 @@ Runtime-built SQL, ambiguous calls, and caller-dependent search paths can leave 
 [Download the latest release](https://github.com/abaltuta/postgres-viz/releases/latest) for macOS, Linux, or Windows. With mise, install and launch the demo in two commands.
 
 ```sh
-mise use -g github:abaltuta/postgres-viz@0.2.0
+mise use -g github:abaltuta/postgres-viz@0.11.4
 postgres-viz demo
 ```
 

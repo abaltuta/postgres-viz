@@ -1,16 +1,16 @@
 {
-  "version": "0.2.0",
+  "version": "0.11.4",
   "description": "Explore PostgreSQL dependencies in an offline viewer.",
   "homepage": "https://github.com/abaltuta/postgres-viz",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/abaltuta/postgres-viz/releases/download/v0.2.0/postgres-viz-windows-amd64.zip",
-      "hash": "a1327ba19bb4590475bcc224cbb4d254dbe1a8213894d58a95c10c60d2c152f7"
+      "url": "https://github.com/abaltuta/postgres-viz/releases/download/v0.11.4/postgres-viz-windows-amd64.zip",
+      "hash": "03b7569294c05598f0e6265ce71fef0918761d668643b1d977dcb1bdbced0703"
     },
     "arm64": {
-      "url": "https://github.com/abaltuta/postgres-viz/releases/download/v0.2.0/postgres-viz-windows-arm64.zip",
-      "hash": "6689fe41f3f6f84bf7493e09d82c259c17d4f4d0430569deb0ad7b0c09fb115d"
+      "url": "https://github.com/abaltuta/postgres-viz/releases/download/v0.11.4/postgres-viz-windows-arm64.zip",
+      "hash": "95e1c3de6dd14468f5394ca0d464ec9ac2d0ec50f0743524101009991c582951"
     }
   },
   "bin": "postgres-viz.exe"
