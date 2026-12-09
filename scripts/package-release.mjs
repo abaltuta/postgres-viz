@@ -9,8 +9,7 @@ const output = resolve("release/assets");
 await mkdir(output, { recursive: true });
 const stage = await mkdtemp(resolve("release/.pack-"));
 const artifacts = [];
-const host = (process.platform === "win32" ? "windows" : process.platform) + "-" +
-  (process.arch === "x64" ? "amd64" : process.arch);
+const hostOnly = process.argv.includes("--host");
 
 function zip(name, cwd, files) {
   execFileSync("zip", ["-q", "-X", "-9", join(stage, name), ...files], { cwd });
@@ -27,20 +26,17 @@ try {
       ["amd64", "x64"],
       ["arm64", "arm64"],
     ]) {
+      if (hostOnly && (vscodeOS !== process.platform || vscodeArch !== process.arch)) continue;
       const platform = os + "-" + arch;
-      if (process.argv.includes("--host") && platform !== host) continue;
-      const suffix = os === "windows" ? ".exe" : "";
-      const binaries = ["postgres-viz" + suffix, "postgres-viz-analyzer" + suffix];
+      const binary = os === "windows" ? "postgres-viz.exe" : "postgres-viz";
       const notice = "THIRD-PARTY-NOTICES.txt";
       const cli = join(stage, platform);
       await mkdir(cli);
-      for (const binary of binaries) {
-        await cp(join("release", platform, binary), join(cli, binary));
-        if (os !== "windows") await chmod(join(cli, binary), 0o755);
-      }
+      await cp(join("release", platform, binary), join(cli, binary));
+      if (os !== "windows") await chmod(join(cli, binary), 0o755);
       await cp(join("release", platform, notice), join(cli, notice));
       await cp("LICENSE", join(cli, "LICENSE"));
-      zip("postgres-viz-" + platform + ".zip", cli, [...binaries, "LICENSE", notice]);
+      zip("postgres-viz-" + platform + ".zip", cli, [binary, "LICENSE", notice]);
 
       const extension = join(cli, "extension");
       await mkdir(join(extension, "dist"), { recursive: true });
@@ -49,7 +45,7 @@ try {
       await cp("LICENSE", join(extension, "LICENSE"));
       await cp("editors/vscode/dist/extension.js", join(extension, "dist/extension.js"));
       await cp("dist/viewer", join(extension, "dist/viewer"), { recursive: true });
-      for (const binary of binaries) await cp(join(cli, binary), join(extension, "dist", binary));
+      await cp(join(cli, binary), join(extension, "dist", binary));
       await cp(join(cli, notice), join(extension, notice));
       const target = vscodeOS + "-" + vscodeArch;
       const name = "postgres-viz-" + target + ".vsix";

@@ -1,12 +1,16 @@
 use serde_json::Value;
 use std::io::{self, Write};
 
+pub(crate) mod value;
+use value::{JsonValue, Kind};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Record {
     Snapshot,
     Filters,
     Object,
     Column,
+    CatalogColumn,
     Relationship,
     Definition,
     Evidence,
@@ -36,6 +40,7 @@ impl Record {
             Self::Filters => &["include", "exclude"],
             Self::Object => &["id", "schema", "name", "kind", "parentId", "detail"],
             Self::Column => &["id", "objectId", "name", "type", "position"],
+            Self::CatalogColumn => &["id", "objectId", "name", "type", "position", "typeOID"],
             Self::Relationship => &[
                 "id",
                 "source",
@@ -83,7 +88,7 @@ impl Record {
         }
     }
 
-    fn child(self, key: &str) -> Option<Self> {
+    pub(crate) fn child(self, key: &str) -> Option<Self> {
         Some(match key {
             "schemas" => Self::Filters,
             "objects" => Self::Object,
@@ -98,19 +103,19 @@ impl Record {
         })
     }
 
-    fn omit(self, key: &str, v: &Value) -> bool {
+    fn omit(self, key: &str, v: &impl JsonValue) -> bool {
         match key {
             "databaseIdentity" | "parentId" | "detail" | "constraintId" | "definition" => {
                 v.as_str().is_none_or(str::is_empty)
             }
-            "candidateIds" => v.as_array().is_none_or(Vec::is_empty),
+            "candidateIds" => v.as_array().is_none_or(<[_]>::is_empty),
             "position" if self != Self::Column => v.as_f64() == Some(0.0),
             "start" | "end" => v.is_null(),
             _ => false,
         }
     }
 
-    fn write<W: Write>(self, w: &mut W, row: &Value) -> io::Result<()> {
+    fn write<W: Write>(self, w: &mut W, row: &impl JsonValue) -> io::Result<()> {
         w.write_all(b"{")?;
         let mut first = true;
         for &key in self.fields() {
@@ -182,9 +187,9 @@ pub(crate) fn json_string(s: &str) -> String {
     String::from_utf8(buf).expect("JSON is UTF-8")
 }
 
-fn value<W: Write>(w: &mut W, v: &Value, record: Option<Record>) -> io::Result<()> {
-    match v {
-        Value::Array(items) => {
+fn value<W: Write>(w: &mut W, v: &impl JsonValue, record: Option<Record>) -> io::Result<()> {
+    match v.kind() {
+        Kind::Array(items) => {
             w.write_all(b"[")?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
@@ -194,26 +199,26 @@ fn value<W: Write>(w: &mut W, v: &Value, record: Option<Record>) -> io::Result<(
             }
             w.write_all(b"]")
         }
-        Value::Object(_) => record.expect("validated snapshot record").write(w, v),
-        Value::Null => w.write_all(b"null"),
-        Value::String(s) => string(w, s),
-        Value::Number(n) => write!(
+        Kind::Object => record.expect("validated snapshot record").write(w, v),
+        Kind::Null => w.write_all(b"null"),
+        Kind::String(s) => string(w, s),
+        Kind::Number(n) => write!(
             w,
             "{}",
             n.as_i64().unwrap_or_else(|| n.as_f64().unwrap() as i64)
         ),
-        Value::Bool(v) => w.write_all(if *v { b"true" } else { b"false" }),
+        Kind::Bool(v) => w.write_all(if v { b"true" } else { b"false" }),
     }
 }
 
 /// Write a validated v1 snapshot in the CLI file format.
-pub fn write_snapshot<W: Write>(mut writer: W, data: &Value) -> io::Result<()> {
+pub fn write_snapshot<W: Write>(mut writer: W, data: &impl JsonValue) -> io::Result<()> {
     Record::Snapshot.write(&mut writer, data)?;
     writer.write_all(b"\n")
 }
 
 /// Encode a validated snapshot for a live viewer response.
-pub fn marshal_snapshot(data: &Value) -> Vec<u8> {
+pub fn marshal_snapshot(data: &impl JsonValue) -> Vec<u8> {
     let mut out = Vec::new();
     Record::Snapshot
         .write(&mut out, data)

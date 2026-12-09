@@ -14,23 +14,8 @@ async function noticesIn(dir, label, extra = []) {
   );
 }
 
-export async function thirdPartyNotices(cargo, go, vendoredTLS) {
+export async function thirdPartyNotices(cargo, vendoredTLS) {
   const capture = (tool, args) => execFileSync(tool, args, { encoding: "utf8" }).trim();
-  const goRoot = capture(go, ["env", "GOROOT"]);
-  const modules = capture(go, [
-    "list",
-    "-deps",
-    "-f",
-    "{{with .Module}}{{if not .Main}}{{.Path}}\t{{.Version}}\t{{.Dir}}{{end}}{{end}}",
-    "./rust/compat",
-  ]);
-  const notices = [await readFile(join(goRoot, "LICENSE"), "utf8")];
-  notices.push(...(await noticesIn("internal/pgquery", "Go PostgreSQL parser")));
-  for (const line of [...new Set(modules.split("\n").filter(Boolean))].sort()) {
-    const [module, version, dir] = line.split("\t");
-    const extra = module === "github.com/pganalyze/pg_query_go/v6" ? ["parser/COPYRIGHT"] : [];
-    notices.push(...(await noticesIn(dir, `${module} ${version}`, extra)));
-  }
   const rustc = process.env.RUSTC || "rustc";
   const host = capture(rustc, ["-vV"])
     .split("\n")
@@ -73,8 +58,6 @@ export async function thirdPartyNotices(cargo, go, vendoredTLS) {
   const rustDoc = join(capture(rustc, ["--print", "sysroot"]), "share/doc/rust");
   return (
     [
-      "Go runtime and analyzer dependencies",
-      ...notices,
       "Rust standard library",
       await readFile(join(rustDoc, "COPYRIGHT-library.html"), "utf8"),
       "Rust dependencies",

@@ -1,5 +1,6 @@
 use super::{Changes, parser::Parser, query};
-use crate::catalog::Capture;
+use crate::catalog::{Capture, CaptureData};
+use crate::wire::value::JsonValue;
 use serde_json::{Value, json};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
@@ -115,7 +116,7 @@ struct Catalog<'a> {
 }
 
 impl<'a> Catalog<'a> {
-    fn new(snapshot: &'a Value) -> Option<Self> {
+    fn new(snapshot: &'a impl JsonValue) -> Option<Self> {
         let mut relations = HashMap::new();
         for o in snapshot["objects"].as_array()? {
             if matches!(
@@ -142,7 +143,7 @@ impl<'a> Catalog<'a> {
             .as_array()?
             .iter()
             .filter(|r| {
-                r["provenance"] == "catalog"
+                r["provenance"].as_str() == Some("catalog")
                     && matches!(r["kind"].as_str(), Some("depends-on" | "calls"))
             })
             .filter_map(|r| r["source"].as_str())
@@ -223,6 +224,29 @@ fn statement(tokens: &[Lexeme], pl: bool) -> Option<&[Lexeme]> {
 }
 
 pub(super) fn analyze(capture: &Capture, parser: &mut Parser) -> Option<Changes> {
+    analyze_with(capture, |r, changes| {
+        if r["hasSQLBody"] == true {
+            query::standard(capture, parser, r, changes)?;
+        } else if r["language"] == "plpgsql" {
+            pl::analyze(capture, parser, r, changes)?;
+        } else if query::routine(capture, parser, r, changes).is_none() {
+            if !parser.sql_rejected(r["body"].as_str()?)? {
+                return None;
+            }
+            fallback::analyze(capture, parser, r, changes)?;
+        }
+        Some(())
+    })
+}
+
+pub(super) fn analyze_simple(capture: &CaptureData<impl JsonValue>) -> Option<Changes> {
+    analyze_with(capture, |_, _| None)
+}
+
+fn analyze_with(
+    capture: &CaptureData<impl JsonValue>,
+    mut complex: impl FnMut(&Value, &mut Changes) -> Option<()>,
+) -> Option<Changes> {
     let mut routines: Vec<_> = capture
         .metadata
         .iter()
@@ -247,17 +271,10 @@ pub(super) fn analyze(capture: &Capture, parser: &mut Parser) -> Option<Changes>
             if catalog.standard_dependencies.contains(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
-                query::standard(capture, parser, r, &mut changes)?;
+                complex(r, &mut changes)?;
             }
         } else if simple(r, &catalog, &mut changes, &mut seen).is_none() {
-            if r["language"] == "plpgsql" {
-                pl::analyze(capture, parser, r, &mut changes)?;
-            } else if query::routine(capture, parser, r, &mut changes).is_none() {
-                if !parser.sql_rejected(r["body"].as_str()?)? {
-                    return None;
-                }
-                fallback::analyze(capture, parser, r, &mut changes)?;
-            }
+            complex(r, &mut changes)?;
         }
     }
     Some(changes)

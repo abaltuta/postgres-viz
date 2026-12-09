@@ -44,7 +44,7 @@ impl<'a> Labels<'a> {
                 (name, "")
             };
             let prefix = match o["parentId"].as_str().and_then(|id| objects.get(id)) {
-                Some(parent) if matches!(kind, "constraint" | "trigger" | "policy") => format!(
+                Some(&parent) if matches!(kind, "constraint" | "trigger" | "policy") => format!(
                     "{}.{}",
                     identifier(field(parent, "schema")),
                     identifier(field(parent, "name"))
@@ -126,7 +126,7 @@ fn endpoint<'a>(
         return rows(s, "columns")
             .iter()
             .rev()
-            .find(|c| {
+            .find(|&c| {
                 let parent = labels.objects[field(c, "objectId")];
                 field(parent, "schema") == schema
                     && field(parent, "name") == table
@@ -144,7 +144,7 @@ fn endpoint<'a>(
     }
     let mut matches = rows(s, "objects")
         .iter()
-        .filter(|o| labels.names[field(o, "id")].as_bytes() == selector);
+        .filter(|&o| labels.names[field(o, "id")].as_bytes() == selector);
     let object = matches.next().ok_or_else(missing)?;
     if let Some(other) = matches.next() {
         return Err(format!(

@@ -1,18 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { cp, mkdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { thirdPartyNotices } from "./third-party-notices.mjs";
 
 const cargo = process.env.CARGO || "cargo";
-const go = process.env.GO || "go";
-const { GOHOSTARCH: arch, GOHOSTOS: os } = JSON.parse(
-  execFileSync(go, ["env", "-json", "GOHOSTOS", "GOHOSTARCH"]),
-);
+const os = process.platform === "win32" ? "windows" : process.platform;
+const arch = { x64: "amd64", ia32: "386" }[process.arch] ?? process.arch;
 const release = process.argv.includes("--release");
-const suffix = os === "windows" ? ".exe" : "";
-const names = ["postgres-viz" + suffix, "postgres-viz-analyzer" + suffix];
+const name = os === "windows" ? "postgres-viz.exe" : "postgres-viz";
 const directory = release ? join("release", os + "-" + arch) : "dist";
-const env = { ...process.env, CGO_ENABLED: "0", GOOS: os, GOARCH: arch };
 const vendoredTLS = release && os === "linux";
 const args = [
   "build",
@@ -40,23 +36,24 @@ const executable = messages
       message.executable,
   )?.executable;
 if (!executable) throw Error("Cargo did not report the postgres-viz executable");
-execFileSync(
-  go,
-  ["build", "-trimpath", "-ldflags=-s -w", "-o", join(directory, names[1]), "./rust/compat"],
-  { stdio: "inherit", env },
-);
-await cp(executable, join(directory, names[0]));
+const file = join(directory, name);
+await cp(executable, file);
 if (release) {
   await writeFile(
     join(directory, "THIRD-PARTY-NOTICES.txt"),
-    await thirdPartyNotices(cargo, go, vendoredTLS),
+    await thirdPartyNotices(cargo, vendoredTLS),
   );
+  await cp(file, join("dist", name));
 }
 
-await mkdir("editors/vscode/dist", { recursive: true });
-for (const name of names) {
-  const file = join(directory, name);
-  if (release) await cp(file, join("dist", name));
-  await cp(file, join("editors/vscode/dist", name));
-  console.log(file);
-}
+const extension = "editors/vscode/dist";
+await mkdir(extension, { recursive: true });
+await cp(file, join(extension, name));
+await Promise.all(
+  [...new Set([directory, "dist", extension])].flatMap((output) =>
+    ["postgres-viz-analyzer", "postgres-viz-analyzer.exe"].map((helper) =>
+      rm(join(output, helper), { force: true }),
+    ),
+  ),
+);
+console.log(file);

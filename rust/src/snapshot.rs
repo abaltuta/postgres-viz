@@ -1,11 +1,17 @@
 #[cfg(test)]
 #[path = "snapshot/tests.rs"]
 mod tests;
-use crate::wire::Record;
+use crate::wire::{
+    self, Record,
+    value::{JsonValue, Kind},
+};
 use selectors::quote;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 
+#[path = "snapshot/borrowed.rs"]
+pub(crate) mod borrowed;
 #[path = "snapshot/json.rs"]
 mod json;
 #[path = "snapshot/query.rs"]
@@ -53,18 +59,15 @@ const EDGE_KINDS: &[&str] = &[
     "depends-on",
 ];
 
-fn rows<'a>(s: &'a Value, collection: &str) -> &'a [Value] {
-    s[collection]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+fn rows<'a, V: JsonValue>(s: &'a V, collection: &str) -> &'a [V] {
+    s[collection].as_array().unwrap_or_default()
 }
 
-fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+fn field<'a>(row: &'a impl JsonValue, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default()
 }
 
-fn number(value: &Value) -> Option<i64> {
+fn number(value: &impl JsonValue) -> Option<i64> {
     value
         .as_f64()
         .filter(|x| x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0)
@@ -125,15 +128,15 @@ fn timestamp(value: &str) -> bool {
             && digits(pos + 4, 2).unwrap_or(60) < 60)
 }
 
-fn string(v: &Value) -> Check {
-    if v.is_string() {
+fn string(v: &impl JsonValue) -> Check {
+    if v.as_str().is_some() {
         Ok(())
     } else {
         Err("expected a string".into())
     }
 }
 
-fn array(v: &Value, check: impl Fn(&Value) -> Check) -> Check {
+fn array<V: JsonValue>(v: &V, check: impl Fn(&V) -> Check) -> Check {
     let items = v.as_array().ok_or("expected an array")?;
     for (i, item) in items.iter().enumerate() {
         check(item).map_err(|e| format!("item {i}: {e}"))?;
@@ -141,8 +144,8 @@ fn array(v: &Value, check: impl Fn(&Value) -> Check) -> Check {
     Ok(())
 }
 
-fn check_row(row: &Value, record: Record) -> Check {
-    if !row.is_object() {
+fn check_row(row: &impl JsonValue, record: Record) -> Check {
+    if !matches!(row.kind(), Kind::Object) {
         return Err("expected an object".into());
     }
     for &key in record.fields() {
@@ -162,12 +165,12 @@ fn check_row(row: &Value, record: Record) -> Check {
             }
             return Err(format!("missing {key}"));
         };
-        if matches!(key, "parentId" | "databaseIdentity") && v == "" {
+        if matches!(key, "parentId" | "databaseIdentity") && v.as_str() == Some("") {
             return Err(format!("empty {key}"));
         }
         let result = match key {
             "version" | "position" | "start" | "end" => {
-                if !v.is_number() {
+                if !matches!(v.kind(), Kind::Number(_)) {
                     Err("expected an integer".into())
                 } else if number(v).is_none() {
                     Err("expected a safe integer".into())
@@ -192,12 +195,12 @@ fn check_row(row: &Value, record: Record) -> Check {
     Ok(())
 }
 
-pub fn validate(s: &Value) -> Check {
+pub fn validate<V: JsonValue>(s: &V) -> Check {
     if s["format"].as_str().unwrap_or("").is_empty() && !s["graph"].is_null() {
         return Err("legacy graph-only export lacks SQL evidence; scan again".into());
     }
     check_row(s, Record::Snapshot).map_err(|e| format!("invalid snapshot: {e}"))?;
-    if s["format"] != "postgres-viz" {
+    if s["format"].as_str() != Some("postgres-viz") {
         return Err("expected postgres-viz snapshot".into());
     }
     if number(&s["version"]) != Some(1) {
@@ -237,7 +240,7 @@ pub fn validate(s: &Value) -> Check {
     let relation = |id: &str| {
         objects
             .get(id)
-            .is_some_and(|o| matches!(field(o, "kind"), "table" | "foreign" | "view" | "matview"))
+            .is_some_and(|&o| matches!(field(o, "kind"), "table" | "foreign" | "view" | "matview"))
     };
     for o in objects_rows {
         if let Some(parent) = o["parentId"].as_str()
@@ -262,7 +265,7 @@ pub fn validate(s: &Value) -> Check {
         cols.insert(field(c, "id"), owner);
     }
     let endpoint = |id: &str| objects.contains_key(id) || cols.contains_key(id);
-    let origin = |r: &Value| matches!(field(r, "provenance"), "catalog" | "parsed" | "fallback");
+    let origin = |r: &V| matches!(field(r, "provenance"), "catalog" | "parsed" | "fallback");
     let mut edges = HashMap::with_capacity(relationship_rows.len());
     let mut fks: HashMap<&str, (&str, HashSet<i64>)> = HashMap::new();
     for r in relationship_rows {
@@ -277,7 +280,7 @@ pub fn validate(s: &Value) -> Check {
         }
         if kind == "fk" {
             let constraint = field(r, "constraintId");
-            let (Some(o), Some(a), Some(b)) =
+            let (Some(&o), Some(a), Some(b)) =
                 (objects.get(constraint), cols.get(source), cols.get(target))
             else {
                 return Err(format!("invalid foreign key {}", quote(field(r, "id"))));
@@ -408,11 +411,10 @@ pub fn read(bytes: &[u8]) -> Result<Value, String> {
     Ok(s)
 }
 
-fn normalize_procedures(s: &mut Value) {
-    let mut objects = s["objects"].take();
-    let procedures: HashSet<&str> = rows(s, "definitions")
+fn procedure_ids(s: &impl JsonValue) -> HashSet<&str> {
+    rows(s, "definitions")
         .iter()
-        .filter(|d| {
+        .filter(|&d| {
             let mut words = field(d, "sql").split_ascii_whitespace();
             let mut next_is =
                 |want: &str| words.next().is_some_and(|x| x.eq_ignore_ascii_case(want));
@@ -434,7 +436,12 @@ fn normalize_procedures(s: &mut Value) {
                     || field(d, "sql").ends_with(|c: char| c.is_ascii_whitespace()))
         })
         .map(|d| field(d, "ownerId"))
-        .collect();
+        .collect()
+}
+
+fn normalize_procedures(s: &mut Value) {
+    let mut objects = s["objects"].take();
+    let procedures = procedure_ids(s);
     if !procedures.is_empty() {
         for o in objects.as_array_mut().unwrap() {
             if o["kind"] == "function" && procedures.contains(field(o, "id")) {
@@ -445,10 +452,32 @@ fn normalize_procedures(s: &mut Value) {
     s["objects"] = objects;
 }
 
-pub fn read_structure(bytes: &[u8]) -> Result<Value, String> {
+pub struct Structure<'a>(StructureData<'a>);
+
+enum StructureData<'a> {
+    Borrowed(borrowed::Node<'a>),
+    Owned(Value),
+}
+
+impl Structure<'_> {
+    pub fn write(&self, writer: impl Write) -> io::Result<()> {
+        match &self.0 {
+            StructureData::Borrowed(snapshot) => wire::write_snapshot(writer, snapshot),
+            StructureData::Owned(snapshot) => wire::write_snapshot(writer, snapshot),
+        }
+    }
+}
+
+pub fn read_structure(bytes: &[u8]) -> Result<Structure<'_>, String> {
+    if let Ok(mut snapshot) = borrowed::decode(bytes)
+        && validate(&snapshot).is_ok()
+    {
+        snapshot.redact();
+        return Ok(Structure(StructureData::Borrowed(snapshot)));
+    }
     let mut s = read_validated(bytes)?;
     normalize_procedures(&mut s);
-    Ok(structure(s))
+    Ok(Structure(StructureData::Owned(structure(s))))
 }
 
 fn structure(mut s: Value) -> Value {

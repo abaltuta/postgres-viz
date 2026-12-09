@@ -46,17 +46,21 @@ try {
       }
     }
   }
-  execFileSync("go", ["test", "-count=1", "-v", "./internal/catalog", "./internal/integration"], {
-    stdio: "inherit",
-    env: {
-      ...process.env,
-      DATABASE_URL: url,
-      PGVIZ_TEST_DATABASE_URL: url,
-      PGVIZ_BINARY:
-        process.env.PGVIZ_BINARY ||
-        resolve("dist", process.platform === "win32" ? "postgres-viz.exe" : "postgres-viz"),
+  const binary = process.env.PGVIZ_BINARY
+    ? resolve(process.env.PGVIZ_BINARY)
+    : resolve("dist", process.platform === "win32" ? "postgres-viz.exe" : "postgres-viz");
+  execFileSync(
+    "cargo",
+    ["test", "--locked", "--manifest-path", "rust/Cargo.toml", "--test", "live", "--", "--ignored", "--nocapture"],
+    {
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        DATABASE_URL: url,
+        PGVIZ_BINARY: binary,
+      },
     },
-  });
+  );
 } finally {
   stop();
 }

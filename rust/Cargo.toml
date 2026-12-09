@@ -16,9 +16,11 @@ native-tls = { version = "0.2", features = ["alpn"] }
 postgres = "0.19.15"
 postgres-native-tls = "0.5"
 pg_query = "=6.1.1"
+rand = "0.10"
 regex = "1"
 unicode-general-category = "=0.6.0"
 same-file = "1"
+serde = "1"
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sqlparser = "0.64"
 tempfile = "3.27"

@@ -10,15 +10,13 @@
   "packageManager": "pnpm@11.18.0+sha512.33d83c77da82f49fba836925c6f1b841181ec3132b670639bd012f7075f5c7cf634c5f870147c19aae7478fac01df09d8892e880454896edd23ee9b33757563c",
   "scripts": {
     "build": "node esbuild.mjs && node scripts/build-cli.mjs",
-    "build:go": "node esbuild.mjs && node scripts/build-go.mjs",
     "build:binary": "pnpm build",
     "build:release": "node esbuild.mjs && node scripts/build-cli.mjs --release",
     "release": "pnpm build:release && node scripts/package-release.mjs --host",
     "release:cut": "node scripts/cut-release.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "lint": "oxlint viewer editors/vscode scripts test esbuild.mjs && pnpm lint:go",
-    "lint:go": "golangci-lint run ./...",
-    "smoke": "node esbuild.mjs --smoke && node scripts/build-cli.mjs && cargo test --locked --manifest-path rust/Cargo.toml && cargo test --locked --manifest-path rust/Cargo.toml prefer_retries_after_a_tls_handshake_failure -- --ignored && go test ./... && node scripts/test.mjs",
+    "lint": "oxlint viewer editors/vscode scripts test esbuild.mjs",
+    "smoke": "node esbuild.mjs --smoke && node scripts/build-cli.mjs && cargo test --locked --manifest-path rust/Cargo.toml && cargo test --locked --manifest-path rust/Cargo.toml catalog::connection::tests::prefer_ -- --ignored && node scripts/test.mjs",
     "test:db": "pnpm build && node scripts/test-db.mjs",
     "test:ui": "node test/viewer-browser.mjs"
   },

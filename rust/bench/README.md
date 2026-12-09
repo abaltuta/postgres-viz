@@ -1,6 +1,6 @@
 # Go and Rust speed comparison
 
-The benchmark runs the same CLI commands against one disposable PostgreSQL server. Every measured command uses strict output comparison. All six Rust fixtures run with `PGVIZ_ANALYZER=native`.
+The historical Go-to-Rust benchmark ran the same CLI commands against one disposable PostgreSQL server and compared output. The same runner now compares any two CLI builds.
 
 ## Results
 
@@ -23,29 +23,25 @@ An earlier prototype had a three-pair projection control with `PGVIZ_PARSER_CACH
 
 ## Reproduce
 
-Build both CLIs in release mode. The helper is needed for mixed-mode scans. For native-only checks, `PGVIZ_ANALYZER=native` rejects queries outside the native analyzer’s coverage.
+Build the baseline and candidate in separate checkouts using the same Rust toolchain and release profile.
 
 ```sh
 mise exec -- pnpm install --frozen-lockfile
-mise exec -- node esbuild.mjs
-CGO_ENABLED=0 mise exec -- go build -trimpath -ldflags='-s -w' -o /tmp/postgres-viz-go .
-mise x rust@1.97.1 -- cargo build --locked --release --manifest-path rust/Cargo.toml
-CGO_ENABLED=0 mise exec -- go build -trimpath -ldflags='-s -w' \
-  -o rust/target/release/postgres-viz-analyzer ./rust/compat
+mise exec -- pnpm build
 ```
 
 Create separate empty databases in a disposable local PostgreSQL 16 instance. Load [plain.sql](plain.sql), [projection.sql](projection.sql), [warehouse.sql](warehouse.sql), [routines.sql](routines.sql), and the [Commerce schema](../../examples/commerce/schema.sql) using `psql -X -v ON_ERROR_STOP=1 -f FILE "$DATABASE_URL"`. The first three scripts use psql commands to create the repeated tables and views.
 
 ```sh
-PGVIZ_ANALYZER=native python3 rust/bench/compare.py \
-  --go /tmp/postgres-viz-go --rust rust/target/release/postgres-viz-rs \
+python3 rust/bench/compare.py \
+  --before /tmp/postgres-viz-before --after /tmp/postgres-viz-after \
   --strict-wire --find feed_1 --column bench.feed_1.id --rounds 7 \
   --jsonl /tmp/pgviz-projection.jsonl
 ```
 
 Point `DATABASE_URL` at each database before running the comparison and use a fresh log filename. Use `warehouse.feed_1.metric_1` for the warehouse reference query, `--find events --column track.events.actor` for the routine fixture, and `--find invoices --column billing.invoices.tenant_id` for Commerce. For [cardinality.sql](cardinality.sql), use `--find set_method_test --column public.inputs.n`.
 
-The harness launches a fresh process for every observation. It alternates which implementation runs first, excludes the initial pair, and reports medians and ranges. Scan timing includes the database connection, capture, analysis, and durable snapshot output. Offline operations start with the same Go snapshot file and include file read and command output. The Go compiler cache follows its normal per-user settings. These are warm host and database measurements. Server startup and fixture creation are outside the timer.
+The harness launches a fresh process for every observation. It alternates which implementation runs first, excludes the initial pair, and reports medians and ranges. Scan timing includes the database connection, capture, analysis, and durable snapshot output. Offline operations start with the same baseline snapshot file and include file read and command output. These are warm host and database measurements. Server startup and fixture creation are outside the timer.
 
 Snapshot comparison drops only `capturedAt` and preserves array order. JSON object key order is immaterial. The harness compares reference JSON as data and find output as text. It omits speed comparisons on output mismatch and records the first differing location in the log.
 
@@ -58,7 +54,7 @@ normalized in this mode.
 The [cardinality fixture](cardinality.sql) exercises native analysis of
 set-returning functions, correlated subqueries, aggregates, XMLTABLE, and
 ordering. Load it in its own empty PostgreSQL database and run the strict
-comparison with `PGVIZ_ANALYZER=native`, `--find exists_test`, and
+comparison with `--find exists_test` and
 `--column public.exists_test.ranged`.
 
 The [JSON_TABLE fixture](json-table.sql) requires PostgreSQL 17 or later.

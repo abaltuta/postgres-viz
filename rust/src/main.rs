@@ -6,11 +6,16 @@ mod web;
 mod wire;
 
 use cli::Args;
-use serde_json::Value;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use wire::value::JsonValue;
 
-fn save(path: &str, data: &Value) -> Result<(), String> {
+fn present_snapshot(
+    data: &impl JsonValue,
+    output: Option<&str>,
+    no_browser: bool,
+) -> Result<(), String> {
+    snapshot::validate(data)?;
     for msg in data["diagnostics"]["warnings"]
         .as_array()
         .into_iter()
@@ -20,6 +25,17 @@ fn save(path: &str, data: &Value) -> Result<(), String> {
             eprintln!("{msg}");
         }
     }
+    if let Some(path) = output {
+        save_with(path, |writer| wire::write_snapshot(writer, data))
+    } else {
+        web::serve(wire::marshal_snapshot(data), !no_browser)
+    }
+}
+
+fn save_with(
+    path: &str,
+    write: impl FnOnce(&mut BufWriter<&mut std::fs::File>) -> io::Result<()>,
+) -> Result<(), String> {
     let dir = Path::new(path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -27,7 +43,7 @@ fn save(path: &str, data: &Value) -> Result<(), String> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     {
         let mut writer = BufWriter::with_capacity(65536, tmp.as_file_mut());
-        wire::write_snapshot(&mut writer, data)
+        write(&mut writer)
             .and_then(|_| writer.flush())
             .map_err(|e| e.to_string())?;
     }
@@ -82,20 +98,14 @@ fn run() -> Result<(), Vec<u8>> {
                 args.values("exclude-schema"),
                 !args.enabled("no-fks"),
             )?;
-            snapshot::validate(&result)?;
-            if let Some(path) = output {
-                return save(path, &result).map_err(String::into_bytes);
-            }
-            for warning in result["diagnostics"]["warnings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if let Some(warning) = warning.as_str() {
-                    eprintln!("{warning}");
+            match result {
+                catalog::Scan::Compact(data) => {
+                    present_snapshot(&data, output, args.enabled("no-browser"))
+                }
+                catalog::Scan::Full(data) => {
+                    present_snapshot(&data, output, args.enabled("no-browser"))
                 }
             }
-            web::serve(wire::marshal_snapshot(&result), !args.enabled("no-browser"))
         }
         command => {
             let file = match command {
@@ -143,7 +153,7 @@ fn run() -> Result<(), Vec<u8>> {
                         }
                         _ => {}
                     }
-                    save(dest, &data)
+                    save_with(dest, |writer| data.write(writer))
                 }
                 "find" => print_output(snapshot::find(&snapshot::read(&bytes)?, &pos[0])?),
                 "refs" => print_output(snapshot::refs(

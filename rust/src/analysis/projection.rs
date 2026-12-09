@@ -1,4 +1,6 @@
 use super::*;
+use crate::catalog::CaptureData;
+use crate::wire::value::JsonValue;
 use sqlparser::ast::{
     Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, SelectItem, SetExpr, Statement,
     TableFactor,
@@ -10,7 +12,7 @@ use sqlparser::tokenizer::{Location, Token};
 use std::borrow::Cow;
 use std::fmt::Write;
 
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+fn text<'a>(v: &'a impl JsonValue, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
@@ -135,18 +137,18 @@ fn table_like_text_outside_final_table_token_is_not_reused() {
     }
 }
 
-struct Catalog<'a> {
-    objects: HashMap<&'a str, &'a Value>,
+struct Catalog<'a, V> {
+    objects: HashMap<&'a str, &'a V>,
     relations: HashMap<(&'a str, &'a str), &'a str>,
     visible: HashMap<&'a str, &'a str>,
-    columns: HashMap<&'a str, Vec<&'a Value>>,
+    columns: HashMap<&'a str, Vec<&'a V>>,
     named_columns: HashMap<&'a str, HashMap<&'a str, &'a str>>,
     dependencies: HashSet<(&'a str, &'a str)>,
     set_ops: HashSet<&'a str>,
 }
 
-impl<'a> Catalog<'a> {
-    fn new(input: &'a Capture) -> Option<Self> {
+impl<'a, V: JsonValue> Catalog<'a, V> {
+    fn new(input: &'a CaptureData<V>) -> Option<Self> {
         let s = &input.snapshot;
         let mut c = Self {
             objects: HashMap::new(),
@@ -172,7 +174,7 @@ impl<'a> Catalog<'a> {
                 .push(col);
         }
         for edge in s["relationships"].as_array()? {
-            if edge["kind"] == "selects" && edge["provenance"] == "catalog" {
+            if text(edge, "kind") == "selects" && text(edge, "provenance") == "catalog" {
                 c.dependencies
                     .insert((text(edge, "source"), text(edge, "target")));
             }
@@ -326,8 +328,8 @@ struct Binding<'a> {
     name: &'a str,
 }
 
-fn bind<'a: 'b, 'b>(
-    c: &mut Catalog<'a>,
+fn bind<'a: 'b, 'b, V: JsonValue>(
+    c: &mut Catalog<'a, V>,
     from: &'b TableFactor,
     table_name: Option<&str>,
 ) -> Option<Binding<'b>> {
@@ -354,13 +356,13 @@ fn bind<'a: 'b, 'b>(
     let (schema, name) = match alias {
         Some(a) if a.columns.is_empty() => (None, a.name.value.as_str()),
         Some(_) => return None,
-        None => (Some(text(table, "schema")), text(table, "name")),
+        None => (Some(text(*table, "schema")), text(*table, "name")),
     };
     let columns = c.columns.get(rel)?;
     c.named_columns.entry(rel).or_insert_with(|| {
         columns
             .iter()
-            .map(|col| (text(col, "name"), text(col, "id")))
+            .map(|&col| (text(col, "name"), text(col, "id")))
             .collect()
     });
     Some(Binding {
@@ -370,15 +372,15 @@ fn bind<'a: 'b, 'b>(
     })
 }
 
-struct View<'a, 'b> {
-    catalog: &'b mut Catalog<'a>,
+struct View<'a, 'b, V> {
+    catalog: &'b mut Catalog<'a, V>,
     owner: &'b str,
     source: Source<'b>,
     tables: Vec<Binding<'b>>,
     proofs: &'b mut Vec<Value>,
 }
 
-impl<'a, 'b> View<'a, 'b> {
+impl<'a, 'b, V: JsonValue> View<'a, 'b, V> {
     fn read(&mut self, expr: &Expr, mut origin: impl FnMut(&str)) -> Option<()> {
         references(expr, &self.catalog.set_ops, &mut |ids| {
             let col = ids.last()?;
@@ -504,8 +506,8 @@ impl<'a> ViewParser<'a> {
     }
 }
 
-fn view<'a>(
-    c: &mut Catalog,
+fn view<'a, V: JsonValue>(
+    c: &mut Catalog<V>,
     owner: &str,
     sql: &'a str,
     edges: &mut Vec<Value>,
@@ -597,7 +599,7 @@ fn view<'a>(
     Some(())
 }
 
-pub(super) fn analyze(input: &Capture) -> Option<(Vec<Value>, Vec<Value>)> {
+pub(crate) fn analyze(input: &CaptureData<impl JsonValue>) -> Option<(Vec<Value>, Vec<Value>)> {
     let definitions = input.snapshot["definitions"].as_array()?;
     let (mut edges, mut proofs) = (Vec::new(), Vec::new());
     if definitions.is_empty() {
@@ -608,7 +610,7 @@ pub(super) fn analyze(input: &Capture) -> Option<(Vec<Value>, Vec<Value>)> {
     for def in definitions {
         let owner = text(def, "ownerId");
         let sql = text(def, "sql");
-        match text(catalog.objects.get(owner)?, "kind") {
+        match text(*catalog.objects.get(owner)?, "kind") {
             "view" | "matview" => view(
                 &mut catalog,
                 owner,

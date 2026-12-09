@@ -1,8 +1,7 @@
-use crate::catalog::Capture;
+use crate::catalog::{Capture, CaptureData};
+use crate::wire::value::JsonValue;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufWriter, Write};
-use std::process::{ChildStdin, Command, Stdio};
 
 #[cfg(test)]
 mod oracle;
@@ -11,6 +10,22 @@ mod predicates;
 mod projection;
 mod query;
 mod routines;
+
+pub(crate) use projection::analyze as project_views;
+
+pub(crate) enum ViewAnalysis {
+    Pending,
+    Projected(Vec<Value>, Vec<Value>, Option<SimpleRoutines>),
+    NeedsResolver,
+}
+
+pub(crate) struct SimpleRoutines(Changes);
+
+impl ViewAnalysis {
+    pub(crate) fn needs_inventory(&self) -> bool {
+        matches!(self, Self::Projected(_, _, None) | Self::NeedsResolver)
+    }
+}
 
 #[derive(Default)]
 struct Changes {
@@ -21,14 +36,37 @@ struct Changes {
     fallbacks: usize,
 }
 
-fn native(capture: &Capture) -> Option<Changes> {
+pub(crate) fn prepare(capture: &CaptureData<impl JsonValue>) -> ViewAnalysis {
+    let Some((edges, proofs)) = projection::analyze(capture) else {
+        return ViewAnalysis::NeedsResolver;
+    };
+    ViewAnalysis::Projected(
+        edges,
+        proofs,
+        routines::analyze_simple(capture).map(SimpleRoutines),
+    )
+}
+
+fn native(capture: &Capture, mut views: ViewAnalysis) -> Option<Changes> {
     let mut parser = parser::Parser::for_version(capture.version);
     let mut definitions = Changes::default();
     predicates::analyze(capture, &mut parser, &mut definitions)?;
-    let mut changes = routines::analyze(capture, &mut parser)?;
+    let prepared = match &mut views {
+        ViewAnalysis::Projected(_, _, routines) => routines.take(),
+        _ => None,
+    };
+    let mut changes = match prepared {
+        Some(SimpleRoutines(changes)) => changes,
+        None => routines::analyze(capture, &mut parser)?,
+    };
     definitions.edges.append(&mut changes.edges);
     changes.edges = definitions.edges;
-    if let Some((view_edges, mut view_proofs)) = projection::analyze(capture) {
+    let projected = match views {
+        ViewAnalysis::Pending => projection::analyze(capture),
+        ViewAnalysis::Projected(edges, proofs, _) => Some((edges, proofs)),
+        ViewAnalysis::NeedsResolver => None,
+    };
+    if let Some((view_edges, mut view_proofs)) = projected {
         changes.edges.extend(view_edges);
         if !changes.proofs.is_empty() {
             for (i, proof) in view_proofs.iter_mut().enumerate() {
@@ -42,15 +80,32 @@ fn native(capture: &Capture) -> Option<Changes> {
     Some(changes)
 }
 
-pub fn analyze(mut capture: Capture) -> Result<Value, String> {
-    if let Some(changes) = native(&capture) {
-        apply_changes(&mut capture.snapshot, changes);
-        capture.strip_column_types(false);
-    } else {
-        compatible(&mut capture)?;
-    }
+pub fn analyze(mut capture: Capture, views: ViewAnalysis) -> Result<Value, String> {
+    let changes =
+        native(&capture, views).ok_or("this capture requires unsupported SQL analysis")?;
+    apply_changes(&mut capture.snapshot, changes);
+    capture.strip_column_types();
     complete_evidence(&mut capture.snapshot);
     Ok(capture.snapshot)
+}
+
+#[test]
+fn unsupported_analysis_reports_native_error() {
+    let capture = Capture {
+        snapshot: json!({
+            "objects": [{"id":"r1","kind":"view"}],
+            "columns": [],
+            "relationships": [],
+            "definitions": [{"ownerId":"r1","sql":"SELECT ("}]
+        }),
+        metadata: Vec::new(),
+        deferred: Default::default(),
+        version: 160000,
+    };
+    assert_eq!(
+        analyze(capture, ViewAnalysis::NeedsResolver).unwrap_err(),
+        "this capture requires unsupported SQL analysis"
+    );
 }
 
 fn apply_changes(snapshot: &mut Value, changes: Changes) {
@@ -72,97 +127,20 @@ fn apply_changes(snapshot: &mut Value, changes: Changes) {
     snapshot["diagnostics"]["unresolved"] = changes.diagnostics.into();
 }
 
-fn compatible(capture: &mut Capture) -> Result<(), String> {
-    capture.prepare_helper_metadata();
-    let output = helper(
-        &[],
-        "this capture requires SQL analysis outside the native Rust subset",
-        |input| {
-            serde_json::to_writer(
-                input,
-                &(&capture.snapshot, capture.version, &capture.metadata),
-            )
-        },
-    )?;
-    let (relationships, evidence, diagnostics): (Value, Value, Value) =
-        serde_json::from_slice(&output).map_err(|e| e.to_string())?;
-    capture.snapshot["relationships"] = relationships;
-    capture.snapshot["evidence"] = evidence;
-    capture.snapshot["diagnostics"] = diagnostics;
-    Ok(())
-}
-
-pub(crate) fn compatible_capture(
-    option: &str,
-    conn: &str,
-    include: &[String],
-    exclude: &[String],
-    include_fk: bool,
-) -> Result<Value, String> {
-    let output = helper(
-        &["__capture"],
-        &format!(
-            "connection option {option} requires the Go compatibility helper; unset PGVIZ_ANALYZER=native to enable it"
-        ),
-        |input| serde_json::to_writer(input, &(conn, include, exclude, include_fk)),
-    )?;
-    let (snapshot, error): (Option<Value>, Option<String>) =
-        serde_json::from_slice(&output).map_err(|e| e.to_string())?;
-    match (snapshot, error) {
-        (Some(snapshot), None) => Ok(snapshot),
-        (None, Some(error)) => Err(error),
-        _ => Err("invalid response from postgres-viz-analyzer".into()),
-    }
-}
-
-fn helper(
-    args: &[&str],
-    native_only_error: &str,
-    write_input: impl FnOnce(&mut BufWriter<ChildStdin>) -> serde_json::Result<()>,
-) -> Result<Vec<u8>, String> {
-    let configured = std::env::var_os("PGVIZ_ANALYZER");
-    if configured.as_deref() == Some(std::ffi::OsStr::new("native")) {
-        return Err(native_only_error.into());
-    }
-    let path = match configured {
-        Some(path) => path.into(),
-        None => std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .with_file_name(format!(
-                "postgres-viz-analyzer{}",
-                std::env::consts::EXE_SUFFIX
-            )),
-    };
-    let mut child = Command::new(path)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start postgres-viz-analyzer: {e}"))?;
-    // The helper consumes its entire input before producing any output.
-    let write = (|| {
-        let mut input = BufWriter::new(child.stdin.take().unwrap());
-        write_input(&mut input)?;
-        input.flush().map_err(serde_json::Error::io)
-    })();
-    if let Err(e) = write {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e.to_string());
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("SQL analysis helper failed".into());
-    }
-    Ok(output.stdout)
-}
-
 fn complete_evidence(snapshot: &mut Value) {
+    let proofs = missing_evidence(snapshot);
+    snapshot["evidence"].as_array_mut().unwrap().extend(proofs);
+}
+
+pub(crate) fn missing_evidence(snapshot: &impl JsonValue) -> Vec<Value> {
     let rows = |k: &str| snapshot[k].as_array().unwrap().iter();
     let defs: HashSet<_> = rows("definitions")
-        .filter(|d| d["sql"] != "")
+        .filter(|d| d["sql"].as_str() != Some(""))
         .map(|d| d["ownerId"].as_str().unwrap())
         .collect();
+    if defs.is_empty() {
+        return Vec::new();
+    }
     let seen: HashSet<_> = rows("evidence")
         .map(|e| e["relationshipId"].as_str().unwrap())
         .collect();
@@ -184,8 +162,8 @@ fn complete_evidence(snapshot: &mut Value) {
                     break id;
                 }
             };
-            proofs.push(json!({"id":id, "relationshipId":r["id"], "ownerId":source,"provenance":r["provenance"], "snippet":""}));
+            proofs.push(json!({"id":id, "relationshipId":r["id"].as_str(), "ownerId":source,"provenance":r["provenance"].as_str(), "snippet":""}));
         }
     }
-    snapshot["evidence"].as_array_mut().unwrap().extend(proofs);
+    proofs
 }

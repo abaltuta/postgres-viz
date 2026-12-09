@@ -215,16 +215,69 @@ fn redact_and_validate_graph() {
     let mut s = read(COMMERCE).unwrap();
     s["databaseIdentity"] = json!("f".repeat(64));
     s["objects"][0]["detail"] = json!("private");
+    s["definitions"][0]["sql"] = json!("CrEaTe Or RePlAcE PrOcEdUrE billing.invoice_total()");
+    normalize_procedures(&mut s);
     let redacted = structure(s.clone());
     assert!(redacted.get("databaseIdentity").is_none());
     assert!(redacted["objects"][0].get("detail").is_none());
     assert_eq!(redacted["definitions"], json!([]));
+    assert_eq!(redacted["objects"][1]["kind"], "procedure");
     assert!(read(&serde_json::to_vec(&redacted).unwrap()).is_ok());
+    let mut out = Vec::new();
+    s["objects"][1]["kind"] = json!("function");
     let input = serde_json::to_vec(&s).unwrap();
+    let export = read_structure(&input).unwrap();
+    assert!(matches!(export.0, StructureData::Borrowed(_)));
+    export.write(&mut out).unwrap();
     assert_eq!(
-        crate::wire::marshal_snapshot(&read_structure(&input).unwrap()),
-        crate::wire::marshal_snapshot(&redacted)
+        out,
+        [crate::wire::marshal_snapshot(&redacted), b"\n".to_vec()].concat()
     );
     s["relationships"][2]["position"] = json!(2);
     assert!(read(&serde_json::to_vec(&s).unwrap()).is_err());
+}
+
+#[test]
+fn structure_export_preserves_reader_and_wire_compatibility() {
+    let base = std::str::from_utf8(COMMERCE).unwrap();
+    let mut invalid_utf8 = base.as_bytes().to_vec();
+    invalid_utf8.splice(1..1, b"\"ignored\":\"\xff\",".iter().copied());
+    let deep = format!(
+        r#"{{"ignored":{}0{},{}"#,
+        "[".repeat(400),
+        "]".repeat(400),
+        &base[1..]
+    );
+    for input in [
+        base.as_bytes(),
+        base.replace("\"version\": 1", "\"version\": 1.00000000000000009")
+            .as_bytes(),
+        base.replace("\"version\": 1", "\"version\": 9007199254740992")
+            .as_bytes(),
+        base.replace("\"commerce\"", r#""a\ud800b\udfff💡<>&""#)
+            .as_bytes(),
+        format!(r#"{{"data\u0062ase":"overwritten",{}"#, &base[1..]).as_bytes(),
+        format!(
+            r#"{{"objects":false,"\u0067raph":{{}},"ignored":1e999,{}}}"#,
+            &base[1..base.trim_end().len() - 1]
+        )
+        .as_bytes(),
+        deep.as_bytes(),
+        &invalid_utf8,
+        b"{}x",
+        br#"{"graph":{}}"#,
+    ] {
+        let expected = read_validated(input).map(|mut snapshot| {
+            normalize_procedures(&mut snapshot);
+            let mut out = Vec::new();
+            crate::wire::write_snapshot(&mut out, &structure(snapshot)).unwrap();
+            out
+        });
+        let actual = read_structure(input).map(|snapshot| {
+            let mut out = Vec::new();
+            snapshot.write(&mut out).unwrap();
+            out
+        });
+        assert_eq!(actual, expected);
+    }
 }

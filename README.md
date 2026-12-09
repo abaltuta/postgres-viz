@@ -13,7 +13,7 @@ Supports **PostgreSQL 16–19**.
 - **Routine calls and triggers**, including unambiguous calls with named or default arguments, trigger `OLD` and `NEW` fields, and SQL inside literal `EXECUTE` strings.
 - **Schema dependencies** through foreign keys, indexes, constraints, generated columns, and row-level security policies.
 
-Version-specific coverage includes `JSON_TABLE` and `MERGE ... RETURNING` on 17+, `OLD` and `NEW` in DML `RETURNING` on 18+, and `ON CONFLICT ... DO SELECT` on 19. [Live PostgreSQL coverage](internal/integration/version_features_test.go)
+Version-specific coverage includes `JSON_TABLE` and `MERGE ... RETURNING` on 17+, `OLD` and `NEW` in DML `RETURNING` on 18+, and `ON CONFLICT ... DO SELECT` on 19.
 
 Runtime-built SQL, ambiguous calls, and caller-dependent search paths can leave references unresolved. Snapshots distinguish catalog, parsed, and fallback links and include analysis diagnostics.
 
@@ -65,7 +65,7 @@ I built postgres-viz for personal use, with AI assistance on roughly 90% of the 
 
 ## Development
 
-The default build creates the Rust CLI and its Go compatibility helper together in `dist/`. Install a C toolchain and libclang for the PostgreSQL parser. On Linux, local builds also need OpenSSL development headers.
+The default build creates the Rust CLI in `dist/`. Install a C toolchain and libclang for the PostgreSQL parser. On Linux, local builds also need OpenSSL development headers.
 
 ```sh
 mise install
@@ -75,8 +75,6 @@ mise exec -- pnpm typecheck
 mise exec -- pnpm lint
 mise exec -- pnpm smoke
 ```
-
-`pnpm lint` runs Oxlint and golangci-lint. Use `mise exec -- pnpm lint:go` for Go checks only. The Go reference CLI is available through `mise exec -- pnpm build:go`. Running the default build again restores the Rust CLI in `dist/`.
 
 Run `mise exec -- pnpm test:db` for live fixtures on PostgreSQL 16 in Docker. Set `PGVIZ_POSTGRES_MAJOR` for 17–19 or `DATABASE_URL` for a disposable server. After building, set `CHROME_BIN` to Chrome or Chromium and run `mise exec -- pnpm test:ui`.
 

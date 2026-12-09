@@ -145,7 +145,7 @@ fn replay_live_integration_corpus() {
         if !view_issues.is_empty() {
             println!("{label} view issues {view_issues:?}");
         }
-        let summary = if let Some(changes) = native(&c) {
+        let summary = if let Some(changes) = native(&c, ViewAnalysis::Pending) {
             apply_changes(&mut c.snapshot, changes);
             complete_evidence(&mut c.snapshot);
             c.snapshot["capturedAt"] = want["capturedAt"].clone();
