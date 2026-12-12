@@ -61,3 +61,38 @@ The [JSON_TABLE fixture](json-table.sql) requires PostgreSQL 17 or later.
 It distinguishes row-path arguments, per-column path arguments, and unused
 `PASSING` values. Use `--find json_fields --column public.json_fields.two` with
 the same strict native comparison in another empty database.
+
+### Wide set operations
+
+The [partition fixture](union-all.sql) combines tables with identical column
+names and distinct source IDs. Load each variant into its own empty database.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v parts=48 -v width=500 -f rust/bench/union-all.sql "$VIEW_URL"
+psql -X -v ON_ERROR_STOP=1 -v parts=96 -v width=280 -v routine=1 -f rust/bench/union-all.sql "$FUNCTION_URL"
+DATABASE_URL="$FUNCTION_URL" python3 rust/bench/compare.py \
+  --before /tmp/postgres-viz-before --after /tmp/postgres-viz-after \
+  --strict-wire --rounds 5 --jsonl /tmp/pgviz-union-function.jsonl
+```
+
+Repeat with `VIEW_URL` and a fresh log. PostgreSQL expands the view's stars
+into explicit column names. The SQL function retains the stars, so it spends
+less time parsing the projection. Check for 24,000 parsed evidence records
+on the view and 26,880 on the function, with no unresolved references.
+For a quick smoke test use four tables with 32 columns and expect 128 records.
+
+The default operation is `UNION ALL`. Set `operation` to `INTERSECT`, `UNION`
+or `EXCEPT ALL` to exercise deduplication of row dependencies. For example,
+the following function should produce 24,000 parsed reads and no warnings.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v parts=80 -v width=300 -v routine=1 \
+  -v operation=INTERSECT -f rust/bench/union-all.sql "$INTERSECT_URL"
+DATABASE_URL="$INTERSECT_URL" python3 rust/bench/compare.py \
+  --before /tmp/postgres-viz-before --after /tmp/postgres-viz-after \
+  --strict-wire --rounds 3 --jsonl /tmp/pgviz-intersect.jsonl
+```
+
+For matched comparisons across operators use 20 tables and 300 columns in
+each database. Keep the table count, width and choice of view or function
+fixed when comparing two builds.

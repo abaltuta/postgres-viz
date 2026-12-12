@@ -1,5 +1,38 @@
 use super::{Range, Resolver, Rows, Scope, Slot, field, list, merge, names};
 use serde_json::Value;
+use std::collections::HashSet;
+
+fn merge_dependencies<'a>(out: &mut Vec<String>, ids: impl IntoIterator<Item = &'a String>) {
+    let mut ids = ids.into_iter();
+    while let Some(id) = ids.next() {
+        // Keep small projections allocation-free for membership checks. For wide
+        // inputs index the whole batch once, preserving first-seen order.
+        if out.len() >= 32 {
+            let mut seen: HashSet<_> = out.iter().collect();
+            let additions: Vec<_> = std::iter::once(id)
+                .chain(ids)
+                .filter(|id| seen.insert(*id))
+                .cloned()
+                .collect();
+            out.extend(additions);
+            return;
+        }
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+}
+
+#[test]
+fn wide_dependencies_append_only_first_occurrences_in_input_order() {
+    let columns: Vec<_> = (0..100).map(|i| format!("column{i}")).collect();
+    let mut ids = columns[25..50].to_vec();
+    merge_dependencies(&mut ids, columns.iter().rev().chain(&columns));
+    let mut expected = columns[25..50].to_vec();
+    expected.extend(columns[50..].iter().rev().cloned());
+    expected.extend(columns[..25].iter().rev().cloned());
+    assert_eq!(ids, expected);
+}
 
 pub(super) fn label(mut v: &Value) -> String {
     let mut weak = "";
@@ -172,8 +205,8 @@ impl Resolver<'_, '_> {
         if right.len() != slots.len() {
             return None;
         }
-        merge(&mut rows.existence, other.existence);
-        merge(&mut rows.count, other.count);
+        merge_dependencies(&mut rows.existence, &other.existence);
+        merge_dependencies(&mut rows.count, &other.count);
         let op = field(n, "op");
         let value_dependencies = match op {
             "SETOP_UNION" if n["all"] == true => None,
@@ -181,12 +214,10 @@ impl Resolver<'_, '_> {
             _ => Some(&mut rows.existence),
         };
         if let Some(ids) = value_dependencies {
-            for col in slots.iter().chain(&right) {
-                merge(ids, col.ids.clone());
-            }
+            merge_dependencies(ids, slots.iter().chain(&right).flat_map(|col| &col.ids));
         }
         if op == "SETOP_EXCEPT" && n["all"] == true {
-            merge(&mut rows.existence, rows.count.clone());
+            merge_dependencies(&mut rows.existence, &rows.count);
         }
         for (l, r) in slots.iter_mut().zip(right) {
             if cte.is_none() {
@@ -203,7 +234,7 @@ impl Resolver<'_, '_> {
             merge(&mut rows.count, ordering.clone());
         }
         rows.ordering = ordering;
-        merge(&mut rows.count, rows.existence.clone());
+        merge_dependencies(&mut rows.count, &rows.existence);
         if !n["limitOffset"].is_null()
             && n["limitOffset"]["A_Const"]["isnull"] != true
             && n["limitOffset"]["A_Const"]["ival"]
@@ -249,9 +280,7 @@ impl Resolver<'_, '_> {
             .flat_map(|r| r.slots.iter().cloned())
             .collect();
         let mut ids = Vec::new();
-        for slot in &slots {
-            merge(&mut ids, slot.ids.clone());
-        }
+        merge_dependencies(&mut ids, slots.iter().flat_map(|slot| &slot.ids));
         self.record_star(s, &parts, &ids);
         self.read_fields(&ids, n, &parts, false, false)?;
         if unknown {
