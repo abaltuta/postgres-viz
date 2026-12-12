@@ -2,7 +2,10 @@ use super::{Range, Resolver, Rows, Scope, Slot, field, list, merge, names};
 use serde_json::Value;
 use std::collections::HashSet;
 
-fn merge_dependencies<'a>(out: &mut Vec<String>, ids: impl IntoIterator<Item = &'a String>) {
+pub(super) fn merge_dependencies<'a>(
+    out: &mut Vec<String>,
+    ids: impl IntoIterator<Item = &'a String>,
+) {
     let mut ids = ids.into_iter();
     while let Some(id) = ids.next() {
         // Keep small projections allocation-free for membership checks. For wide

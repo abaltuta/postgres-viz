@@ -1057,6 +1057,58 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
 }
 
 #[test]
+fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
+    let columns: Vec<_> = (1..=48)
+        .map(|i| {
+            let name = format!("c{i}");
+            json!({"id":name,"objectId":"t","name":name,"position":i})
+        })
+        .collect();
+    let capture = Capture {
+        deferred: Default::default(),
+        version: 160000,
+        metadata: vec![(
+            "catalog_overload".into(),
+            json!({"schema":"pg_catalog","name":"count","inputCount":0,"aggregate":true}),
+        )],
+        snapshot: json!({
+            "objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
+            "columns":columns,
+        }),
+    };
+    let sql = "SELECT 1 FROM (
+        SELECT DISTINCT c42, src.*, c2 FROM (SELECT DISTINCT ON (c7) * FROM s.t) src
+    ) deduplicated HAVING count(*) > 0";
+    let owner = json!({"id":"f","definition":sql});
+    let mut parser = Parser::new();
+    let tree = parser.sql(sql).unwrap();
+    let catalog = Catalog::new(&capture);
+    let mut changes = Changes::default();
+    let mut existing = AddedEdges::default();
+    let mut resolver = Resolver::new(
+        &catalog,
+        &owner,
+        Mode::Routine,
+        sql,
+        &mut parser,
+        &mut changes,
+        &mut existing,
+    )
+    .unwrap();
+    let (slots, rows) = resolver
+        .select_with_rows(&tree["stmts"][0]["stmt"]["SelectStmt"], &Scope::default())
+        .unwrap();
+    let expected: Vec<_> = [7, 42]
+        .into_iter()
+        .chain((1..=48).filter(|i| ![7, 42].contains(i)))
+        .map(|i| format!("c{i}"))
+        .collect();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(rows.count, expected);
+    assert_eq!(rows.existence, expected);
+}
+
+#[test]
 fn quantified_subquery_reads_inner_then_outer_columns() {
     let sql = "SELECT outer_row.n = ANY (SELECT inner_row.n FROM s.t inner_row) FROM s.t outer_row";
     let owner = json!({"id":"f","name":"f","language":"sql","definition":sql,"body":sql});

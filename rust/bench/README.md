@@ -96,3 +96,25 @@ DATABASE_URL="$INTERSECT_URL" python3 rust/bench/compare.py \
 For matched comparisons across operators use 20 tables and 300 columns in
 each database. Keep the table count, width and choice of view or function
 fixed when comparing two builds.
+
+### DISTINCT over partitioned inputs
+
+The [DISTINCT fixture](distinct.sql) combines tables with `UNION ALL`, then
+deduplicates complete rows. With `page=1`, an outer query adds a limit and
+offset. This exercises the handoff of row-count dependencies to another
+query level. The scanner analyzes the SQL function without executing it.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -v parts=80 -v width=300 -v page=1 \
+  -f rust/bench/distinct.sql "$PAGE_URL"
+DATABASE_URL="$PAGE_URL" python3 rust/bench/compare.py \
+  --before /tmp/postgres-viz-before --after /tmp/postgres-viz-after \
+  --strict-wire --rounds 5 --jsonl /tmp/pgviz-page.jsonl
+```
+
+In another empty database, omit `-v page=1` for the plain DISTINCT case.
+Both scans should report 24,000 read relationships and no diagnostics.
+Expect 48,000 parsed evidence records for plain DISTINCT and 72,000 for
+the paginated query. Each additional star references all 24,000 source
+columns. Use `union-all.sql` with `-v routine=1` and the same dimensions
+for a control without either outer query.

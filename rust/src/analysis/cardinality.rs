@@ -1,3 +1,4 @@
+use super::select_expr::merge_dependencies;
 use super::{Mode, Range, Resolver, Scope, Slot, calls, field, list, merge, names};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -603,22 +604,24 @@ pub(super) fn finalize(
         ordering: clauses.sort,
         ..Rows::default()
     };
-    for range in s.levels.last()? {
-        merge(&mut rows.existence, range.cardinality.existence.clone());
-        merge(&mut rows.count, range.cardinality.count.clone());
-    }
-    merge(&mut rows.existence, nullable_refs(&n["whereClause"], s)?);
-    let mut input_count = rows.count.clone();
-    merge(&mut input_count, rows.existence.clone());
+    let ranges = s.levels.last()?;
+    let filters = nullable_refs(&n["whereClause"], s)?;
+    let input_existence = || {
+        ranges
+            .iter()
+            .flat_map(|r| &r.cardinality.existence)
+            .chain(&filters)
+    };
+    let input_count = || ranges.iter().flat_map(|r| &r.cardinality.count);
     let aggregate = |expr| contains_local_aggregate(a, s, expr);
     let single_group = list(&n["groupClause"]).is_empty()
         && (!n["havingClause"].is_null()
             || ["targetList", "sortClause", "distinctClause", "windowClause"]
                 .iter()
                 .any(|k| aggregate(&n[*k])));
-    if single_group {
-        rows.existence.clear();
-        rows.count.clear();
+    if !single_group {
+        merge_dependencies(&mut rows.existence, input_existence());
+        merge_dependencies(&mut rows.count, input_count());
     }
     let mut expands = false;
     let mut aggregate_target = false;
@@ -644,7 +647,7 @@ pub(super) fn finalize(
     merge(&mut rows.existence, nullable_refs(&n["havingClause"], s)?);
     merge(&mut rows.existence, clauses.having);
     if aggregate_target || aggregate(&n["havingClause"]) || can_expand(a, s, &n["havingClause"]) {
-        merge(&mut rows.existence, input_count);
+        merge_dependencies(&mut rows.existence, input_count().chain(input_existence()));
     }
     if !n["havingClause"].is_null() {
         merge(&mut rows.existence, clauses.group.clone());
@@ -653,9 +656,7 @@ pub(super) fn finalize(
     let distinct = list(&n["distinctClause"]);
     if !fixed && matches!(distinct, [item] if item.as_object().is_some_and(|node| node.is_empty()))
     {
-        for slot in slots {
-            merge(&mut rows.count, slot.ids.clone());
-        }
+        merge_dependencies(&mut rows.count, slots.iter().flat_map(|slot| &slot.ids));
     }
     merge(&mut rows.count, clauses.group);
     merge(&mut rows.existence, clauses.limit);
@@ -665,7 +666,7 @@ pub(super) fn finalize(
     if !fixed {
         merge(&mut rows.count, clauses.distinct);
     }
-    merge(&mut rows.count, rows.existence.clone());
+    merge_dependencies(&mut rows.count, &rows.existence);
     let offset = &n["limitOffset"];
     if !offset.is_null()
         && offset["A_Const"]["isnull"] != true
