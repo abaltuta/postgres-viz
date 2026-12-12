@@ -1,4 +1,4 @@
-use super::{Changes, parser::Parser, query::whole_predicate};
+use super::{Changes, parser::Parser, query};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -67,6 +67,7 @@ struct Catalog<'a> {
 impl<'a> Catalog<'a> {
     fn definition(
         &mut self,
+        query_catalog: &query::Catalog,
         parser: &mut Parser,
         o: &Value,
         sql: &str,
@@ -119,8 +120,8 @@ impl<'a> Catalog<'a> {
             }
         }
         for expr in predicates.into_iter().filter(|v| any_star(v)) {
-            targets.extend(whole_predicate(
-                self.capture,
+            targets.extend(query::whole_predicate(
+                query_catalog,
                 parser,
                 o,
                 expr,
@@ -151,7 +152,12 @@ impl<'a> Catalog<'a> {
     }
 }
 
-pub(super) fn analyze(capture: &Capture, parser: &mut Parser, changes: &mut Changes) -> Option<()> {
+pub(super) fn analyze(
+    query_catalog: &query::Catalog,
+    parser: &mut Parser,
+    changes: &mut Changes,
+) -> Option<()> {
+    let capture = query_catalog.capture;
     let s = &capture.snapshot;
     let definitions = list(&s["definitions"]);
     let objects = list(&s["objects"]);
@@ -169,7 +175,7 @@ pub(super) fn analyze(capture: &Capture, parser: &mut Parser, changes: &mut Chan
         let owner = *owners.get(text(d, "ownerId"))?;
         let kind = text(owner, "kind");
         if matches!(kind, "trigger" | "policy" | "index") {
-            catalog.definition(parser, owner, text(d, "sql"), kind, changes)?;
+            catalog.definition(query_catalog, parser, owner, text(d, "sql"), kind, changes)?;
         }
     }
     let constraints: HashMap<_, _> = capture
@@ -181,7 +187,7 @@ pub(super) fn analyze(capture: &Capture, parser: &mut Parser, changes: &mut Chan
     if !constraints.is_empty() {
         for o in objects {
             if let Some(sql) = constraints.get(text(o, "id")) {
-                catalog.definition(parser, o, sql, "index", changes)?;
+                catalog.definition(query_catalog, parser, o, sql, "index", changes)?;
             }
         }
     }
@@ -242,7 +248,11 @@ mod tests {
                     .iter()
                     .filter(|r| r["source"] == id && !old.contains(text(r, "id")))
                     .collect();
-                let result = analyze(&c, &mut Parser::for_version(c.version), &mut changes);
+                let result = analyze(
+                    &query::Catalog::new(&c),
+                    &mut Parser::for_version(c.version),
+                    &mut changes,
+                );
                 if result.is_none() || expected.into_iter().ne(&changes.edges) {
                     problems.push((
                         path.file_name().unwrap().to_string_lossy().to_string(),
@@ -287,7 +297,12 @@ mod tests {
                 "relationships":[{"id":"reads|p|c1","source":"p","target":"c1","kind":"reads","provenance":"catalog"}]}),
         };
         let mut changes = Changes::default();
-        analyze(&capture, &mut Parser::new(), &mut changes).unwrap();
+        analyze(
+            &query::Catalog::new(&capture),
+            &mut Parser::new(),
+            &mut changes,
+        )
+        .unwrap();
         assert_eq!(
             changes.edges,
             vec![

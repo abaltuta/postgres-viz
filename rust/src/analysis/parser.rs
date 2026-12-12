@@ -1,3 +1,4 @@
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -21,19 +22,55 @@ unsafe extern "C" {
     fn pg_query_free_parse_result(result: RawResult);
 }
 
-fn sql_json(sql: &str) -> Option<Value> {
+fn with_sql_json<T>(sql: &str, map: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     let c = CString::new(sql).ok()?;
     // Both functions use the exact pg_query.h struct from the pinned crate.
     // The bytes belong to result until the matching free call below.
     unsafe {
         let result = pg_query_parse(c.as_ptr());
         let tree = if result.error.is_null() && !result.tree.is_null() {
-            serde_json::from_slice(CStr::from_ptr(result.tree).to_bytes()).ok()
+            map(CStr::from_ptr(result.tree).to_bytes())
         } else {
             None
         };
         pg_query_free_parse_result(result);
         tree
+    }
+}
+
+fn sql_json(sql: &str) -> Option<Value> {
+    with_sql_json(sql, |tree| serde_json::from_slice(tree).ok())
+}
+
+fn write_sql(output: &mut impl Write, sql: &str, version: i32) -> io::Result<()> {
+    let response = with_sql_json(sql, |tree| {
+        // The parent decodes these lines with Serde's default recursion limit.
+        // Handle deep trees here so they do not interrupt the worker protocol.
+        let mut depth = 0;
+        let mut in_string = false;
+        let mut bytes = tree.iter();
+        while let Some(&byte) = bytes.next() {
+            match byte {
+                b'\n' => return None,
+                b'\\' if in_string => {
+                    bytes.next();
+                }
+                b'"' => in_string = !in_string,
+                b'{' | b'[' if !in_string => {
+                    depth += 1;
+                    if depth == 128 {
+                        return None;
+                    }
+                }
+                b'}' | b']' if !in_string => depth -= 1,
+                _ => {}
+            }
+        }
+        Some(output.write_all(tree))
+    });
+    match response {
+        Some(result) => result,
+        None => Ok(serde_json::to_writer(output, &modern::sql(sql, version))?),
     }
 }
 
@@ -44,9 +81,17 @@ pub(crate) fn worker() -> io::Result<()> {
     while input.read_line(&mut line)? != 0 {
         let (mode, sql): (Value, String) = serde_json::from_str(&line)?;
         match request_mode(&mode) {
+            Some((mode, version)) if *mode == "sql_scan" => {
+                // Frame the tree separately so its recursion limit is unchanged.
+                write_sql(&mut output, &sql, version)?;
+                output.write_all(b"\n")?;
+                output.flush()?;
+                serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
+            }
             Some((mode, _)) if *mode == "scan" => {
                 serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
             }
+            Some((mode, version)) if *mode == false => write_sql(&mut output, &sql, version)?,
             Some((mode, version)) => {
                 serde_json::to_writer(&mut output, &parse_request(mode, &sql, version))?;
             }
@@ -67,20 +112,18 @@ fn request_mode(mode: &Value) -> Option<(&Value, i32)> {
     }
 }
 
-fn scan_tokens(sql: &str) -> Option<Vec<[i32; 2]>> {
+fn scan_tokens(sql: &str) -> Option<Vec<[usize; 2]>> {
     let scan = pg_query::scan(sql).ok()?;
-    Some(
-        scan.tokens
-            .iter()
-            .filter(|t| {
-                !matches!(
-                    t.token(),
-                    pg_query::protobuf::Token::SqlComment | pg_query::protobuf::Token::CComment
-                )
-            })
-            .map(|t| [t.start, t.end])
-            .collect(),
-    )
+    scan.tokens
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.token(),
+                pg_query::protobuf::Token::SqlComment | pg_query::protobuf::Token::CComment
+            )
+        })
+        .map(|t| Some([t.start.try_into().ok()?, t.end.try_into().ok()?]))
+        .collect()
 }
 
 fn parse_request(mode: &Value, sql: &str, version: i32) -> Option<Value> {
@@ -110,10 +153,59 @@ fn parse_request(mode: &Value, sql: &str, version: i32) -> Option<Value> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Sql,
+    Scan,
+    SqlScan,
+    SqlRejected,
+    PlResult,
+}
+
+impl Request {
+    fn mode(self) -> Value {
+        match self {
+            Self::Sql => false.into(),
+            Self::Scan => "scan".into(),
+            Self::SqlScan => "sql_scan".into(),
+            Self::SqlRejected => "sql_rejected".into(),
+            Self::PlResult => "pl_result".into(),
+        }
+    }
+
+    fn read(self, input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Response> {
+        Ok(match self {
+            Self::Scan => Response::Scan(read_reply(input, line)?),
+            _ => Response::Json(read_reply(input, line)?),
+        })
+    }
+}
+
+enum Response {
+    Json(Option<Value>),
+    Scan(Option<Vec<[usize; 2]>>),
+}
+
+#[test]
+fn combined_sql_reply_is_available_before_the_scan_reply() {
+    let mut input = &b"{\"stmts\":[]}\n"[..];
+    let reply = Request::SqlScan.read(&mut input, &mut Vec::new());
+    assert!(matches!(reply, Ok(Response::Json(Some(tree))) if tree["stmts"].is_array()));
+}
+
+fn read_reply<T: DeserializeOwned>(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<T> {
+    line.clear();
+    input.read_until(b'\n', line)?;
+    if line.last() != Some(&b'\n') {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(serde_json::from_slice(line)?)
+}
+
 struct Worker {
     child: Child,
-    request: SyncSender<(Value, String)>,
-    response: Receiver<Value>,
+    request: SyncSender<(Request, i32, String)>,
+    response: Receiver<Response>,
     thread: Option<JoinHandle<()>>,
     count: usize,
 }
@@ -128,24 +220,30 @@ impl Worker {
             .ok()?;
         let mut input = BufWriter::new(child.stdin.take()?);
         let mut output = BufReader::new(child.stdout.take()?);
-        let (request, requests) = mpsc::sync_channel::<(Value, String)>(1);
+        let (request, requests) = mpsc::sync_channel::<(Request, i32, String)>(1);
         let (replies, response) = mpsc::channel();
         let thread = thread::spawn(move || {
             let mut line = Vec::new();
-            for req in requests {
-                line.clear();
-                if serde_json::to_writer(&mut input, &req).is_err()
+            for (request, version, sql) in requests {
+                if serde_json::to_writer(&mut input, &((request.mode(), version), sql)).is_err()
                     || input.write_all(b"\n").is_err()
                     || input.flush().is_err()
-                    || output.read_until(b'\n', &mut line).unwrap_or(0) == 0
                 {
                     break;
                 }
-                let Ok(tree) = serde_json::from_slice(&line) else {
+                let Ok(response) = request.read(&mut output, &mut line) else {
                     break;
                 };
-                if replies.send(tree).is_err() {
+                if replies.send(response).is_err() {
                     break;
+                }
+                if matches!(request, Request::SqlScan) {
+                    let Ok(spans) = read_reply(&mut output, &mut line) else {
+                        break;
+                    };
+                    if replies.send(Response::Scan(spans)).is_err() {
+                        break;
+                    }
                 }
             }
         });
@@ -176,6 +274,8 @@ impl Drop for Worker {
 pub(crate) struct Parser {
     worker: Option<Worker>,
     version: i32,
+    #[cfg(test)]
+    pub(super) scans: usize,
 }
 
 impl Parser {
@@ -184,37 +284,86 @@ impl Parser {
     }
     pub(crate) fn for_version(version: i32) -> Self {
         Self {
-            worker: None,
             version,
+            ..Self::default()
         }
     }
-    fn exchange(&mut self, mode: Value, sql: &str) -> Option<Value> {
-        if cfg!(test) {
-            return parse_request(&mode, sql, self.version);
-        }
-        let mode = serde_json::json!([mode, self.version]);
-        if self.worker.as_ref().is_none_or(|w| w.count >= 500) {
+    fn start_request(&mut self, request: Request, sql: &str) -> Option<()> {
+        let operations = if matches!(request, Request::SqlScan) {
+            2
+        } else {
+            1
+        };
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|w| w.count + operations > 500)
+        {
             self.worker = Worker::start();
         }
         let worker = self.worker.as_mut()?;
-        worker.count += 1;
-        if worker.request.send((mode, sql.to_owned())).is_ok()
-            && let Ok(result) = worker.response.recv_timeout(Duration::from_secs(5))
+        worker.count += operations;
+        if worker
+            .request
+            .send((request, self.version, sql.to_owned()))
+            .is_ok()
         {
-            return (!result.is_null()).then_some(result);
+            return Some(());
         }
         self.worker = None;
         None
     }
+
+    fn receive(&mut self) -> Option<Response> {
+        let worker = self.worker.as_ref()?;
+        if let Ok(result) = worker.response.recv_timeout(Duration::from_secs(5)) {
+            return Some(result);
+        }
+        self.worker = None;
+        None
+    }
+
+    fn receive_json(&mut self) -> Option<Option<Value>> {
+        let Response::Json(value) = self.receive()? else {
+            return None;
+        };
+        Some(value)
+    }
+
+    fn receive_scan(&mut self) -> Option<Vec<[usize; 2]>> {
+        let Response::Scan(spans) = self.receive()? else {
+            return None;
+        };
+        spans
+    }
+
+    fn json(&mut self, request: Request, sql: &str) -> Option<Value> {
+        if cfg!(test) {
+            return parse_request(&request.mode(), sql, self.version);
+        }
+        self.start_request(request, sql)?;
+        self.receive_json()?
+    }
+
     pub(crate) fn sql(&mut self, sql: &str) -> Option<Value> {
-        self.exchange(false.into(), sql)
+        self.json(Request::Sql, sql)
+    }
+    pub(super) fn sql_scan(&mut self, sql: &str) -> Option<(Value, Vec<[usize; 2]>)> {
+        if cfg!(test) {
+            return Some((self.sql(sql)?, scan_tokens(sql)?));
+        }
+        self.start_request(Request::SqlScan, sql)?;
+        let tree = self.receive_json()?;
+        // Drain the scan reply even when the worker could not parse the SQL.
+        let spans = self.receive_scan()?;
+        Some((tree?, spans))
     }
     pub(super) fn sql_rejected(&mut self, sql: &str) -> Option<bool> {
-        self.exchange("sql_rejected".into(), sql)?.as_bool()
+        self.json(Request::SqlRejected, sql)?.as_bool()
     }
     pub(super) fn pl_error(&mut self, sql: &str) -> Result<Value, String> {
         let mut response = self
-            .exchange("pl_result".into(), sql)
+            .json(Request::PlResult, sql)
             .ok_or("native parser unavailable")?;
         if let Some(tree) = response.get_mut("tree") {
             Ok(tree.take())
@@ -227,11 +376,13 @@ impl Parser {
     }
     pub(crate) fn scan(&mut self, sql: &str) -> Option<Vec<[usize; 2]>> {
         if cfg!(test) {
-            return scan_tokens(sql)?
-                .into_iter()
-                .map(|[start, end]| Some([start.try_into().ok()?, end.try_into().ok()?]))
-                .collect();
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+            return scan_tokens(sql);
         }
-        serde_json::from_value(self.exchange("scan".into(), sql)?).ok()
+        self.start_request(Request::Scan, sql)?;
+        self.receive_scan()
     }
 }

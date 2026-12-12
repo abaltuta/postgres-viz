@@ -1,3 +1,4 @@
+use super::Record;
 use serde_json::{Number, Value};
 use std::ops::Index;
 
@@ -13,6 +14,10 @@ pub(crate) enum Kind<'a, V> {
 pub(crate) trait JsonValue: Sized + for<'key> Index<&'key str, Output = Self> {
     fn get(&self, key: &str) -> Option<&Self>;
     fn kind(&self) -> Kind<'_, Self>;
+
+    fn ordered_fields(&self, _record: Record) -> Option<&[Option<Self>]> {
+        None
+    }
 
     fn as_str(&self) -> Option<&str> {
         match self.kind() {

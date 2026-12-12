@@ -135,7 +135,7 @@ fn run() -> Result<(), Vec<u8>> {
             let bytes = std::fs::read(file).map_err(|e| path_error("open", file, e))?;
             match command {
                 "open" => {
-                    snapshot::read(&bytes)?;
+                    snapshot::validate_for_open(&bytes)?;
                     web::serve(bytes, !args.enabled("no-browser"))
                 }
                 "export-structure" => {
@@ -155,9 +155,8 @@ fn run() -> Result<(), Vec<u8>> {
                     }
                     save_with(dest, |writer| data.write(writer))
                 }
-                "find" => print_output(snapshot::find(&snapshot::read(&bytes)?, &pos[0])?),
-                "refs" => print_output(snapshot::refs(
-                    &snapshot::read(&bytes)?,
+                "find" => print_output(snapshot::read_query(&bytes)?.find(&pos[0])?),
+                "refs" => print_output(snapshot::read_query(&bytes)?.refs(
                     args.get("column").or(args.get("object")).unwrap(),
                     args.get("column").is_some(),
                     args.get("direction").unwrap_or("incoming"),

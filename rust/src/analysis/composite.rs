@@ -53,7 +53,7 @@ fn declared_fields(a: &Resolver, oid: &str) -> Option<Vec<Slot>> {
     if let Some(relation) = shape["relation"].as_str()
         && let Some(slots) = a.base.get(relation)
     {
-        return Some(slots.clone());
+        return Some(slots.as_ref().clone());
     }
     let fields = shape["fields"].as_array()?;
     Some(
@@ -83,7 +83,7 @@ fn slot<'a>(scope: &'a Scope, parts: &[&str]) -> Option<&'a Slot> {
                 [schema, table] => range.name == *table && range.schema == *schema,
                 _ => false,
             })
-            .flat_map(|range| &range.slots)
+            .flat_map(|range| range.slots.iter())
             .filter(|slot| slot.name == name);
         if let Some(first) = matches.next() {
             return matches.next().is_none().then_some(first);
@@ -214,7 +214,7 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
             } else {
                 range.row_type.clone()
             },
-            fields: (!range.unknown).then(|| range.slots.clone()),
+            fields: (!range.unknown).then(|| range.slots.as_ref().clone()),
         };
     }
     if let Some(indirection) = v.get("A_Indirection") {

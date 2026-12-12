@@ -1,6 +1,7 @@
 use super::{Capture, Changes, Parser, Value, json};
+use crate::analysis::evidence::EvidenceSource;
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 mod declarations;
 mod sql;
@@ -16,19 +17,20 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 // All locations from libpg_query are byte offsets. Evidence in snapshot v1
 // uses UTF-16 offsets into the deparsed CREATE FUNCTION statement.
 struct Source<'a> {
-    sql: &'a str,
+    evidence: EvidenceSource<'a>,
     delta: isize,
-    offset: Option<usize>,
     lexemes: OnceCell<Option<Vec<super::Lexeme>>>,
 }
 
 impl<'a> Source<'a> {
-    fn new(sql: &'a str, def: &str, delta: isize) -> Self {
-        let offset = def.find(sql).filter(|i| Some(*i) == def.rfind(sql));
+    fn new(sql: &'a str, def: &str, delta: isize, position: Option<usize>) -> Self {
+        let evidence = match position {
+            Some(units) => EvidenceSource::at(sql, Some(units)),
+            None => EvidenceSource::new(sql, def),
+        };
         Self {
-            sql,
+            evidence,
             delta,
-            offset,
             lexemes: OnceCell::new(),
         }
     }
@@ -37,7 +39,7 @@ impl<'a> Source<'a> {
         let pos = location.checked_add_signed(self.delta)?;
         let tokens = self
             .lexemes
-            .get_or_init(|| super::tokens(self.sql))
+            .get_or_init(|| super::tokens(self.evidence.sql))
             .as_ref()?;
         let i = tokens.binary_search_by_key(&pos, |t| t.range.start).ok()?;
         let mut tokens = tokens[i..].iter();
@@ -60,35 +62,172 @@ impl<'a> Source<'a> {
         Some((pos, end))
     }
 
-    fn snippet(&self, location: usize) -> Option<String> {
+    fn snippet(&self, location: usize) -> Option<&str> {
         let pos = location.checked_add_signed(self.delta)?;
-        let left = self.sql.get(..pos)?.rfind('\n').map_or(0, |i| i + 1);
-        let right = self
+        self.evidence
             .sql
-            .get(pos..)?
-            .find('\n')
-            .map_or(self.sql.len(), |i| pos + i);
-        Some(
-            self.sql[left..right]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(240)
-                .collect(),
-        )
+            .is_char_boundary(pos)
+            .then(|| self.evidence.snippet(pos))
     }
 }
 
-struct State<'a> {
+struct Commands<'a> {
+    body: EvidenceSource<'a>,
+    spans: &'a [[usize; 2]],
+    by_line: HashMap<(usize, &'static str), VecDeque<usize>>,
+}
+
+impl<'a> Commands<'a> {
+    fn new(body: &'a str, def: &str, spans: &'a [[usize; 2]]) -> Self {
+        let mut by_line = HashMap::<_, VecDeque<_>>::new();
+        let mut newlines = body.match_indices('\n').peekable();
+        let mut line = 1;
+        for (i, pair) in spans.windows(2).enumerate() {
+            let [start, end] = pair[0];
+            let word = &body[start..end];
+            let command = if word.eq_ignore_ascii_case("perform") {
+                "perform"
+            } else if word.eq_ignore_ascii_case("call") {
+                "call"
+            } else {
+                continue;
+            };
+            if !body[end..pair[1][0]]
+                .bytes()
+                .all(|b| b.is_ascii_whitespace())
+            {
+                continue;
+            }
+            while newlines.next_if(|(at, _)| *at < start).is_some() {
+                line += 1;
+            }
+            by_line.entry((line, command)).or_default().push_back(i + 1);
+        }
+        Self {
+            body: EvidenceSource::new(body, def),
+            spans,
+            by_line,
+        }
+    }
+
+    fn position(&mut self, line: usize, command: &'static str, tail: &str) -> Option<usize> {
+        let body = self.body.sql;
+        let candidates = self.by_line.get_mut(&(line, command))?;
+        let index = candidates.iter().position(|&i| {
+            let start = self.spans[i][0];
+            body[start..].starts_with(tail)
+                && self
+                    .spans
+                    .get(self.spans.partition_point(|[a, _]| *a < start + tail.len()))
+                    .is_some_and(|[a, b]| &body[*a..*b] == ";")
+        })?;
+        self.body.position(self.spans[candidates.remove(index)?][0])
+    }
+}
+
+#[test]
+fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
+    let body =
+        "BEGIN\nPERFORM a(); CALL p(); PERFORM a() + 1; PERFORM a();\nPERFORM /* skip */ b(); END";
+    let def = format!("-- 😀\n{body}");
+    let spans = Parser::new().scan(body).unwrap();
+    let mut commands = Commands::new(body, &def, &spans);
+    let position = |byte: usize| Some(def[..byte].encode_utf16().count());
+    assert_eq!(
+        commands.position(2, "perform", "a() + 1"),
+        position(def.find("a() + 1").unwrap())
+    );
+    assert_eq!(
+        commands.position(2, "perform", "a()"),
+        position(def.find("a()").unwrap())
+    );
+    assert_eq!(
+        commands.position(2, "perform", "a()"),
+        position(def.rfind("a()").unwrap())
+    );
+    assert_eq!(
+        commands.position(2, "call", "p()"),
+        position(def.find("p()").unwrap())
+    );
+    assert_eq!(commands.position(2, "perform", "a()"), None);
+    assert_eq!(commands.position(3, "perform", "b()"), None);
+}
+
+#[derive(Default)]
+pub(super) struct Batch<'c> {
+    indexes: Option<Indexes<'c>>,
+    added: HashSet<String>,
+    indexed_edges: usize,
+}
+
+struct Indexes<'c> {
+    objects: HashMap<&'c str, &'c Value>,
+    relations: HashMap<&'c str, Vec<&'c Value>>,
+    columns: HashMap<&'c str, Vec<&'c Value>>,
+    triggers: HashMap<&'c str, Vec<&'c Value>>,
+}
+
+impl<'c> Indexes<'c> {
+    fn new(snapshot: &'c Value) -> Option<Self> {
+        let mut objects = HashMap::new();
+        for object in array(&snapshot["objects"]) {
+            objects.insert(object["id"].as_str()?, object);
+        }
+        let mut relations = HashMap::<_, Vec<_>>::new();
+        for &object in objects.values() {
+            if matches!(
+                text(object, "kind"),
+                "table" | "foreign" | "matview" | "view"
+            ) && let Some(name) = object["name"].as_str()
+            {
+                relations.entry(name).or_default().push(object);
+            }
+        }
+        let mut columns = HashMap::<_, Vec<_>>::new();
+        for column in array(&snapshot["columns"]) {
+            columns
+                .entry(column["objectId"].as_str()?)
+                .or_default()
+                .push(column);
+        }
+        let mut triggers = HashMap::<_, Vec<_>>::new();
+        for edge in array(&snapshot["relationships"]) {
+            if edge["kind"] == "executes"
+                && let Some(target) = edge["target"].as_str()
+            {
+                triggers.entry(target).or_default().push(edge);
+            }
+        }
+        Some(Self {
+            objects,
+            relations,
+            columns,
+            triggers,
+        })
+    }
+
+    fn trigger_tables(&self, owner: &Value) -> Option<Vec<String>> {
+        let mut tables = Vec::new();
+        for edge in self.triggers.get(owner.as_str()?).into_iter().flatten() {
+            let parent = self.objects.get(edge["source"].as_str()?)?["parentId"].as_str()?;
+            if !tables.iter().any(|table| table == parent) {
+                tables.push(parent.to_owned());
+            }
+        }
+        Some(tables)
+    }
+}
+
+struct State<'a, 'c> {
     capture: &'a Capture,
+    catalog: &'a super::query::Catalog<'c>,
     routine: &'a Value,
     changes: &'a mut Changes,
     variables: HashMap<String, Vec<String>>,
-    objects: HashMap<&'a str, &'a Value>,
-    columns: HashMap<&'a str, Vec<&'a Value>>,
+    indexes: &'a Indexes<'c>,
     trigger_tables: Vec<String>,
-    seen: HashSet<String>,
+    known: &'a HashSet<String>,
+    added: &'a mut HashSet<String>,
     whole: BTreeSet<(String, String)>,
     precise: HashSet<(String, String)>,
     uncertain: HashSet<String>,
@@ -97,15 +236,45 @@ struct State<'a> {
     function: &'a Value,
     root: bool,
     trigger_vars: HashSet<String>,
-    commands: HashSet<usize>,
-    calls: OnceCell<super::query::CallCatalog<'a>>,
+    body_spans: &'a [[usize; 2]],
+    commands: Option<Commands<'a>>,
 }
 
-impl<'a> State<'a> {
+#[test]
+fn trigger_tables_preserve_catalog_order_and_validate_only_matching_triggers() {
+    let snapshot = json!({
+        "objects":[{"id":"a","parentId":"x"},{"id":"b","parentId":"y"},{"id":"c","parentId":"x"}],
+        "columns":[],
+        "relationships":[
+            {"kind":"executes","source":"a","target":"f"},
+            {"kind":"executes","source":"b","target":"f"},
+            {"kind":"executes","source":"c","target":"f"},
+            {"kind":"executes","source":"missing","target":"g"}
+        ]
+    });
+    let indexes = Indexes::new(&snapshot).unwrap();
+    assert_eq!(indexes.trigger_tables(&json!("f")).unwrap(), ["x", "y"]);
+    assert_eq!(indexes.trigger_tables(&json!("h")).unwrap().len(), 0);
+    assert!(indexes.trigger_tables(&json!("g")).is_none());
+}
+
+#[test]
+fn repeated_pl_references_share_their_normalized_source_line() {
+    let sql = "😀a   +\tb\nc";
+    let source = Source::new(sql, sql, -7, None);
+    let first = source.snippet(7).unwrap();
+    let second = source.snippet(7 + sql.find('b').unwrap()).unwrap();
+    assert_eq!(first, "😀a + b");
+    assert_eq!(second, first);
+    assert_eq!(first.as_ptr(), second.as_ptr());
+    assert!(source.snippet(8).is_none());
+}
+
+impl State<'_, '_> {
     fn edge(&mut self, kind: &str, target: &str, provenance: &str) -> String {
         let owner = text(self.routine, "id");
         let id = format!("{kind}|{owner}|{target}");
-        if self.seen.insert(id.clone()) {
+        if !self.known.contains(&id) && self.added.insert(id.clone()) {
             self.changes.edges.push(
                 json!({"id":id,"kind":kind,"source":owner,"target":target,"provenance":provenance}),
             );
@@ -125,13 +294,10 @@ impl<'a> State<'a> {
         let snippet = source.snippet(location)?;
         let mut proof = json!({"id":format!("e{}",self.changes.proofs.len()),"ownerId":self.routine["id"],
             "relationshipId":id,"provenance":"parsed","snippet":snippet});
-        if let Some(offset) = source.offset {
+        if source.evidence.definition_start.is_some() {
             let (start, end) = source.identifier(location, parts)?;
-            let definition = text(self.routine, "definition");
-            let start_units = definition.get(..offset)?.encode_utf16().count()
-                + source.sql[..start].encode_utf16().count();
-            proof["start"] = json!(start_units);
-            proof["end"] = json!(start_units + source.sql[start..end].encode_utf16().count());
+            proof["start"] = json!(source.evidence.position(start)?);
+            proof["end"] = json!(source.evidence.position(end)?);
         }
         self.changes.proofs.push(proof);
         Some(())
@@ -147,6 +313,7 @@ impl<'a> State<'a> {
         parts: &[&str],
     ) -> Option<()> {
         let id = self
+            .indexes
             .columns
             .get(relation)?
             .iter()
@@ -158,7 +325,7 @@ impl<'a> State<'a> {
 
     fn modifies(&mut self, field: Option<&str>) -> Option<()> {
         for rel in self.trigger_tables.clone() {
-            for col in self.columns.get(rel.as_str())?.clone() {
+            for col in self.indexes.columns.get(rel.as_str())? {
                 if field.is_none_or(|name| col["name"] == name) {
                     self.edge("modifies", col["id"].as_str()?, "fallback");
                 }
@@ -302,14 +469,14 @@ impl<'a> State<'a> {
         expr: &Value,
         dynamic: bool,
         perform: bool,
-        offset: Option<usize>,
+        position: Option<usize>,
     ) -> Option<()> {
         let sql = expr["query"].as_str()?;
         let mode = expr["parseMode"].as_i64().unwrap_or(0);
         let definition = text(self.routine, "definition");
-        let (input, mut source) = match mode {
-            0 | 1 => (sql.to_owned(), Source::new(sql, definition, 0)),
-            2 => (format!("SELECT {sql}"), Source::new(sql, definition, -7)),
+        let (input, delta) = match mode {
+            0 | 1 => (sql.to_owned(), 0),
+            2 => (format!("SELECT {sql}"), -7),
             3..=5 => {
                 let spans = parser.scan(sql)?;
                 let [_, end] = *spans
@@ -318,20 +485,21 @@ impl<'a> State<'a> {
                 if sql[..end].contains('[') {
                     return None;
                 }
-                (
-                    format!("SELECT {}", &sql[end..]),
-                    Source::new(sql, definition, end as isize - 7),
-                )
+                (format!("SELECT {}", &sql[end..]), end as isize - 7)
             }
             _ => return None,
         };
-        if perform {
+        let source = if perform {
             let args = sql.strip_prefix("SELECT")?.trim_start();
-            source = Source::new(args, definition, -((sql.len() - args.len()) as isize));
-        }
-        if let Some(i) = offset {
-            source.offset = Some(i);
-        }
+            Source::new(
+                args,
+                definition,
+                -((sql.len() - args.len()) as isize),
+                position,
+            )
+        } else {
+            Source::new(sql, definition, delta, position)
+        };
         let Some(tree) = parser.sql(&input) else {
             if !parser.sql_rejected(&input)? {
                 return None;
@@ -380,9 +548,9 @@ impl<'a> State<'a> {
                     self.diagnostic("EXECUTE", sql);
                     return Some(());
                 };
-                let mut src = Source::new(command, definition, 0);
+                let mut src = Source::new(command, definition, 0, None);
                 if !sql.contains(command) {
-                    src.offset = None;
+                    src.evidence.definition_start = None;
                 }
                 let old = std::mem::take(&mut self.variables);
                 let tables = std::mem::take(&mut self.trigger_tables);
@@ -399,7 +567,7 @@ impl<'a> State<'a> {
 
     fn scoped_query(&mut self, parser: &mut Parser, src: &Source) -> Option<()> {
         let mut r = self.routine.clone();
-        r["body"] = src.sql.into();
+        r["body"] = src.evidence.sql.into();
         r["plVariables"] = json!(self.variables);
         r["plConflict"] = json!(self.conflict);
         // The SQL resolver binds the declared parameters. Append the current
@@ -420,11 +588,17 @@ impl<'a> State<'a> {
         r["argNames"] = names.into();
         r["argRelations"] = relations.into();
         let mut result = Changes::default();
-        super::query::routine(self.capture, parser, &r, &mut result)?;
+        super::query::routine(
+            self.catalog,
+            parser,
+            &r,
+            &mut result,
+            &mut Default::default(),
+        )?;
         for edge in result.edges {
             let kind = edge["kind"].as_str()?;
             let target = edge["target"].as_str()?;
-            if kind == "reads" && self.objects.contains_key(target) {
+            if kind == "reads" && self.indexes.objects.contains_key(target) {
                 self.whole.insert((kind.into(), target.into()));
                 if edge["provenance"] == "fallback" {
                     self.uncertain.insert(target.into());
@@ -474,8 +648,8 @@ impl<'a> State<'a> {
                     "PLpgSQL_stmt_perform" => {
                         let expr = &n["expr"]["PLpgSQL_expr"];
                         let tail = expr["query"].as_str()?.strip_prefix("SELECT")?.trim_start();
-                        let offset = self.command_offset(parser, n, "perform", tail)?;
-                        self.fragment_at(parser, expr, false, true, Some(offset))?
+                        let position = self.command_position(n, "perform", tail)?;
+                        self.fragment_at(parser, expr, false, true, Some(position))?
                     }
                     "PLpgSQL_stmt_call" if n["is_call"] == true => {
                         let sql = n["expr"]["PLpgSQL_expr"]["query"].as_str()?;
@@ -483,10 +657,13 @@ impl<'a> State<'a> {
                         let f = &tree["stmts"][0]["stmt"]["CallStmt"]["funccall"];
                         let start = f["location"].as_u64()? as usize;
                         let tail = sql.get(start..)?;
-                        let offset = self.command_offset(parser, n, "call", tail)?;
-                        let mut src =
-                            Source::new(tail, text(self.routine, "definition"), -(start as isize));
-                        src.offset = Some(offset);
+                        let position = self.command_position(n, "call", tail)?;
+                        let src = Source::new(
+                            tail,
+                            text(self.routine, "definition"),
+                            -(start as isize),
+                            Some(position),
+                        );
                         self.procedure(f, &src)?;
                     }
                     "PLpgSQL_stmt_block" => {
@@ -530,37 +707,21 @@ impl<'a> State<'a> {
         Some(())
     }
 
-    fn command_offset(
+    fn command_position(
         &mut self,
-        parser: &mut Parser,
         stmt: &Value,
-        command: &str,
+        command: &'static str,
         tail: &str,
     ) -> Option<usize> {
-        let body = text(self.routine, "body");
-        let def = text(self.routine, "definition");
-        let offset = def.find(body).filter(|i| Some(*i) == def.rfind(body))?;
         let line = stmt["lineno"].as_u64()? as usize;
-        let spans = parser.scan(body)?;
-        for pair in spans.windows(2) {
-            let [start, end] = pair[0];
-            let tail_start = pair[1][0];
-            if body[start..end].eq_ignore_ascii_case(command)
-                && !self.commands.contains(&start)
-                && body[..start].bytes().filter(|b| *b == b'\n').count() + 1 == line
-                && body[end..tail_start]
-                    .bytes()
-                    .all(|b| b.is_ascii_whitespace())
-                && body[tail_start..].starts_with(tail)
-                && spans
-                    .get(spans.partition_point(|[a, _]| *a < tail_start + tail.len()))
-                    .is_some_and(|[a, b]| &body[*a..*b] == ";")
-            {
-                self.commands.insert(start);
-                return Some(offset + tail_start);
-            }
-        }
-        None
+        let commands = self.commands.get_or_insert_with(|| {
+            Commands::new(
+                text(self.routine, "body"),
+                text(self.routine, "definition"),
+                self.body_spans,
+            )
+        });
+        commands.position(line, command, tail)
     }
 
     fn block(&mut self, parser: &mut Parser, n: &Value) -> Option<()> {
@@ -599,16 +760,16 @@ impl<'a> State<'a> {
                     && let Some(range) = d.initializer.clone()
                 {
                     let expr = &body[range.clone()];
-                    let offset = def
+                    let position = def
                         .find(body)
                         .filter(|i| Some(*i) == def.rfind(body))
-                        .map(|i| i + range.start);
+                        .map(|i| def[..i + range.start].encode_utf16().count());
                     self.fragment_at(
                         parser,
                         &json!({"query":expr,"parseMode":2}),
                         false,
                         false,
-                        offset,
+                        position,
                     )?;
                     if self
                         .trigger_vars
@@ -656,14 +817,21 @@ impl<'a> State<'a> {
     }
 }
 
-pub(super) fn analyze(
-    capture: &Capture,
+pub(super) fn analyze<'c>(
+    catalog: &super::query::Catalog<'c>,
     parser: &mut Parser,
     r: &Value,
     changes: &mut Changes,
+    batch: &mut Batch<'c>,
+    known: &HashSet<String>,
 ) -> Option<()> {
+    let capture = catalog.capture;
     let body = text(r, "body");
-    let decls = match declarations::scan(parser, body) {
+    let spans = parser.scan(body);
+    let decls = match spans
+        .as_deref()
+        .and_then(|spans| declarations::scan(body, spans))
+    {
         Some(decls) => decls,
         None => match parser.pl_error(text(r, "definition")) {
             Err(error)
@@ -680,40 +848,29 @@ pub(super) fn analyze(
         Err(()) => return super::fallback::analyze(capture, parser, r, changes),
     };
     let f = &tree.as_array()?.first()?["PLpgSQL_function"];
-    let snap = &capture.snapshot;
-    let mut objects = HashMap::new();
-    for o in array(&snap["objects"]) {
-        objects.insert(o["id"].as_str()?, o);
-    }
-    let mut cols = HashMap::<_, Vec<_>>::new();
-    for c in array(&snap["columns"]) {
-        cols.entry(c["objectId"].as_str()?).or_default().push(c);
-    }
-    let mut tables = Vec::new();
-    for e in array(&snap["relationships"]) {
-        if e["kind"] == "executes" && e["target"] == r["id"] {
-            let rel = objects.get(e["source"].as_str()?)?["parentId"]
-                .as_str()?
-                .to_owned();
-            if !tables.contains(&rel) {
-                tables.push(rel);
-            }
+    let indexes = match &mut batch.indexes {
+        Some(indexes) => indexes,
+        None => batch.indexes.insert(Indexes::new(&capture.snapshot)?),
+    };
+    let tables = indexes.trigger_tables(&r["id"])?;
+    // Include edges appended by intervening SQL or fallback analysis.
+    for edge in &changes.edges[batch.indexed_edges..] {
+        if let Some(id) = edge["id"].as_str()
+            && !known.contains(id)
+        {
+            batch.added.insert(id.to_owned());
         }
     }
-    let seen = array(&snap["relationships"])
-        .iter()
-        .chain(&changes.edges)
-        .filter_map(|e| e["id"].as_str().map(str::to_owned))
-        .collect();
     let mut s = State {
         capture,
+        catalog,
         routine: r,
         changes,
         variables: HashMap::new(),
-        objects,
-        columns: cols,
+        indexes,
         trigger_tables: tables,
-        seen,
+        known,
+        added: &mut batch.added,
         whole: BTreeSet::new(),
         precise: HashSet::new(),
         uncertain: HashSet::new(),
@@ -725,8 +882,8 @@ pub(super) fn analyze(
         .into(),
         declarations: HashMap::new(),
         trigger_vars: HashSet::new(),
-        commands: HashSet::new(),
-        calls: OnceCell::new(),
+        body_spans: spans.as_deref()?,
+        commands: None,
         root: true,
         function: f,
     };
@@ -785,5 +942,6 @@ pub(super) fn analyze(
             s.edge(&kind, &rel, "parsed");
         }
     }
+    batch.indexed_edges = s.changes.edges.len();
     Some(())
 }

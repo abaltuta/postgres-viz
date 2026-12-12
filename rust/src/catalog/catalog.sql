@@ -7,6 +7,10 @@ rels AS (
           AND NOT(n.nspname=ANY($2::text[])) ELSE n.nspname=ANY($1) END
     AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
 ),
+-- Reuse the deparsed definition for both inventory scheduling and output.
+view_sql AS MATERIALIZED (
+  SELECT oid,pg_get_viewdef(oid,true) AS sql FROM rels WHERE relkind IN ('v','m')
+),
 cols AS (
   SELECT a.attrelid,a.attnum,a.attname,a.atttypid,format_type(a.atttypid,a.atttypmod) AS typename
   FROM pg_attribute a JOIN rels r ON r.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped
@@ -20,7 +24,7 @@ fk AS (
   SELECT c.*,'fk:['||conrelid::text||','||to_json(conname)::text||']' AS id FROM cons c WHERE contype='f'
 ),
 idx AS (
-  SELECT i.indexrelid AS oid,i.indrelid,i.indkey,i.indnkeyatts,c.relname,r.nspname
+  SELECT i.indexrelid AS oid,i.indrelid,i.indkey,i.indnkeyatts,c.relname,r.nspname,pg_get_indexdef(i.indexrelid,0,true) AS sql
   FROM pg_index i JOIN rels r ON r.oid=i.indrelid JOIN pg_class c ON c.oid=i.indexrelid
   WHERE NOT EXISTS(SELECT FROM pg_constraint k WHERE k.conindid=i.indexrelid AND k.contype IN ('p','u','x'))
     AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
@@ -358,14 +362,14 @@ edges(kind,source,target) AS (
   UNION SELECT 'reads',source,'c'||indrelid||'_'||att FROM index_reads
 ),
 objects(id,schema,name,kind,parent,detail,sql) AS (
-  SELECT 'r'||oid,nspname,relname,CASE relkind WHEN 'f' THEN 'foreign' WHEN 'm' THEN 'matview' WHEN 'v' THEN 'view' ELSE 'table' END,
-    NULL::text,NULL::text,CASE WHEN relkind IN ('v','m') THEN pg_get_viewdef(oid,true) END FROM rels
+  SELECT 'r'||r.oid,r.nspname,r.relname,CASE r.relkind WHEN 'f' THEN 'foreign' WHEN 'm' THEN 'matview' WHEN 'v' THEN 'view' ELSE 'table' END,
+    NULL::text,NULL::text,v.sql FROM rels r LEFT JOIN view_sql v ON v.oid=r.oid
   UNION ALL SELECT 'k'||oid,nspname,conname,'constraint','r'||conrelid,pg_get_constraintdef(oid,true),NULL FROM cons WHERE contype<>'f'
   -- Read the flags through JSON because PostgreSQL 16 and 17 lack these columns.
   UNION ALL SELECT id,nspname,conname,'constraint','r'||conrelid,
     CASE WHEN to_jsonb(f)->>'conperiod'='true' OR to_jsonb(f)->>'conenforced'='false'
       THEN pg_get_constraintdef(oid,true) ELSE 'FOREIGN KEY' END,NULL FROM fk f
-  UNION ALL SELECT 'i'||oid,nspname,relname,'index','r'||indrelid,NULL,pg_get_indexdef(oid,0,true) FROM idx
+  UNION ALL SELECT 'i'||oid,nspname,relname,'index','r'||indrelid,NULL,sql FROM idx
   UNION ALL SELECT 'p'||oid,nspname,polname,'policy','r'||polrelid,NULL,
     format('CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s',polname,nspname,relname,
       CASE WHEN polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END,
@@ -387,7 +391,8 @@ UNION ALL SELECT DISTINCT CASE WHEN c.relnamespace='pg_catalog'::regnamespace TH
 UNION ALL SELECT 'rowtype_relation',jsonb_build_object('name',t.typname,'schema',n.nspname,'relation',coalesce('r'||r.oid,''))
   FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
   LEFT JOIN rels r ON r.oid=t.typrelid AND t.typtype='c'
-  WHERE t.typname IN (SELECT relname FROM rels)
+  WHERE EXISTS (SELECT FROM procs WHERE lanname='plpgsql')
+    AND t.typname IN (SELECT relname FROM rels)
 UNION ALL SELECT category,data FROM analysis_inventory
 UNION ALL SELECT 'view_inventory_deferred','true'::jsonb
   WHERE NOT (SELECT needed FROM analysis_metadata) AND /*NATIVE_DEFERRED_METADATA*/EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))
@@ -436,11 +441,18 @@ UNION ALL SELECT 'routine',jsonb_build_object('id','f'||oid,'schema',nspname,'na
 UNION ALL SELECT 'edge',jsonb_build_object('id',f.id||':'||(k.pos-1),'kind','fk','source','c'||f.conrelid||'_'||k.att,
   'target','c'||f.confrelid||'_'||f.confkey[k.pos],'constraintId',f.id,'position',k.pos,'provenance','catalog')
   FROM fk f CROSS JOIN LATERAL unnest(f.conkey) WITH ORDINALITY AS k(att,pos)
-), column_rows AS (
-  SELECT 'c'||attrelid||'_'||attnum AS id,'r'||attrelid AS "objectId",attname AS name,typename AS type,atttypid::text AS "typeOID",attnum AS position FROM cols
-), edge_rows AS (
-  SELECT kind||'|'||source||'|'||target AS id,kind,source,target,'catalog'::text AS provenance FROM edges
+), column_lines AS (
+  -- Keep the positional layout in sync with catalog_row_fields in Rust.
+  SELECT json_build_array('c'||attrelid||'_'||attnum,'r'||attrelid,attname,typename,attnum,atttypid::text)::text AS line,
+    row_number() OVER () AS ordinal FROM cols
+), edge_lines AS (
+  SELECT json_build_array(kind||'|'||source||'|'||target,source,target,kind,'catalog'::text)::text AS line,
+    row_number() OVER () AS ordinal FROM edges
 )
 SELECT category,data::text FROM metadata
-UNION ALL SELECT 'column',row_to_json(c)::text FROM column_rows c
-UNION ALL SELECT 'edge',row_to_json(e)::text FROM edge_rows e
+-- JSON escapes embedded newlines, so a literal newline separates complete rows.
+-- The capture sorts columns and relationships after decoding.
+UNION ALL (SELECT 'column_batch',string_agg(line,E'\n') FROM column_lines
+  GROUP BY (ordinal-1)/128)
+UNION ALL (SELECT 'edge_batch',string_agg(line,E'\n') FROM edge_lines
+  GROUP BY (ordinal-1)/128)

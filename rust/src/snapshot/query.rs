@@ -1,5 +1,8 @@
 use super::{field, rows, selectors::*};
-use crate::wire::{Record, json_string};
+use crate::wire::{
+    Record, json_string,
+    value::{JsonValue, Kind},
+};
 use caseless::Caseless;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -8,11 +11,18 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 // Go 1.26 and the viewer use Unicode 15. caseless also covers characters
 // assigned in Unicode 16, which were still uncased in the snapshot tools.
-fn fold(s: &str) -> String {
+fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
     if s.is_ascii() {
-        return s.to_ascii_lowercase();
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return s;
+        }
+        out.clear();
+        out.push_str(s);
+        out.make_ascii_lowercase();
+        return out;
     }
-    let mut out = String::with_capacity(s.len());
+    out.clear();
+    out.reserve(s.len());
     for c in s.chars() {
         if get_general_category(c) == GeneralCategory::Unassigned {
             out.push(c);
@@ -23,79 +33,89 @@ fn fold(s: &str) -> String {
     out
 }
 
-struct Labels<'a> {
-    names: HashMap<&'a str, String>,
-    objects: HashMap<&'a str, &'a Value>,
+struct Labels<'a, V> {
+    objects: HashMap<&'a str, &'a V>,
 }
 
-impl<'a> Labels<'a> {
-    fn new(snapshot: &'a Value) -> Self {
-        let objects: HashMap<_, _> = rows(snapshot, "objects")
-            .iter()
-            .map(|o| (field(o, "id"), o))
-            .collect();
-        let mut names = HashMap::with_capacity(objects.len() + rows(snapshot, "columns").len());
-        for (&id, &o) in &objects {
-            let kind = field(o, "kind");
-            let name = field(o, "name");
-            let (raw, args) = if matches!(kind, "procedure" | "function") {
-                signature(name)
-            } else {
-                (name, "")
-            };
-            let prefix = match o["parentId"].as_str().and_then(|id| objects.get(id)) {
-                Some(&parent) if matches!(kind, "constraint" | "trigger" | "policy") => format!(
-                    "{}.{}",
-                    identifier(field(parent, "schema")),
-                    identifier(field(parent, "name"))
-                ),
-                _ => identifier(field(o, "schema")),
-            };
-            names.insert(id, format!("{prefix}.{}{args}", identifier(raw)));
+impl<'a, V: JsonValue> Labels<'a, V> {
+    fn new(snapshot: &'a V) -> Self {
+        Self {
+            objects: rows(snapshot, "objects")
+                .iter()
+                .map(|o| (field(o, "id"), o))
+                .collect(),
         }
-        for c in rows(snapshot, "columns") {
-            names.insert(
-                field(c, "id"),
-                format!(
-                    "{}.{}",
-                    names[field(c, "objectId")],
-                    identifier(field(c, "name"))
-                ),
-            );
+    }
+
+    fn object(&self, row: &V) -> String {
+        let kind = field(row, "kind");
+        let name = field(row, "name");
+        let (raw, args) = if matches!(kind, "procedure" | "function") {
+            signature(name)
+        } else {
+            (name, "")
+        };
+        let schema = field(row, "schema");
+        let mut label = String::with_capacity(schema.len() + name.len() + 1);
+        match row["parentId"].as_str().and_then(|id| self.objects.get(id)) {
+            Some(&parent) if matches!(kind, "constraint" | "trigger" | "policy") => {
+                push_identifier(&mut label, field(parent, "schema"));
+                push_qualified_name(&mut label, field(parent, "name"));
+            }
+            _ => push_identifier(&mut label, schema),
         }
-        Self { names, objects }
+        push_qualified_name(&mut label, raw);
+        label.push_str(args);
+        label
     }
 }
 
-pub fn find(s: &Value, query: &str) -> Result<String, String> {
+fn push_qualified_name(label: &mut String, name: &str) {
+    label.push('.');
+    push_identifier(label, name);
+}
+
+pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
     if query.is_empty() {
         return Err("find requires --file and one non-empty search term".into());
     }
     let labels = Labels::new(s);
+    let names: HashMap<_, _> = labels
+        .objects
+        .iter()
+        .map(|(&id, &row)| (id, labels.object(row)))
+        .collect();
     let mut duplicates = HashMap::new();
-    for &id in labels.objects.keys() {
-        *duplicates.entry(&labels.names[id]).or_insert(0) += 1;
+    for label in names.values() {
+        *duplicates.entry(label.as_str()).or_insert(0) += 1;
     }
-    let term = fold(query);
+    let mut folded_query = String::new();
+    let term = fold(query, &mut folded_query);
+    let mut folded = String::new();
     let mut matches = Vec::new();
-    for collection in ["objects", "columns"] {
-        for r in rows(s, collection) {
-            let id = field(r, "id");
-            let label = &labels.names[id];
-            if !fold(label).contains(&term) && !fold(field(r, "name")).contains(&term) {
-                continue;
-            }
-            let kind = if collection == "columns" {
-                "column"
-            } else {
-                field(r, "kind")
-            };
-            let selector = if collection == "objects" && duplicates[label] > 1 {
+    for row in rows(s, "objects") {
+        let id = field(row, "id");
+        let label = &names[id];
+        if fold(label, &mut folded).contains(term)
+            || fold(field(row, "name"), &mut folded).contains(term)
+        {
+            let selector = if duplicates[label.as_str()] > 1 {
                 format!("@id:{}", quote(id))
             } else {
                 label.clone()
             };
-            matches.push((selector, kind));
+            matches.push((selector, field(row, "kind")));
+        }
+    }
+    let mut label = String::new();
+    for column in rows(s, "columns") {
+        let parent = &names[field(column, "objectId")];
+        let name = field(column, "name");
+        label.clear();
+        label.push_str(parent);
+        push_qualified_name(&mut label, name);
+        if fold(&label, &mut folded).contains(term) || fold(name, &mut folded).contains(term) {
+            matches.push((label.clone(), "column"));
         }
     }
     matches.sort_unstable();
@@ -113,12 +133,12 @@ pub fn find(s: &Value, query: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn endpoint<'a>(
-    s: &'a Value,
-    labels: &Labels<'a>,
+fn endpoint<'a, V: JsonValue>(
+    s: &'a V,
+    labels: &Labels<'a, V>,
     selector: &[u8],
     column: bool,
-) -> Result<&'a Value, Vec<u8>> {
+) -> Result<&'a V, Vec<u8>> {
     if column {
         let selector = std::str::from_utf8(selector)
             .map_err(|_| "--column expects a SQL-qualified schema.table.column")?;
@@ -142,14 +162,15 @@ fn endpoint<'a>(
         let id = std::str::from_utf8(&id).map_err(|_| missing())?;
         return labels.objects.get(id).copied().ok_or_else(missing);
     }
-    let mut matches = rows(s, "objects")
-        .iter()
-        .filter(|&o| labels.names[field(o, "id")].as_bytes() == selector);
-    let object = matches.next().ok_or_else(missing)?;
-    if let Some(other) = matches.next() {
+    let mut matches = rows(s, "objects").iter().filter_map(|o| {
+        let label = labels.object(o);
+        (label.as_bytes() == selector).then_some((o, label))
+    });
+    let (object, label) = matches.next().ok_or_else(missing)?;
+    if let Some((other, _)) = matches.next() {
         return Err(format!(
             "ambiguous object label {} ({} and {})",
-            quote(&labels.names[field(object, "id")]),
+            quote(&label),
             field(object, "kind"),
             field(other, "kind")
         )
@@ -158,23 +179,51 @@ fn endpoint<'a>(
     Ok(object)
 }
 
-struct Report<'a> {
-    labels: Labels<'a>,
+struct Report<'a, V> {
+    labels: Labels<'a, V>,
     definitions: HashMap<&'a str, &'a str>,
-    evidence: HashMap<&'a str, Vec<&'a Value>>,
-    column_owners: HashMap<&'a str, &'a str>,
+    evidence: HashMap<&'a str, Vec<&'a V>>,
+    columns: HashMap<&'a str, &'a V>,
 }
 
-impl Report<'_> {
-    fn hop(&self, edge: &Value) -> Value {
-        let mut hop = edge.clone();
+fn output_row(record: Record, row: &impl JsonValue) -> Value {
+    Value::Object(
+        record
+            .fields_with_values(row)
+            .filter_map(|(key, value)| {
+                let value = match value?.kind() {
+                    Kind::String(text) => Value::String(text.to_owned()),
+                    Kind::Number(number) => Value::Number(number.clone()),
+                    _ => unreachable!("validated reference records contain strings and integers"),
+                };
+                Some((key.to_owned(), value))
+            })
+            .collect(),
+    )
+}
+
+impl<V: JsonValue> Report<'_, V> {
+    fn label(&self, id: &str) -> String {
+        if let Some(&column) = self.columns.get(id) {
+            let parent = self.labels.objects[field(column, "objectId")];
+            let mut label = self.labels.object(parent);
+            push_qualified_name(&mut label, field(column, "name"));
+            label
+        } else {
+            self.labels.object(self.labels.objects[id])
+        }
+    }
+
+    fn hop(&self, edge: &V) -> Value {
+        let mut hop = output_row(Record::Relationship, edge);
         let source = field(edge, "source");
-        hop["sourceName"] = json!(self.labels.names[source]);
-        hop["targetName"] = json!(self.labels.names[field(edge, "target")]);
+        hop["sourceName"] = Value::String(self.label(source));
+        hop["targetName"] = Value::String(self.label(field(edge, "target")));
         let mut evidence = Vec::new();
-        if let Some(items) = self.evidence.get(field(edge, "id")) {
+        let items = &self.evidence[field(edge, "id")];
+        if !items.is_empty() {
             for &e in items {
-                let mut record = e.clone();
+                let mut record = output_row(Record::Evidence, e);
                 if field(e, "snippet").is_empty()
                     && let Some(&sql) = self.definitions.get(field(e, "ownerId"))
                     && !sql.is_empty()
@@ -183,11 +232,11 @@ impl Report<'_> {
                 }
                 evidence.push(record);
             }
-        } else if edge["kind"] == "selects"
+        } else if field(edge, "kind") == "selects"
             && let Some(sql) = self
-                .column_owners
+                .columns
                 .get(source)
-                .and_then(|owner| self.definitions.get(owner))
+                .and_then(|column| self.definitions.get(field(*column, "objectId")))
             && !sql.is_empty()
         {
             hop["definition"] = json!(sql);
@@ -228,8 +277,8 @@ fn text_path(out: &mut String, path: &[&Value]) {
     }
 }
 
-pub fn refs(
-    s: &Value,
+pub(super) fn refs(
+    s: &impl JsonValue,
     selector: &str,
     column: bool,
     direction: &str,
@@ -255,57 +304,90 @@ pub fn refs(
     let labels = Labels::new(s);
     let selected = endpoint(s, &labels, bytes, column)?;
     let id = field(selected, "id");
-    let definitions = rows(s, "definitions")
-        .iter()
-        .map(|d| (field(d, "ownerId"), field(d, "sql")))
-        .collect();
-    let mut evidence: HashMap<_, Vec<_>> = HashMap::new();
-    for e in rows(s, "evidence") {
-        evidence
-            .entry(field(e, "relationshipId"))
-            .or_default()
-            .push(e);
-    }
-    let column_owners = rows(s, "columns")
-        .iter()
-        .map(|c| (field(c, "id"), field(c, "objectId")))
-        .collect();
-    let report = Report {
-        labels,
-        definitions,
-        evidence,
-        column_owners,
-    };
-    let mut adjacent: HashMap<_, Vec<_>> = HashMap::new();
     let (from, to) = if direction == "outgoing" {
         ("source", "target")
     } else {
         ("target", "source")
     };
-    for edge in rows(s, "relationships") {
-        adjacent.entry(field(edge, from)).or_default().push(edge);
+    let relationships = rows(s, "relationships");
+    let first_edges: Vec<_> = relationships
+        .iter()
+        .filter(|edge| field(*edge, from) == id)
+        .collect();
+    let mut second_edges: HashMap<_, Vec<_>> = HashMap::new();
+    if depth == 2 {
+        second_edges.extend(
+            first_edges
+                .iter()
+                .map(|&edge| field(edge, to))
+                .filter(|&next| next != id)
+                .map(|next| (next, Vec::new())),
+        );
+        if !second_edges.is_empty() {
+            for edge in relationships {
+                let next = field(edge, from);
+                let target = field(edge, to);
+                if target != next
+                    && target != id
+                    && let Some(edges) = second_edges.get_mut(next)
+                {
+                    edges.push(edge);
+                }
+            }
+        }
     }
+
     let mut out = String::new();
     if json_output {
-        let subject = if column { "column" } else { "object" };
-        let record = if column {
-            Record::Column
+        let (subject, record) = if column {
+            ("column", Record::Column)
         } else {
-            Record::Object
+            ("object", Record::Object)
         };
         write!(
             out,
             "{{\"database\":{},\"{subject}\":{},\"paths\":[",
             json_string(field(s, "database")),
-            record.json(selected)
+            record.json(&output_row(record, selected))
         )
         .unwrap();
-    } else if adjacent.contains_key(id) {
-        writeln!(out, "{}", report.labels.names[id]).unwrap();
-    } else {
+    }
+    if first_edges.is_empty() {
+        if json_output {
+            out.push_str("]}\n");
+            return Ok(out);
+        }
         return Ok(format!("No recorded {direction} references.\n"));
     }
-    for (i, &edge) in adjacent.get(id).into_iter().flatten().enumerate() {
+
+    let definitions = rows(s, "definitions")
+        .iter()
+        .map(|d| (field(d, "ownerId"), field(d, "sql")))
+        .collect();
+    let mut evidence: HashMap<_, Vec<_>> = first_edges
+        .iter()
+        .chain(second_edges.values().flatten())
+        .map(|&edge| (field(edge, "id"), Vec::new()))
+        .collect();
+    for e in rows(s, "evidence") {
+        if let Some(items) = evidence.get_mut(field(e, "relationshipId")) {
+            items.push(e);
+        }
+    }
+    let columns = rows(s, "columns")
+        .iter()
+        .map(|c| (field(c, "id"), c))
+        .collect();
+    let report = Report {
+        labels,
+        definitions,
+        evidence,
+        columns,
+    };
+    if !json_output {
+        writeln!(out, "{}", report.label(id)).unwrap();
+    }
+    for (i, edge) in first_edges.into_iter().enumerate() {
         let first = report.hop(edge);
         let encoded = if json_output {
             if i > 0 {
@@ -318,19 +400,12 @@ pub fn refs(
             text_path(&mut out, &[&first]);
             String::new()
         };
-        let next = field(edge, to);
-        if depth == 2 && next != id {
-            for &other in adjacent.get(next).into_iter().flatten() {
-                let target = field(other, to);
-                if target == next || target == id {
-                    continue;
-                }
-                let second = report.hop(other);
-                if json_output {
-                    write!(out, ",[{encoded},{}]", Record::Hop.json(&second)).unwrap();
-                } else {
-                    text_path(&mut out, &[&first, &second]);
-                }
+        for &other in second_edges.get(field(edge, to)).into_iter().flatten() {
+            let second = report.hop(other);
+            if json_output {
+                write!(out, ",[{encoded},{}]", Record::Hop.json(&second)).unwrap();
+            } else {
+                text_path(&mut out, &[&first, &second]);
             }
         }
     }
@@ -338,4 +413,31 @@ pub fn refs(
         out.push_str("]}\n");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_matches_folded_labels_and_raw_quoted_names() {
+        let snapshot = json!({
+            "objects": [
+                {"id": "first", "schema": "s", "name": "Straße", "kind": "table"},
+                {"id": "second", "schema": "s", "name": "Straße", "kind": "view"},
+                {"id": "third", "schema": "s", "name": "plain", "kind": "table"},
+            ],
+            "columns": [
+                {"id": "c", "objectId": "first", "name": "Ä\"b"},
+                {"id": "d", "objectId": "third", "name": "short"},
+            ],
+        });
+        let column = "column\ts.\"Straße\".\"Ä\"\"b\"\n";
+        assert_eq!(find(&snapshot, "STRASSE\".\"ä\"\"").unwrap(), column);
+        assert_eq!(find(&snapshot, "ä\"B").unwrap(), column);
+        assert_eq!(
+            find(&snapshot, "strasse").unwrap(),
+            format!("table\t@id:\"first\"\nview\t@id:\"second\"\n{column}")
+        );
+    }
 }

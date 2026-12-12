@@ -17,12 +17,10 @@ fn names(v: &Value) -> Option<Vec<&str>> {
         .collect()
 }
 
-impl State<'_> {
+impl State<'_, '_> {
     pub(super) fn procedure(&mut self, f: &Value, source: &Source) -> Option<()> {
         let parts = names(&f["funcname"])?;
-        let catalog = self
-            .calls
-            .get_or_init(|| super::super::query::CallCatalog::new(self.capture));
+        let catalog = self.catalog.calls();
         let (diags, target) = catalog.parsed_call(self.capture, self.routine, f, true, &[])?;
         self.changes.diagnostics.extend(diags);
         let Some((id, slots)) = target else {
@@ -79,11 +77,12 @@ impl State<'_> {
         {
             return None;
         }
-        let mut ids = self.objects.iter().filter(|(_, r)| {
-            matches!(text(r, "kind"), "table" | "foreign" | "matview" | "view")
-                && r["name"] == name
-                && schema.is_none_or(|s| r["schema"] == s)
-        });
+        let mut rows = self
+            .indexes
+            .relations
+            .get(name)?
+            .iter()
+            .filter(|r| schema.is_none_or(|s| r["schema"] == s));
         if schema.is_none()
             && let Some(path) = self.routine["searchPath"].as_array()
         {
@@ -91,14 +90,14 @@ impl State<'_> {
                 if matches!(entry.as_str(), Some("$user" | "pg_temp")) {
                     return None;
                 }
-                if let Some((id, _)) = ids.clone().find(|(_, r)| r["schema"] == *entry) {
-                    return Some((*id).into());
+                if let Some(row) = rows.clone().find(|r| r["schema"] == *entry) {
+                    return Some(text(row, "id").into());
                 }
             }
             return None;
         }
-        let id = (*ids.next()?.0).to_owned();
-        ids.next().is_none().then_some(id)
+        let row = rows.next()?;
+        rows.next().is_none().then(|| text(row, "id").into())
     }
 
     fn range(&self, n: &Value) -> Option<Binding> {
@@ -127,7 +126,7 @@ impl State<'_> {
                 if self.variables.contains_key(parts[0]) {
                     return None;
                 }
-                for col in self.columns.get(rel.as_str())?.clone() {
+                for col in self.indexes.columns.get(rel.as_str())? {
                     self.column("reads", rel, col["name"].as_str()?, source, loc, &parts)?;
                 }
                 return Some(());
@@ -140,6 +139,7 @@ impl State<'_> {
             if let Some(name) = col {
                 if let Some(rel) = &range.relation {
                     if self
+                        .indexes
                         .columns
                         .get(rel.as_str())?
                         .iter()
@@ -164,7 +164,7 @@ impl State<'_> {
                     }
                 } else if range.output.is_empty() {
                     if parts.len() > 1 {
-                        self.diagnostic(&parts.join("."), &source.snippet(loc)?);
+                        self.diagnostic(&parts.join("."), source.snippet(loc)?);
                     }
                     return Some(());
                 } else if range.output.iter().any(|col| col == name) {
@@ -202,7 +202,7 @@ impl State<'_> {
             if let Some(field) = field {
                 self.column("reads", &relation, field, source, loc, parts)?;
             } else {
-                for col in self.columns.get(relation.as_str())?.clone() {
+                for col in self.indexes.columns.get(relation.as_str())? {
                     self.column(
                         "reads",
                         &relation,
@@ -243,7 +243,12 @@ impl State<'_> {
                     .and_then(|b| b.relation.as_deref());
                 let row = if fields.len() == 1
                     && let Some(rel) = range_rel
-                    && !self.columns.get(rel)?.iter().any(|c| c["name"] == first)
+                    && !self
+                        .indexes
+                        .columns
+                        .get(rel)?
+                        .iter()
+                        .any(|c| c["name"] == first)
                 {
                     Some(rel)
                 } else if fields.len() == 1
@@ -254,7 +259,13 @@ impl State<'_> {
                     None
                 };
                 if let Some(row) = row {
-                    if parts.len() == 1 && self.columns.get(row)?.iter().any(|c| c["name"] == name)
+                    if parts.len() == 1
+                        && self
+                            .indexes
+                            .columns
+                            .get(row)?
+                            .iter()
+                            .any(|c| c["name"] == name)
                     {
                         return None;
                     }
@@ -279,17 +290,12 @@ impl State<'_> {
             if types.is_empty()
                 && actual.get("A_Const").is_none()
                 && actual.get("TypeCast").is_none()
-                && self
-                    .capture
-                    .inventory("call_type")
-                    .any(|r| r["name"] == name)
+                && self.catalog.calls().has_type(name)
             {
                 return None;
             }
         }
-        let catalog = self
-            .calls
-            .get_or_init(|| super::super::query::CallCatalog::new(self.capture));
+        let catalog = self.catalog.calls();
         let (diags, target) = catalog.parsed_call(self.capture, self.routine, n, false, &types)?;
         self.changes.diagnostics.extend(diags);
         if let Some((id, _)) = target {
@@ -514,7 +520,7 @@ impl State<'_> {
                 .is_some_and(|f| f.get("A_Star").is_some())
             {
                 let b = binding.as_ref()?;
-                width += self.columns.get(b.relation.as_deref()?)?.len();
+                width += self.indexes.columns.get(b.relation.as_deref()?)?.len();
             } else {
                 width += 1;
             }
@@ -563,12 +569,11 @@ impl State<'_> {
                 let rel = self.relation(&q["relation"])?;
                 let width = self.select(&q["selectStmt"]["SelectStmt"], source)?;
                 if q["cols"].is_null() {
-                    let cols = self.columns.get(rel.as_str())?;
+                    let cols = self.indexes.columns.get(rel.as_str())?;
                     if width == 0 || width > cols.len() {
                         self.edge("inserts", &rel, "parsed");
                     } else {
-                        let columns = cols[..width].to_owned();
-                        for col in columns {
+                        for col in &cols[..width] {
                             self.edge("inserts", col["id"].as_str()?, "parsed");
                         }
                         self.precise.insert(("inserts".into(), rel));

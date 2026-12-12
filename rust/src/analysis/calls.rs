@@ -1,8 +1,9 @@
 use super::{Mode, Resolver, Scope, field, list, names};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 struct Parameter<'a> {
     name: &'a str,
@@ -106,8 +107,46 @@ type CastMap<'a> = HashMap<(&'a str, &'a str), &'a str>;
 
 #[derive(Default)]
 struct CallTypes<'a> {
-    names: HashMap<&'a str, Vec<&'a Value>>,
-    by_oid: HashMap<&'a str, &'a Value>,
+    names: HashMap<Cow<'a, str>, TypeGroup<'a>>,
+    by_oid: HashMap<Cow<'a, str>, TypeFlags>,
+}
+
+struct TypeGroup<'a> {
+    first: NamedType<'a>,
+    rest: Vec<NamedType<'a>>,
+}
+
+impl<'a> TypeGroup<'a> {
+    fn iter(&self) -> impl Iterator<Item = &NamedType<'a>> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+}
+
+struct NamedType<'a> {
+    schema: Option<Cow<'a, str>>,
+    oid: Option<Cow<'a, str>>,
+    visible: bool,
+}
+
+struct TypeFlags {
+    string_type: bool,
+    cast_target: bool,
+}
+
+impl<'a> CallTypes<'a> {
+    fn insert(&mut self, name: Cow<'a, str>, row: NamedType<'a>, flags: TypeFlags) {
+        self.by_oid
+            .insert(row.oid.clone().unwrap_or_default(), flags);
+        match self.names.entry(name) {
+            Entry::Occupied(mut entry) => entry.get_mut().rest.push(row),
+            Entry::Vacant(entry) => {
+                entry.insert(TypeGroup {
+                    first: row,
+                    rest: Vec::new(),
+                });
+            }
+        }
+    }
 }
 
 impl<'a> Catalog<'a> {
@@ -164,12 +203,40 @@ impl<'a> Catalog<'a> {
     fn types(&self) -> &CallTypes<'a> {
         self.types.get_or_init(|| {
             let mut types = CallTypes::default();
-            for row in self.capture.inventory("call_type") {
-                types.names.entry(field(row, "name")).or_default().push(row);
-                types.by_oid.insert(field(row, "oid"), row);
+            for row in self.capture.metadata_rows("call_type") {
+                types.insert(
+                    Cow::Borrowed(field(row, "name")),
+                    NamedType {
+                        schema: row["schema"].as_str().map(Cow::Borrowed),
+                        oid: row["oid"].as_str().map(Cow::Borrowed),
+                        visible: row["visible"] == true,
+                    },
+                    TypeFlags {
+                        string_type: row["stringType"] == true,
+                        cast_target: row["castTarget"] == true,
+                    },
+                );
+            }
+            for row in self.capture.deferred_call_types() {
+                types.insert(
+                    row.name,
+                    NamedType {
+                        schema: Some(row.schema),
+                        oid: Some(row.oid),
+                        visible: row.visible,
+                    },
+                    TypeFlags {
+                        string_type: row.string_type,
+                        cast_target: row.cast_target,
+                    },
+                );
             }
             types
         })
+    }
+
+    pub(in crate::analysis) fn has_type(&self, name: &str) -> bool {
+        self.types().names.contains_key(name)
     }
 
     fn casts(&self) -> &CastMap<'a> {
@@ -211,17 +278,17 @@ struct Lookup<'a, 'c> {
     capture: &'a Capture,
     owner: &'a Value,
     mode: Mode,
-    existing: Option<&'a HashSet<String>>,
+    existing: Option<(&'a HashSet<&'c str>, &'a HashSet<String>)>,
 }
 
-impl<'a, 'c> From<&'a Resolver<'c>> for Lookup<'a, 'c> {
-    fn from(a: &'a Resolver<'c>) -> Self {
+impl<'a, 'c> From<&'a Resolver<'_, 'c>> for Lookup<'a, 'c> {
+    fn from(a: &'a Resolver<'_, 'c>) -> Self {
         Self {
-            calls: &a.calls,
+            calls: a.calls,
             capture: a.capture,
             owner: a.owner,
             mode: a.mode,
-            existing: Some(&a.existing),
+            existing: Some((a.snapshot_edges, &a.existing.ids)),
         }
     }
 }
@@ -237,12 +304,9 @@ fn visible<'a>(
     if a.mode != Mode::Routine {
         rows.retain(|r| {
             (r.hidden
-                || a.existing.is_some_and(|edges| {
-                    edges.contains(&format!(
-                        "calls|{}|{}",
-                        field(a.owner, "id"),
-                        field(r.row, "id")
-                    ))
+                || a.existing.is_some_and(|(snapshot, added)| {
+                    let id = format!("calls|{}|{}", field(a.owner, "id"), field(r.row, "id"));
+                    snapshot.contains(id.as_str()) || added.contains(&id)
                 }))
                 && (parts.len() > 1 || r.row["visible"] == true)
         });
@@ -302,16 +366,12 @@ fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<
     let by_schema = |s: &str| {
         group
             .iter()
-            .find(|r| r["schema"] == s)
-            .and_then(|r| r["oid"].as_str())
+            .find(|r| r.schema.as_deref() == Some(s))
+            .and_then(|r| r.oid.as_deref())
     };
     match parts {
         [schema, _] => by_schema(schema),
-        [_] if a.mode != Mode::Routine => group
-            .iter()
-            .find(|r| r["visible"] == true)?
-            .get("oid")?
-            .as_str(),
+        [_] if a.mode != Mode::Routine => group.iter().find(|r| r.visible)?.oid.as_deref(),
         [_] => {
             if let Some(schemas) = path(a.owner) {
                 for schema in schemas {
@@ -325,7 +385,7 @@ fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<
                     }
                 }
                 None
-            } else if group.len() == 1 {
+            } else if group.rest.is_empty() {
                 by_schema("pg_catalog")
             } else {
                 None
@@ -448,7 +508,7 @@ fn type_or_exact<'a>(
     arg_type: Option<&str>,
 ) -> Option<Vec<&'a Routine<'a>>> {
     let target = named_type(a, parts, true)?;
-    if a.calls.types().by_oid.get(target)?["castTarget"] != true {
+    if !a.calls.types().by_oid.get(target)?.cast_target {
         return None;
     }
     let Some(oid) = arg_type.or_else(|| raw(a, arg)) else {
@@ -481,7 +541,7 @@ fn type_or_exact<'a>(
             .types()
             .by_oid
             .get(id)
-            .is_some_and(|t| t["stringType"] == true)
+            .is_some_and(|t| t.string_type)
     };
     match a.calls.casts().get(&(source, base)).copied() {
         Some("b") => return Some(vec![]),
@@ -889,7 +949,8 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     let catalog_shape = a.calls.shapes.get(a.calls.base(&shape.oid));
     let stored = catalog_shape
         .and_then(|sh| sh["relation"].as_str())
-        .and_then(|id| a.base.get(id));
+        .and_then(|id| a.base.get(id))
+        .map(|slots| slots.as_slice());
     // The form name(row) can name either a cast, a routine or a projected field.
     let lookup = Lookup::from(&*a);
     let mut chosen = type_or_exact(
@@ -916,7 +977,10 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     }
     if chosen.is_none()
         && let [name] = parts.as_slice()
-        && let Some(slots) = whole.map(|r| &r.slots).or(shape.fields.as_ref()).or(stored)
+        && let Some(slots) = whole
+            .map(|r| r.slots.as_slice())
+            .or(shape.fields.as_deref())
+            .or(stored)
     {
         let mut fields = slots.iter().filter(|slot| slot.name == *name);
         if let Some(first) = fields.next() {
@@ -948,6 +1012,49 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_types_keep_name_priority_and_last_oid_flags() {
+        let capture = Capture {
+            version: 160000,
+            snapshot: json!({"database": "db"}),
+            deferred: Default::default(),
+            metadata: [
+                json!({"name":"t","schema":"first","oid":"501","castTarget":true}),
+                json!({"name":"t","schema":"first","oid":"502","castTarget":true}),
+                json!({"name":"t","schema":"second","oid":"503","visible":true}),
+                json!({"name":"t","schema":"pg_catalog","oid":"504"}),
+                json!({"name":"alias","schema":"pg_catalog","oid":"501","stringType":true}),
+            ]
+            .into_iter()
+            .map(|row| ("call_type".into(), row))
+            .collect(),
+        };
+        let calls = Catalog::new(&capture);
+        let owner = json!({"searchPath": ["first", "second", "pg_catalog"]});
+        let mut lookup = Lookup {
+            calls: &calls,
+            capture: &capture,
+            owner: &owner,
+            mode: Mode::Routine,
+            existing: None,
+        };
+        assert_eq!(named_type(&lookup, &["t"], true), Some("501"));
+        assert_eq!(
+            named_type(&lookup, &["db", "second", "t"], true),
+            Some("503")
+        );
+        lookup.mode = Mode::View;
+        assert_eq!(named_type(&lookup, &["t"], false), Some("503"));
+        lookup.mode = Mode::Routine;
+        let owner = Value::Null;
+        lookup.owner = &owner;
+        assert_eq!(named_type(&lookup, &["t"], false), None);
+        assert_eq!(named_type(&lookup, &["alias"], false), Some("501"));
+        let flags = &calls.types().by_oid["501"];
+        assert!(flags.string_type && !flags.cast_target);
+    }
+
     #[test]
     fn sql_numbers_only_input_parameters_but_pl_numbers_every_declaration() {
         let mut r = json!({"language":"sql","argModes":["o","b","t","i"],"argNames":["out","both","table_result","val"]});
@@ -976,7 +1083,18 @@ mod tests {
         }
         let mut parser = super::super::Parser::new();
         let mut changes = super::super::Changes::default();
-        let a = Resolver::new(&c, &owner, Mode::Routine, src, &mut parser, &mut changes).unwrap();
+        let catalog = super::super::Catalog::new(&c);
+        let mut existing = Default::default();
+        let a = Resolver::new(
+            &catalog,
+            &owner,
+            Mode::Routine,
+            src,
+            &mut parser,
+            &mut changes,
+            &mut existing,
+        )
+        .unwrap();
         let matches = composite(&(&a).into(), &["s", "evaluate"], "501");
         assert_eq!(
             matches
@@ -1007,8 +1125,18 @@ mod tests {
         let tree = parser.sql(src).unwrap();
         let calls = list(&tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"]);
         let mut changes = super::super::Changes::default();
-        let mut a =
-            Resolver::new(&c, &owner, Mode::Routine, src, &mut parser, &mut changes).unwrap();
+        let catalog = super::super::Catalog::new(&c);
+        let mut existing = Default::default();
+        let mut a = Resolver::new(
+            &catalog,
+            &owner,
+            Mode::Routine,
+            src,
+            &mut parser,
+            &mut changes,
+            &mut existing,
+        )
+        .unwrap();
         for call in calls {
             resolve(&mut a, &call["ResTarget"]["val"]["FuncCall"], None, false).unwrap();
         }

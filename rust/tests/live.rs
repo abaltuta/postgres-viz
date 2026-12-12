@@ -573,6 +573,30 @@ fn fixture(name: &str, dir: &Path, golden: &str, explicit_not_null: &[(&str, &st
 
 #[test]
 #[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
+fn index_capture_uses_builtin_strpos() {
+    let mut db = Database::new();
+    db.sql(
+        "CREATE SCHEMA app;
+         CREATE TABLE public.feed(id int);
+         CREATE INDEX feed_id_idx ON public.feed(id);
+         CREATE FUNCTION app.strpos(text, text) RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'shadow strpos should not run'; END $$;",
+    );
+    let name = &db.name;
+    db.sql(&format!(
+        "ALTER DATABASE {name} SET search_path = app, pg_catalog, public"
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = db.scan(&dir.path().join("snapshot.json"), &["--schema", "public"]);
+    assert!(
+        rows(&snapshot, "objects")
+            .iter()
+            .any(|object| { object["name"] == "feed_id_idx" && object["kind"] == "index" })
+    );
+}
+
+#[test]
+#[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
 fn simple_fixture() {
     fixture(
         "simple",

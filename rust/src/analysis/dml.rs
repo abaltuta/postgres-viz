@@ -1,7 +1,7 @@
 use super::{Mode, Range, Resolver, Scope, Slot, calls, field, list, names, standard};
 use serde_json::Value;
 
-impl Resolver<'_> {
+impl Resolver<'_, '_> {
     fn table_use(&mut self, kind: &str, id: &str) {
         if !id.is_empty() && self.mode != Mode::View {
             self.tables.insert((kind.into(), id.into()));

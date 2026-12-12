@@ -1,6 +1,6 @@
 use super::{field, rows};
 use crate::analysis::parser::Parser;
-use serde_json::Value;
+use crate::wire::value::JsonValue;
 use std::fmt::Write;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
@@ -121,15 +121,22 @@ pub(super) fn unquote_bytes(s: &[u8]) -> Option<Vec<u8>> {
     unquote(&interpreted)
 }
 
-pub(super) fn identifier(name: &str) -> String {
+pub(super) fn push_identifier(out: &mut String, name: &str) {
     if !name.is_empty()
         && name.bytes().enumerate().all(|(i, c)| {
             c.is_ascii_lowercase() || c == b'_' || i > 0 && (c.is_ascii_digit() || c == b'$')
         })
     {
-        name.to_owned()
+        out.push_str(name);
     } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
+        out.push('"');
+        for part in name.split_inclusive('"') {
+            out.push_str(part);
+            if part.ends_with('"') {
+                out.push('"');
+            }
+        }
+        out.push('"');
     }
 }
 
@@ -330,7 +337,7 @@ fn long_type_ids(spelling: &str, routine: bool, parser: &mut Parser) -> bool {
     false
 }
 
-pub(super) fn column_names(s: &Value, selector: &str) -> Result<[String; 3], String> {
+pub(super) fn column_names(s: &impl JsonValue, selector: &str) -> Result<[String; 3], String> {
     let mut parser = Parser::new();
     let mut names = qualified(selector, &mut parser)
         .ok_or("--column expects a SQL-qualified schema.table.column")?;

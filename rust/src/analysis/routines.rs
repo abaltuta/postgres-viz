@@ -223,13 +223,16 @@ fn statement(tokens: &[Lexeme], pl: bool) -> Option<&[Lexeme]> {
         .then_some(rest)
 }
 
-pub(super) fn analyze(capture: &Capture, parser: &mut Parser) -> Option<Changes> {
-    analyze_with(capture, |r, changes| {
+pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<Changes> {
+    let capture = catalog.capture;
+    let mut pl_batch = pl::Batch::default();
+    let mut sql_edges = query::AddedEdges::default();
+    analyze_with(capture, |r, changes, seen| {
         if r["hasSQLBody"] == true {
-            query::standard(capture, parser, r, changes)?;
+            query::standard(catalog, parser, r, changes, &mut sql_edges)?;
         } else if r["language"] == "plpgsql" {
-            pl::analyze(capture, parser, r, changes)?;
-        } else if query::routine(capture, parser, r, changes).is_none() {
+            pl::analyze(catalog, parser, r, changes, &mut pl_batch, seen)?;
+        } else if query::routine(catalog, parser, r, changes, &mut sql_edges).is_none() {
             if !parser.sql_rejected(r["body"].as_str()?)? {
                 return None;
             }
@@ -240,12 +243,12 @@ pub(super) fn analyze(capture: &Capture, parser: &mut Parser) -> Option<Changes>
 }
 
 pub(super) fn analyze_simple(capture: &CaptureData<impl JsonValue>) -> Option<Changes> {
-    analyze_with(capture, |_, _| None)
+    analyze_with(capture, |_, _, _| None)
 }
 
 fn analyze_with(
     capture: &CaptureData<impl JsonValue>,
-    mut complex: impl FnMut(&Value, &mut Changes) -> Option<()>,
+    mut complex: impl FnMut(&Value, &mut Changes, &HashSet<String>) -> Option<()>,
 ) -> Option<Changes> {
     let mut routines: Vec<_> = capture
         .metadata
@@ -271,10 +274,10 @@ fn analyze_with(
             if catalog.standard_dependencies.contains(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
-                complex(r, &mut changes)?;
+                complex(r, &mut changes, &seen)?;
             }
         } else if simple(r, &catalog, &mut changes, &mut seen).is_none() {
-            complex(r, &mut changes)?;
+            complex(r, &mut changes, &seen)?;
         }
     }
     Some(changes)
@@ -355,7 +358,7 @@ mod tests {
     use super::*;
 
     fn analyze(capture: &Capture) -> Option<(Vec<Value>, Vec<Value>)> {
-        let changes = super::analyze(capture, &mut Parser::new())?;
+        let changes = super::analyze(&query::Catalog::new(capture), &mut Parser::new())?;
         Some((changes.edges, changes.proofs))
     }
 
@@ -401,13 +404,27 @@ mod tests {
                 .map(|e| &e["id"])
                 .collect::<Vec<_>>();
             let mut parser = Parser::for_version(c.version);
+            let catalog = query::Catalog::new(&c);
             for (_, r) in c
                 .metadata
                 .iter()
                 .filter(|(k, r)| k == "routine" && r["language"] == "plpgsql")
             {
                 let mut changes = Changes::default();
-                if pl::analyze(&c, &mut parser, r, &mut changes).is_none() {
+                let seen = prior
+                    .iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect();
+                if pl::analyze(
+                    &catalog,
+                    &mut parser,
+                    r,
+                    &mut changes,
+                    &mut pl::Batch::default(),
+                    &seen,
+                )
+                .is_none()
+                {
                     errors.push(format!("unsupported {f}.{}", r["name"]));
                     continue;
                 }
@@ -605,7 +622,7 @@ mod tests {
     fn rejected_bodies_use_lexical_fallback_only_after_parse_failure() {
         for language in ["sql", "plpgsql"] {
             let cap = fixture(language, "SELECT actor FROM s.events ! broken");
-            let changes = super::analyze(&cap, &mut Parser::new()).unwrap();
+            let changes = super::analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
             assert_eq!(changes.fallbacks, 1);
             assert_eq!(
                 changes.edges,
@@ -620,7 +637,7 @@ mod tests {
     fn invalid_dynamic_command_retains_a_diagnostic_with_its_source_expression() {
         let body = "BEGIN EXECUTE 'SELECT ! broken !'; END";
         let cap = fixture("plpgsql", body);
-        let changes = super::analyze(&cap, &mut Parser::new()).unwrap();
+        let changes = super::analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
         assert_eq!(changes.fallbacks, 0);
         assert_eq!(
             changes.diagnostics,
@@ -631,13 +648,119 @@ mod tests {
     }
 
     #[test]
+    fn repeated_performs_share_the_body_scan_and_keep_distinct_source_positions() {
+        let tail = "actor FROM s.events";
+        let body = format!(
+            "BEGIN\n/* 😀 */ PERFORM {tail}; PERFORM {tail};\nPERFORM\n {tail} /* end */; END"
+        );
+        let cap = fixture("plpgsql", &body);
+        let mut parser = Parser::new();
+        let changes = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
+        let def = cap.metadata[0].1["definition"].as_str().unwrap();
+        let starts: Vec<_> = changes
+            .proofs
+            .iter()
+            .map(|p| p["start"].as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(
+            starts,
+            def.match_indices(tail)
+                .map(|(i, _)| def[..i].encode_utf16().count())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(parser.scans, 1);
+    }
+
+    #[test]
+    fn sql_routines_index_only_edges_from_intervening_analysis() {
+        let mut capture = fixture("sql", "SELECT actor FROM s.events");
+        let mut intervening = capture.metadata[0].clone();
+        intervening.1["id"] = "f3".into();
+        intervening.1["language"] = "plpgsql".into();
+        intervening.1["body"] = "BEGIN PERFORM actor FROM s.events; END".into();
+        intervening.1["definition"] =
+            "CREATE PROCEDURE s.log_event(bigint) LANGUAGE plpgsql AS $$ BEGIN PERFORM actor FROM s.events; END $$".into();
+        let mut last = capture.metadata[0].clone();
+        last.1["id"] = "f4".into();
+        capture.metadata.extend([intervening, last.clone(), last]);
+        let catalog = query::Catalog::new(&capture);
+        let changes = super::analyze(&catalog, &mut Parser::new()).unwrap();
+        assert_eq!(
+            changes.edges.iter().map(|e| &e["id"]).collect::<Vec<_>>(),
+            ["reads|f2|c2", "reads|f3|c2", "reads|f4|c2"]
+        );
+        assert_eq!(changes.proofs.len(), 4);
+        assert_eq!(catalog.prior_edges_scanned.get(), 1);
+    }
+
+    #[test]
+    fn recursive_probe_preserves_edges_for_the_final_traversal() {
+        let body = r#"WITH RECURSIVE seq(n) AS (
+            SELECT e."when" FROM s.events e
+            UNION ALL
+            SELECT e.actor FROM s.events e, seq WHERE e."when" = seq.n
+        ) SELECT n FROM seq"#;
+        let cap = fixture("sql", body);
+        let (edges, proofs) = analyze(&cap).unwrap();
+        let targets: Vec<_> = edges.iter().map(|edge| &edge["target"]).collect();
+        assert_eq!(targets, ["c1", "c2"]);
+        let definition = cap.metadata[0].1["definition"].as_str().unwrap();
+        let start = definition.find("e.actor").unwrap() as u64;
+        assert_eq!(
+            proofs
+                .iter()
+                .filter(|p| p["start"] == start && p["relationshipId"] == "reads|f2|c2")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pl_batch_keeps_catalog_and_intervening_edges_when_recording_proofs() {
+        let capture = fixture("plpgsql", "BEGIN PERFORM e.actor FROM s.events AS e; END");
+        let catalog = query::Catalog::new(&capture);
+        let mut parser = Parser::new();
+        let mut batch = pl::Batch::default();
+        let mut changes = Changes::default();
+        let known = HashSet::from(["reads|f2|c2".to_owned()]);
+        let mut routine = capture.metadata[0].1.clone();
+        pl::analyze(
+            &catalog,
+            &mut parser,
+            &routine,
+            &mut changes,
+            &mut batch,
+            &known,
+        )
+        .unwrap();
+        assert!(changes.edges.is_empty());
+
+        let prior = json!({"id":"reads|f3|c2","provenance":"fallback"});
+        changes.edges.push(prior.clone());
+        routine["id"] = "f3".into();
+        pl::analyze(
+            &catalog,
+            &mut parser,
+            &routine,
+            &mut changes,
+            &mut batch,
+            &known,
+        )
+        .unwrap();
+        assert_eq!(changes.edges, [prior]);
+        assert_eq!(changes.proofs.len(), 2);
+        assert_eq!(changes.proofs[0]["relationshipId"], "reads|f2|c2");
+        assert_eq!(changes.proofs[1]["relationshipId"], "reads|f3|c2");
+    }
+
+    #[test]
     fn pl_calls_use_the_shared_overload_diagnostics() {
         let body = "BEGIN PERFORM pick('x'); END";
         let mut cap = fixture("plpgsql", body);
         for (id, oid) in [("f3", "25"), ("f4", "1043")] {
             cap.metadata.push(("routine".into(),json!({"id":id,"kind":"f","schema":"s","name":"pick","inputCount":1,"inputTypes":oid,"argTypes":[oid]})));
         }
-        let changes = super::analyze(&cap, &mut Parser::new()).unwrap();
+        let changes = super::analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
         assert_eq!(
             changes.diagnostics,
             [

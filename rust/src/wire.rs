@@ -9,6 +9,7 @@ pub(crate) enum Record {
     Snapshot,
     Filters,
     Object,
+    CatalogObject,
     Column,
     CatalogColumn,
     Relationship,
@@ -39,6 +40,7 @@ impl Record {
             ],
             Self::Filters => &["include", "exclude"],
             Self::Object => &["id", "schema", "name", "kind", "parentId", "detail"],
+            Self::CatalogObject => &["id", "schema", "name", "kind", "parentId", "detail", "sql"],
             Self::Column => &["id", "objectId", "name", "type", "position"],
             Self::CatalogColumn => &["id", "objectId", "name", "type", "position", "typeOID"],
             Self::Relationship => &[
@@ -103,6 +105,20 @@ impl Record {
         })
     }
 
+    pub(crate) fn fields_with_values<V: JsonValue>(
+        self,
+        row: &V,
+    ) -> impl Iterator<Item = (&'static str, Option<&V>)> {
+        let ordered = row.ordered_fields(self);
+        self.fields().iter().enumerate().map(move |(i, &key)| {
+            let value = match ordered {
+                Some(fields) => fields.get(i).and_then(Option::as_ref),
+                None => row.get(key),
+            };
+            (key, value)
+        })
+    }
+
     fn omit(self, key: &str, v: &impl JsonValue) -> bool {
         match key {
             "databaseIdentity" | "parentId" | "detail" | "constraintId" | "definition" => {
@@ -118,8 +134,8 @@ impl Record {
     fn write<W: Write>(self, w: &mut W, row: &impl JsonValue) -> io::Result<()> {
         w.write_all(b"{")?;
         let mut first = true;
-        for &key in self.fields() {
-            let Some(v) = row.get(key) else { continue };
+        for (key, field) in self.fields_with_values(row) {
+            let Some(v) = field else { continue };
             if self.omit(key, v) {
                 continue;
             }

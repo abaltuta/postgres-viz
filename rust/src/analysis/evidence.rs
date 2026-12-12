@@ -1,0 +1,117 @@
+use std::cell::OnceCell;
+
+struct Line {
+    start: usize,
+    snippet: OnceCell<String>,
+}
+
+pub(super) struct EvidenceSource<'a> {
+    pub(super) sql: &'a str,
+    pub(super) definition_start: Option<usize>,
+    lines: OnceCell<Vec<Line>>,
+    utf16_blocks: OnceCell<Vec<usize>>,
+}
+
+impl<'a> EvidenceSource<'a> {
+    pub(super) fn new(sql: &'a str, definition: &str) -> Self {
+        let definition_start = definition
+            .find(sql)
+            .filter(|&start| definition.rfind(sql) == Some(start))
+            .map(|start| definition[..start].encode_utf16().count());
+        Self::at(sql, definition_start)
+    }
+
+    pub(super) fn at(sql: &'a str, definition_start: Option<usize>) -> Self {
+        Self {
+            sql,
+            definition_start,
+            lines: OnceCell::new(),
+            utf16_blocks: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn snippet(&self, pos: usize) -> &str {
+        if !self.sql.is_char_boundary(pos) {
+            return "";
+        }
+        let lines = self.lines.get_or_init(|| {
+            std::iter::once(0)
+                .chain(self.sql.match_indices('\n').map(|(i, _)| i + 1))
+                .map(|start| Line {
+                    start,
+                    snippet: OnceCell::new(),
+                })
+                .collect()
+        });
+        let index = lines.partition_point(|line| line.start <= pos) - 1;
+        let line = &lines[index];
+        line.snippet.get_or_init(|| {
+            let end = lines
+                .get(index + 1)
+                .map_or(self.sql.len(), |next| next.start - 1);
+            crate::analysis::projection::snippet(&self.sql[line.start..end]).into_owned()
+        })
+    }
+
+    pub(super) fn position(&self, pos: usize) -> Option<usize> {
+        let prefix = self.definition_start?;
+        if !self.sql.is_char_boundary(pos) {
+            return None;
+        }
+        // Parser locations are bytes. Bound the UTF-16 conversion for every
+        // evidence record, including out-of-order visits on long Unicode lines.
+        const BLOCK: usize = 256;
+        let blocks = self.utf16_blocks.get_or_init(|| {
+            if self.sql.is_ascii() {
+                return Vec::new();
+            }
+            let mut offsets = vec![0];
+            let mut start = 0;
+            let mut units = 0;
+            for byte in (BLOCK..=self.sql.len()).step_by(BLOCK) {
+                let end = self.sql.floor_char_boundary(byte);
+                units += self.sql[start..end].encode_utf16().count();
+                offsets.push(units);
+                start = end;
+            }
+            offsets
+        });
+        if blocks.is_empty() {
+            return Some(prefix + pos);
+        }
+        let block = pos / BLOCK;
+        let start = self.sql.floor_char_boundary(block * BLOCK);
+        Some(prefix + blocks[block] + self.sql[start..pos].encode_utf16().count())
+    }
+}
+
+#[test]
+fn evidence_source_preserves_snippets_and_utf16_at_byte_boundaries() {
+    let sql = format!("\t  select   {}🗺x\n\n  a\tb  \n", "é".repeat(252));
+    let source = EvidenceSource::new(&sql, &format!("--🗺\n{sql}"));
+    let prefix = "--🗺\n".encode_utf16().count();
+    for (pos, _) in sql
+        .char_indices()
+        .chain(std::iter::once((sql.len(), '\0')))
+        .rev()
+    {
+        assert_eq!(
+            source.position(pos),
+            Some(prefix + sql[..pos].encode_utf16().count())
+        );
+        let line = &sql[sql[..pos].rfind('\n').map_or(0, |i| i + 1)
+            ..sql[pos..].find('\n').map_or(sql.len(), |i| pos + i)];
+        let snippet: String = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        assert_eq!(source.snippet(pos), snippet);
+    }
+    let inside_char = sql.find('🗺').unwrap() + 1;
+    assert_eq!(source.snippet(inside_char), "");
+    assert_eq!(source.position(inside_char), None);
+    assert_eq!(EvidenceSource::new("x", "x x").position(0), None);
+}

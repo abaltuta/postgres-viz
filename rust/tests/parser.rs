@@ -30,9 +30,34 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
         ])
     )
     .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!([
+            false,
+            format!("SELECT {}1{}", "f(".repeat(96), ")".repeat(96))
+        ])
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!([
+            [false, 190000],
+            "DELETE FROM t RETURNING WITH (OLD AS o) o.id"
+        ])
+    )
+    .unwrap();
+    writeln!(input, "{}", json!([false, "SELECT 'line\n2 \\ [ ] { }'"])).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
+    let lines: Vec<_> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 7);
+    assert!(lines[1].starts_with(r#"{"version":"#));
     let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
         .into_iter()
         .map(Result::unwrap)
@@ -49,4 +74,58 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
+    assert!(responses[4].is_null());
+    assert_eq!(
+        responses[5]["stmts"][0]["stmt"]["DeleteStmt"]["returningAliases"]["old"],
+        "o"
+    );
+    assert_eq!(
+        responses[6]["stmts"][0]["stmt"]["SelectStmt"]["targetList"][0]["ResTarget"]["val"]["A_Const"]
+            ["sval"]["sval"],
+        "line\n2 \\ [ ] { }"
+    );
+}
+
+#[test]
+fn native_worker_combines_ast_and_spans_without_changing_either_response() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_postgres-viz-rs"))
+        .arg("__native-parser")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let quoted = "SELECT 'é' /* comment */ AS label";
+    let modern = "DELETE FROM t RETURNING WITH (OLD AS o) o.id";
+    let deep = format!("SELECT {}1{}", "f(".repeat(96), ")".repeat(96));
+    for sql in [quoted, modern, &deep, "SELECT ("] {
+        for mode in [json!(false), json!("scan"), json!("sql_scan")] {
+            writeln!(input, "{}", json!([[mode, 190000], sql])).unwrap();
+        }
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(responses.len(), 16);
+    for pair in responses.chunks_exact(4) {
+        assert_eq!(&pair[..2], &pair[2..]);
+    }
+    let spans: Vec<[usize; 2]> = serde_json::from_value(responses[3].clone()).unwrap();
+    assert_eq!(
+        spans
+            .iter()
+            .map(|&[start, end]| &quoted[start..end])
+            .collect::<Vec<_>>(),
+        ["SELECT", "'é'", "AS", "label"]
+    );
+    assert_eq!(
+        responses[6]["stmts"][0]["stmt"]["DeleteStmt"]["returningAliases"]["old"],
+        "o"
+    );
+    assert!(responses[10].is_null());
+    assert!(responses[14].is_null());
 }

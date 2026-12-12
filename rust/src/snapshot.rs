@@ -5,6 +5,7 @@ use crate::wire::{
     self, Record,
     value::{JsonValue, Kind},
 };
+use borrowed::SnapshotContent;
 use selectors::quote;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -18,7 +19,6 @@ mod json;
 mod query;
 #[path = "snapshot/selectors.rs"]
 mod selectors;
-pub use query::{find, refs};
 
 type Check = Result<(), String>;
 
@@ -148,8 +148,8 @@ fn check_row(row: &impl JsonValue, record: Record) -> Check {
     if !matches!(row.kind(), Kind::Object) {
         return Err("expected an object".into());
     }
-    for &key in record.fields() {
-        let Some(v) = row.get(key) else {
+    for (key, value) in record.fields_with_values(row) {
+        let Some(v) = value else {
             if matches!(
                 key,
                 "databaseIdentity"
@@ -226,25 +226,41 @@ pub fn validate<V: JsonValue>(s: &V) -> Check {
     let relationship_rows = rows(s, "relationships");
     let definition_rows = rows(s, "definitions");
     let evidence_rows = rows(s, "evidence");
-    let mut ids = HashSet::with_capacity(
+    enum Identifier<'a> {
+        Object,
+        Relation,
+        Constraint(&'a str),
+        Column(&'a str),
+        Relationship(&'a str),
+        Evidence,
+    }
+    impl Identifier<'_> {
+        fn is_object(&self) -> bool {
+            matches!(self, Self::Object | Self::Relation | Self::Constraint(_))
+        }
+
+        fn is_endpoint(&self) -> bool {
+            self.is_object() || matches!(self, Self::Column(_))
+        }
+    }
+    let mut ids = HashMap::with_capacity(
         objects_rows.len() + column_rows.len() + relationship_rows.len() + evidence_rows.len(),
     );
-    let mut insert = |id| !str::is_empty(id) && ids.insert(id);
-    let mut objects = HashMap::with_capacity(objects_rows.len());
     for o in objects_rows {
-        if !insert(field(o, "id")) || !OBJECT_KINDS.contains(&field(o, "kind")) {
-            return Err(format!("invalid object {}", quote(field(o, "id"))));
+        let id = field(o, "id");
+        let kind = field(o, "kind");
+        let entry = match kind {
+            "table" | "foreign" | "view" | "matview" => Identifier::Relation,
+            "constraint" => Identifier::Constraint(field(o, "parentId")),
+            _ => Identifier::Object,
+        };
+        if id.is_empty() || ids.insert(id, entry).is_some() || !OBJECT_KINDS.contains(&kind) {
+            return Err(format!("invalid object {}", quote(id)));
         }
-        objects.insert(field(o, "id"), o);
     }
-    let relation = |id: &str| {
-        objects
-            .get(id)
-            .is_some_and(|&o| matches!(field(o, "kind"), "table" | "foreign" | "view" | "matview"))
-    };
     for o in objects_rows {
         if let Some(parent) = o["parentId"].as_str()
-            && (!relation(parent)
+            && (!matches!(ids.get(parent), Some(Identifier::Relation))
                 || !matches!(
                     field(o, "kind"),
                     "index" | "constraint" | "trigger" | "policy"
@@ -253,50 +269,77 @@ pub fn validate<V: JsonValue>(s: &V) -> Check {
             return Err(format!("invalid parent for {}", quote(field(o, "id"))));
         }
     }
-    let mut cols = HashMap::with_capacity(column_rows.len());
-    let mut positions = HashSet::with_capacity(column_rows.len());
-    for c in column_rows {
+    let mut previous = ("", 0);
+    let mut positions: Option<HashSet<(&str, i64)>> = None;
+    for (index, c) in column_rows.iter().enumerate() {
+        let id = field(c, "id");
         let owner = field(c, "objectId");
         let pos = number(&c["position"]).unwrap();
-        if !insert(field(c, "id")) || !relation(owner) || pos < 1 || !positions.insert((owner, pos))
+        if id.is_empty()
+            || ids.insert(id, Identifier::Column(owner)).is_some()
+            || !matches!(ids.get(owner), Some(Identifier::Relation))
+            || pos < 1
         {
-            return Err(format!("invalid column {}", quote(field(c, "id"))));
+            return Err(format!("invalid column {}", quote(id)));
         }
-        cols.insert(field(c, "id"), owner);
+        let position = (owner, pos);
+        let unique = match &mut positions {
+            Some(seen) => seen.insert(position),
+            None if position > previous => {
+                previous = position;
+                true
+            }
+            None if position == previous => false,
+            None => {
+                // Captures order columns by owner and position. Seed the set at the first inversion.
+                let mut seen = HashSet::with_capacity(column_rows.len());
+                seen.extend(
+                    column_rows[..index]
+                        .iter()
+                        .map(|row| (field(row, "objectId"), number(&row["position"]).unwrap())),
+                );
+                positions.insert(seen).insert(position)
+            }
+        };
+        if !unique {
+            return Err(format!("invalid column {}", quote(id)));
+        }
     }
-    let endpoint = |id: &str| objects.contains_key(id) || cols.contains_key(id);
     let origin = |r: &V| matches!(field(r, "provenance"), "catalog" | "parsed" | "fallback");
-    let mut edges = HashMap::with_capacity(relationship_rows.len());
     let mut fks: HashMap<&str, (&str, HashSet<i64>)> = HashMap::new();
     for r in relationship_rows {
+        let id = field(r, "id");
         let (source, target, kind) = (field(r, "source"), field(r, "target"), field(r, "kind"));
-        if !insert(field(r, "id"))
-            || !endpoint(source)
-            || !endpoint(target)
+        if id.is_empty()
+            || ids.insert(id, Identifier::Relationship(source)).is_some()
+            || !ids.get(source).is_some_and(Identifier::is_endpoint)
+            || !ids.get(target).is_some_and(Identifier::is_endpoint)
             || !origin(r)
             || !EDGE_KINDS.contains(&kind)
         {
-            return Err(format!("invalid relationship {}", quote(field(r, "id"))));
+            return Err(format!("invalid relationship {}", quote(id)));
         }
         if kind == "fk" {
             let constraint = field(r, "constraintId");
-            let (Some(&o), Some(a), Some(b)) =
-                (objects.get(constraint), cols.get(source), cols.get(target))
+            let (
+                Some(Identifier::Constraint(parent)),
+                Some(Identifier::Column(a)),
+                Some(Identifier::Column(b)),
+            ) = (ids.get(constraint), ids.get(source), ids.get(target))
             else {
-                return Err(format!("invalid foreign key {}", quote(field(r, "id"))));
+                return Err(format!("invalid foreign key {}", quote(id)));
             };
             let pos = number(&r["position"]).unwrap_or(0);
             let (first, seen) = fks
                 .entry(constraint)
                 .or_insert_with(|| (*b, HashSet::new()));
-            if field(o, "kind") != "constraint" || field(o, "parentId") != *a || pos < 1 {
-                return Err(format!("invalid foreign key {}", quote(field(r, "id"))));
+            if parent != a || pos < 1 {
+                return Err(format!("invalid foreign key {}", quote(id)));
             }
             if first != b || !seen.insert(pos) {
                 return Err(format!("invalid foreign key mapping {}", quote(constraint)));
             }
         }
-        edges.insert(field(r, "id"), source);
     }
     for (constraint, (_, seen)) in fks {
         if seen.iter().any(|&p| p > seen.len() as i64) {
@@ -306,7 +349,7 @@ pub fn validate<V: JsonValue>(s: &V) -> Check {
     let mut lengths = HashMap::with_capacity(definition_rows.len());
     for d in definition_rows {
         let owner = field(d, "ownerId");
-        if !objects.contains_key(owner)
+        if !ids.get(owner).is_some_and(Identifier::is_object)
             || lengths
                 .insert(owner, field(d, "sql").encode_utf16().count() as i64)
                 .is_some()
@@ -315,14 +358,19 @@ pub fn validate<V: JsonValue>(s: &V) -> Check {
         }
     }
     for e in evidence_rows {
+        let id = field(e, "id");
         let owner = field(e, "ownerId");
         let len = lengths.get(owner);
-        if !insert(field(e, "id"))
+        if id.is_empty()
+            || ids.insert(id, Identifier::Evidence).is_some()
             || len.is_none()
-            || edges.get(field(e, "relationshipId")) != Some(&owner)
+            || !matches!(
+                ids.get(field(e, "relationshipId")),
+                Some(Identifier::Relationship(source)) if *source == owner
+            )
             || !origin(e)
         {
-            return Err(format!("invalid evidence {}", quote(field(e, "id"))));
+            return Err(format!("invalid evidence {}", quote(id)));
         }
         match (number(&e["start"]), number(&e["end"])) {
             (None, None) => (),
@@ -336,11 +384,14 @@ pub fn validate<V: JsonValue>(s: &V) -> Check {
         }
     }
     for d in rows(&s["diagnostics"], "unresolved") {
-        if !objects.contains_key(field(d, "ownerId")) {
+        if !ids
+            .get(field(d, "ownerId"))
+            .is_some_and(Identifier::is_object)
+        {
             return Err("invalid diagnostic owner".into());
         }
         for id in rows(d, "candidateIds").iter().map(|v| v.as_str().unwrap()) {
-            if !endpoint(id) {
+            if !ids.get(id).is_some_and(Identifier::is_endpoint) {
                 return Err(format!("unknown diagnostic candidate {}", quote(id)));
             }
         }
@@ -358,6 +409,19 @@ fn read_validated(bytes: &[u8]) -> Result<Value, String> {
     let s = json::decode(bytes).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
     validate(&s)?;
     Ok(s)
+}
+
+fn read_compact(bytes: &[u8], content: SnapshotContent) -> Option<borrowed::Node<'_>> {
+    let snapshot = borrowed::decode(bytes, content).ok()?;
+    validate(&snapshot).ok()?;
+    Some(snapshot)
+}
+
+pub fn validate_for_open(bytes: &[u8]) -> Result<(), String> {
+    if read_compact(bytes, SnapshotContent::Full).is_some() {
+        return Ok(());
+    }
+    read_validated(bytes).map(|_| ())
 }
 
 pub fn read(bytes: &[u8]) -> Result<Value, String> {
@@ -452,32 +516,67 @@ fn normalize_procedures(s: &mut Value) {
     s["objects"] = objects;
 }
 
-pub struct Structure<'a>(StructureData<'a>);
+pub struct Query<'a>(SnapshotData<'a>);
 
-enum StructureData<'a> {
+enum SnapshotData<'a> {
     Borrowed(borrowed::Node<'a>),
     Owned(Value),
 }
 
+impl Query<'_> {
+    pub fn find(&self, term: &str) -> Result<String, String> {
+        match &self.0 {
+            SnapshotData::Borrowed(snapshot) => query::find(snapshot, term),
+            SnapshotData::Owned(snapshot) => query::find(snapshot, term),
+        }
+    }
+
+    pub fn refs(
+        &self,
+        selector: &str,
+        column: bool,
+        direction: &str,
+        depth: usize,
+        json_output: bool,
+    ) -> Result<String, Vec<u8>> {
+        match &self.0 {
+            SnapshotData::Borrowed(snapshot) => {
+                query::refs(snapshot, selector, column, direction, depth, json_output)
+            }
+            SnapshotData::Owned(snapshot) => {
+                query::refs(snapshot, selector, column, direction, depth, json_output)
+            }
+        }
+    }
+}
+
+pub fn read_query(bytes: &[u8]) -> Result<Query<'_>, String> {
+    if let Some(mut snapshot) = read_compact(bytes, SnapshotContent::Full) {
+        snapshot.normalize_procedures();
+        return Ok(Query(SnapshotData::Borrowed(snapshot)));
+    }
+    Ok(Query(SnapshotData::Owned(read(bytes)?)))
+}
+
+pub struct Structure<'a>(SnapshotData<'a>);
+
 impl Structure<'_> {
     pub fn write(&self, writer: impl Write) -> io::Result<()> {
         match &self.0 {
-            StructureData::Borrowed(snapshot) => wire::write_snapshot(writer, snapshot),
-            StructureData::Owned(snapshot) => wire::write_snapshot(writer, snapshot),
+            SnapshotData::Borrowed(snapshot) => wire::write_snapshot(writer, snapshot),
+            SnapshotData::Owned(snapshot) => wire::write_snapshot(writer, snapshot),
         }
     }
 }
 
 pub fn read_structure(bytes: &[u8]) -> Result<Structure<'_>, String> {
-    if let Ok(mut snapshot) = borrowed::decode(bytes)
-        && validate(&snapshot).is_ok()
-    {
+    if let Some(mut snapshot) = read_compact(bytes, SnapshotContent::Structure) {
         snapshot.redact();
-        return Ok(Structure(StructureData::Borrowed(snapshot)));
+        return Ok(Structure(SnapshotData::Borrowed(snapshot)));
     }
     let mut s = read_validated(bytes)?;
     normalize_procedures(&mut s);
-    Ok(Structure(StructureData::Owned(structure(s))))
+    Ok(Structure(SnapshotData::Owned(structure(s))))
 }
 
 fn structure(mut s: Value) -> Value {

@@ -1,20 +1,21 @@
 use super::{Range, Resolver, Rows, Scope, Slot, cardinality, field, merge, names, rename};
 use serde_json::{Value, json};
+use std::rc::Rc;
 
-fn visible_slots(ranges: &[Range]) -> Vec<Slot> {
+fn visible_slots(ranges: &[Range]) -> Vec<&Slot> {
     ranges
         .iter()
         .filter(|r| !r.qualified_only)
-        .flat_map(|r| r.slots.clone())
+        .flat_map(|r| r.slots.iter())
         .collect()
 }
-fn key(slots: &[Slot], name: &str) -> Option<Slot> {
-    let mut matching = slots.iter().filter(|s| s.name == name);
+fn key(slots: &[&Slot], name: &str) -> Option<Slot> {
+    let mut matching = slots.iter().copied().filter(|s| s.name == name);
     let first = matching.next()?;
     matching.next().is_none().then(|| first.clone())
 }
 
-impl Resolver<'_> {
+impl Resolver<'_, '_> {
     pub(super) fn join(&mut self, n: &Value, s: &mut Scope) -> Option<()> {
         let start = s.levels.last()?.len();
         self.range(&n["larg"], s)?;
@@ -38,10 +39,14 @@ impl Resolver<'_> {
             "JOIN_FULL" => {}
             _ => return None,
         }
+        let mut keys = names(&n["usingClause"]);
+        let natural = n["isNatural"] == true;
+        if !natural && keys.is_empty() && n["alias"].is_null() {
+            return Some(());
+        }
         let left = visible_slots(&ranges[start..mid]);
         let right = visible_slots(&ranges[mid..]);
-        let mut keys = names(&n["usingClause"]);
-        if n["isNatural"] == true {
+        if natural {
             for l in &left {
                 if right.iter().any(|r| r.name == l.name) && !keys.contains(&l.name.as_str()) {
                     keys.push(&l.name);
@@ -83,21 +88,23 @@ impl Resolver<'_> {
                 }
             });
         }
-        let mut output = Range {
+        let mut slots = merged.clone();
+        slots.extend(
+            left.iter()
+                .chain(&right)
+                .copied()
+                .filter(|s| !keys.contains(&s.name.as_str()))
+                .cloned(),
+        );
+        rename(&mut slots, &n["alias"]["colnames"])?;
+        let output = Range {
             name: field(&n["alias"], "aliasname").into(),
-            slots: merged.clone(),
+            slots: Rc::new(slots),
             unknown: ranges[start..].iter().any(|r| r.unknown),
             row_type: "2249".into(),
             cardinality,
             ..Range::default()
         };
-        output.slots.extend(
-            left.iter()
-                .chain(&right)
-                .filter(|s| !keys.contains(&s.name.as_str()))
-                .cloned(),
-        );
-        rename(&mut output.slots, &n["alias"]["colnames"])?;
         if output.name.is_empty() {
             // These names still bind their original operands, while a bare column
             // or star sees the joined output with one slot per USING column.
@@ -109,7 +116,7 @@ impl Resolver<'_> {
             if let Some(alias) = n["join_using_alias"]["aliasname"].as_str() {
                 ranges.push(Range {
                     name: alias.into(),
-                    slots: merged,
+                    slots: Rc::new(merged),
                     row_type: "2249".into(),
                     qualified_only: true,
                     ..Range::default()

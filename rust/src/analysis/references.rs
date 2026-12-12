@@ -1,11 +1,107 @@
 use super::{Mode, Range, Resolver, Scope, calls, field, list, merge, names};
+use crate::catalog::Capture;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+pub(super) struct Relations<'c> {
+    pub(super) by_id: HashMap<&'c str, &'c Value>,
+    by_name: HashMap<&'c str, Vec<&'c Value>>,
+    visible: HashMap<&'c str, &'c Value>,
+    hidden: HashSet<&'c str>,
+    catalog: HashSet<&'c str>,
+}
+
+impl<'c> Relations<'c> {
+    pub(super) fn new(capture: &'c Capture) -> Self {
+        let mut result = Self::default();
+        for object in list(&capture.snapshot["objects"]) {
+            if let Some(id) = object["id"].as_str() {
+                result.by_id.entry(id).or_insert(object);
+            }
+            if matches!(
+                field(object, "kind"),
+                "table" | "view" | "matview" | "foreign"
+            ) && let Some(name) = object["name"].as_str()
+            {
+                result.by_name.entry(name).or_default().push(object);
+            }
+        }
+        for (kind, row) in &capture.metadata {
+            match kind.as_str() {
+                "visible_relation" => {
+                    if let Some(name) = row["name"].as_str() {
+                        result.visible.entry(name).or_insert(row);
+                    }
+                }
+                "hidden_relation" => result.hidden.extend(row.as_str()),
+                "catalog_relation" => result.catalog.extend(row.as_str()),
+                _ => {}
+            }
+        }
+        result
+    }
+}
 
 fn system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
     )
+}
+
+#[test]
+fn relation_index_preserves_resolution_order_and_visibility() {
+    use super::{AddedEdges, Catalog, Changes};
+
+    let capture = Capture {
+        snapshot: json!({"objects":[
+            {"id":"two","kind":"view","schema":"second","name":"orders"},
+            {"id":"key","kind":"index","schema":"first","name":"orders"},
+            {"id":"one","kind":"table","schema":"first","name":"orders"},
+            {"id":"shadow","kind":"foreign","schema":"first","name":"shadow"},
+            {"id":"builtin","kind":"matview","schema":"first","name":"builtin"}
+        ]}),
+        metadata: vec![
+            (
+                "visible_relation".into(),
+                json!({"name":"orders","id":"one"}),
+            ),
+            (
+                "visible_relation".into(),
+                json!({"name":"orders","id":"two"}),
+            ),
+            ("hidden_relation".into(), json!("shadow")),
+            ("catalog_relation".into(), json!("builtin")),
+        ],
+        deferred: Default::default(),
+        version: 160000,
+    };
+    let catalog = Catalog::new(&capture);
+    let owner = json!({"id":"r","transitionRelations":{"old":"one"}});
+    let mut changes = Changes::default();
+    let mut edges = AddedEdges::default();
+    let mut r = Resolver::with_tokens(
+        &catalog,
+        &owner,
+        Mode::Routine,
+        "",
+        Vec::new(),
+        &mut changes,
+        &mut edges,
+    );
+    assert!(r.relation("orders", "").is_none());
+    assert_eq!(
+        r.changes.diagnostics[0]["candidateIds"],
+        json!(["two", "one"])
+    );
+    assert!(r.relation("shadow", "").is_none());
+    assert!(r.relation("builtin", "").is_none());
+    assert_eq!(r.relation("old", "").unwrap()["id"], "one");
+    assert_eq!(r.relation("orders", "first").unwrap()["id"], "one");
+    r.mode = Mode::View;
+    assert_eq!(r.relation("orders", "").unwrap()["id"], "one");
+    assert_eq!(catalog.relations().by_name["orders"].len(), 2);
 }
 fn qualifier<'s>(scope: &'s Scope, qual: &[&str]) -> Vec<&'s Range> {
     for level in scope.levels.iter().rev() {
@@ -24,29 +120,13 @@ fn qualifier<'s>(scope: &'s Scope, qual: &[&str]) -> Vec<&'s Range> {
     Vec::new()
 }
 
-impl<'a> Resolver<'a> {
-    fn snippet(&self, pos: usize) -> String {
-        if !self.src.is_char_boundary(pos) {
-            return String::new();
-        }
-        let left = self.src[..pos].rfind('\n').map_or(0, |p| p + 1);
-        let right = self.src[pos..]
-            .find('\n')
-            .map_or(self.src.len(), |p| p + pos);
-        self.src[left..right]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect()
-    }
+impl<'a> Resolver<'a, '_> {
     fn span(&self, pos: usize, parts: &[&str], call: bool) -> Option<(usize, usize)> {
         let mut i = self.tokens.binary_search_by_key(&pos, |r| r[0]).ok()?;
         let mut start = i;
         let token = |i: usize| {
             let &[a, b] = self.tokens.get(i)?;
-            self.src.get(a..b)
+            self.source.sql.get(a..b)
         };
         for (j, part) in parts.iter().enumerate() {
             if j > 0 {
@@ -101,18 +181,19 @@ impl<'a> Resolver<'a> {
             return Some(());
         }
         let pos = pos as usize;
-        let mut snippet = self.snippet(pos);
-        if snippet.is_empty() {
-            snippet = parts.join(".");
-        }
+        let snippet = self.source.snippet(pos);
+        let snippet = if snippet.is_empty() {
+            parts.join(".")
+        } else {
+            snippet.to_owned()
+        };
         let mut e = json!({"id":format!("e{}",self.changes.proofs.len()),"ownerId":self.id(),"relationshipId":edge,"provenance":"parsed","snippet":snippet});
-        if let Some(offset) = self.offset
+        if self.source.definition_start.is_some()
             && let Some((start, end)) = self.span(pos, parts, call)
         {
-            let def = field(self.owner, "definition");
-            let left = def.get(..offset + start)?.encode_utf16().count();
+            let left = self.source.position(start)?;
             e["start"] = left.into();
-            e["end"] = (left + self.src.get(start..end)?.encode_utf16().count()).into();
+            e["end"] = (left + self.source.sql.get(start..end)?.encode_utf16().count()).into();
         }
         self.changes.proofs.push(e);
         Some(())
@@ -128,38 +209,27 @@ impl<'a> Resolver<'a> {
         self.changes.diagnostics.push(d);
     }
     pub(super) fn relation(&mut self, name: &str, schema: &str) -> Option<&'a Value> {
-        let objects = list(&self.capture.snapshot["objects"]);
+        let relations = self.catalog.relations();
         if schema.is_empty()
             && let Some(id) = self.owner["transitionRelations"].get(name)
         {
-            return objects.iter().find(|o| o["id"] == *id);
+            return relations.by_id.get(id.as_str()?).copied();
         }
-        let available: Vec<_> = objects
-            .iter()
-            .filter(|o| {
-                o["name"] == name
-                    && matches!(field(o, "kind"), "table" | "view" | "matview" | "foreign")
-                    && (schema.is_empty() || o["schema"] == schema)
-            })
-            .collect();
+        let available = relations
+            .by_name
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if !schema.is_empty() {
-            return (available.len() == 1).then(|| available[0]);
+            let mut matching = available.iter().copied().filter(|o| o["schema"] == schema);
+            let first = matching.next()?;
+            return matching.next().is_none().then_some(first);
         }
         if self.mode != Mode::Routine {
-            let id = self
-                .capture
-                .metadata
-                .iter()
-                .find(|(k, r)| k == "visible_relation" && r["name"] == name)?
-                .1["id"]
-                .as_str()?;
-            return available.into_iter().find(|o| o["id"] == id);
+            let id = relations.visible.get(name)?["id"].as_str()?;
+            return available.iter().copied().find(|o| o["id"] == id);
         }
-        let catalog = self
-            .capture
-            .metadata
-            .iter()
-            .any(|(k, v)| k == "catalog_relation" && v == name);
+        let catalog = relations.catalog.contains(name);
         if let Some(path) = self.owner["searchPath"].as_array() {
             let mut path: Vec<_> = path.iter().filter_map(Value::as_str).collect();
             if !path.contains(&"pg_catalog") {
@@ -192,16 +262,8 @@ impl<'a> Resolver<'a> {
         if catalog {
             return None;
         }
-        match available.as_slice() {
-            [obj]
-                if !self
-                    .capture
-                    .metadata
-                    .iter()
-                    .any(|(k, v)| k == "hidden_relation" && v == name) =>
-            {
-                Some(*obj)
-            }
+        match available {
+            [obj] if !relations.hidden.contains(name) => Some(*obj),
             [_, _, ..] => {
                 self.diagnostic(
                     "ambiguous",
@@ -279,7 +341,7 @@ impl<'a> Resolver<'a> {
                 hits = ranges.len();
                 for r in ranges {
                     whole = !r.row_type.is_empty() && r.row_type != "2249";
-                    for c in &r.slots {
+                    for c in r.slots.iter() {
                         merge(&mut ids, c.ids.clone());
                         merge(&mut whole_ids, c.whole.clone());
                     }
@@ -356,7 +418,10 @@ impl<'a> Resolver<'a> {
             candidates = ids;
         }
         let ident = parts.join(".");
-        let snip = self.snippet(n["location"].as_u64().unwrap_or(0) as usize);
+        let snip = self
+            .source
+            .snippet(n["location"].as_u64().unwrap_or(0) as usize)
+            .to_owned();
         self.diagnostic(
             if hits > 1 { "ambiguous" } else { "missing" },
             &ident,

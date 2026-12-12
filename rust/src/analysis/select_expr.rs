@@ -88,7 +88,7 @@ pub(super) fn label(mut v: &Value) -> String {
     .into()
 }
 
-impl Resolver<'_> {
+impl Resolver<'_, '_> {
     pub(super) fn clause(
         &mut self,
         v: &Value,
@@ -116,7 +116,7 @@ impl Resolver<'_> {
                 || !s.levels.last().is_some_and(|ranges| {
                     ranges
                         .iter()
-                        .flat_map(|r| &r.slots)
+                        .flat_map(|r| r.slots.iter())
                         .any(|x| x.name == *name)
                 }))
         {
@@ -175,17 +175,18 @@ impl Resolver<'_> {
         merge(&mut rows.existence, other.existence);
         merge(&mut rows.count, other.count);
         let op = field(n, "op");
-        let mut values = Vec::new();
-        for col in slots.iter().chain(&right) {
-            merge(&mut values, col.ids.clone());
-        }
-        if op != "SETOP_UNION" {
-            merge(&mut rows.existence, values);
-            if op == "SETOP_EXCEPT" && n["all"] == true {
-                merge(&mut rows.existence, rows.count.clone());
+        let value_dependencies = match op {
+            "SETOP_UNION" if n["all"] == true => None,
+            "SETOP_UNION" => Some(&mut rows.count),
+            _ => Some(&mut rows.existence),
+        };
+        if let Some(ids) = value_dependencies {
+            for col in slots.iter().chain(&right) {
+                merge(ids, col.ids.clone());
             }
-        } else if n["all"] != true {
-            merge(&mut rows.count, values);
+        }
+        if op == "SETOP_EXCEPT" && n["all"] == true {
+            merge(&mut rows.existence, rows.count.clone());
         }
         for (l, r) in slots.iter_mut().zip(right) {
             if cte.is_none() {

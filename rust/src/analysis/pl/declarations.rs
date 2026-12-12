@@ -26,8 +26,7 @@ pub(super) fn ident(raw: &str) -> Option<String> {
     Some(raw.to_ascii_lowercase())
 }
 
-pub(super) fn scan(parser: &mut Parser, body: &str) -> Option<Vec<Declaration>> {
-    let spans = parser.scan(body)?;
+pub(super) fn scan(body: &str, spans: &[[usize; 2]]) -> Option<Vec<Declaration>> {
     let word = |i: usize| {
         spans
             .get(i)

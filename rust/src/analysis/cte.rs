@@ -9,7 +9,7 @@ pub(super) struct Binding {
     resolving: bool,
     done: bool,
     referenced: bool,
-    slots: Vec<Slot>,
+    slots: Rc<Vec<Slot>>,
     rows: Rows,
     mark: Vec<String>,
 }
@@ -56,12 +56,12 @@ fn bind(entry: &Entry, mut slots: Vec<Slot>, rows: &Rows) -> Option<()> {
         });
     }
     slots.extend(generated);
-    entry.slots = slots;
+    entry.slots = Rc::new(slots);
     entry.rows = rows.clone();
     Some(())
 }
 
-impl Resolver<'_> {
+impl Resolver<'_, '_> {
     pub(super) fn with(&mut self, n: &Value, s: &mut Scope) -> Option<()> {
         let Some(with) = n.get("withClause") else {
             return Some(());
@@ -81,7 +81,7 @@ impl Resolver<'_> {
                         resolving: false,
                         done: false,
                         referenced: false,
-                        slots: Vec::new(),
+                        slots: Rc::default(),
                         rows: Rows::default(),
                         mark: Vec::new(),
                     })),
@@ -95,7 +95,7 @@ impl Resolver<'_> {
                 rename(&mut slots, &c["aliascolnames"])?;
                 s.lazy.remove(&name);
                 s.cte_rows.insert(name.clone(), rows);
-                s.ctes.insert(name, slots);
+                s.ctes.insert(name, Rc::new(slots));
             }
         }
         if recursive {
@@ -105,7 +105,7 @@ impl Resolver<'_> {
         }
         Some(())
     }
-    pub(super) fn resolve_cte(&mut self, name: &str, s: &Scope) -> Option<(Vec<Slot>, Rows)> {
+    pub(super) fn resolve_cte(&mut self, name: &str, s: &Scope) -> Option<(Rc<Vec<Slot>>, Rows)> {
         let entry = s.lazy.get(name)?.clone();
         let (def, depth) = {
             let mut b = entry.borrow_mut();
@@ -157,7 +157,6 @@ impl Resolver<'_> {
         // Only the final traversal emits SQL evidence or diagnostics.
         let mut discarded = super::Changes::default();
         std::mem::swap(self.changes, &mut discarded);
-        let edges = self.existing.clone();
         let tables = self.tables.clone();
         let precise = self.precise.clone();
         let uncertain = self.uncertain.clone();
@@ -183,7 +182,7 @@ impl Resolver<'_> {
             Some(())
         })();
         std::mem::swap(self.changes, &mut discarded);
-        self.existing = edges;
+        self.existing.discard(&discarded.edges);
         self.tables = tables;
         self.precise = precise;
         self.uncertain = uncertain;

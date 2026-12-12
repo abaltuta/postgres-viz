@@ -1,3 +1,4 @@
+use super::query::{find, refs};
 use super::*;
 use serde_json::{Value, json};
 
@@ -60,6 +61,39 @@ fn malformed_json_and_lone_unicode_escapes_match_go_reader() {
 }
 
 #[test]
+fn open_validation_matches_the_owned_reader() {
+    let escaped = std::str::from_utf8(COMMERCE)
+        .unwrap()
+        .replace("\"commerce\"", r#""a\ud800b""#);
+    for bytes in [
+        COMMERCE,
+        escaped.as_bytes(),
+        b"{}x",
+        b"[]",
+        b"{}",
+        b"\xff",
+        br#"{"graph":{}}"#,
+    ] {
+        assert_eq!(validate_for_open(bytes), read(bytes).map(|_| ()));
+    }
+
+    let mut snapshot = read(COMMERCE).unwrap();
+    let edge = &mut snapshot["relationships"][0];
+    *edge = Value::Array(
+        borrowed::catalog_row_fields(Record::Relationship)
+            .iter()
+            .map(|&field| edge[field].clone())
+            .collect(),
+    );
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    assert!(borrowed::decode(&bytes, SnapshotContent::Full).is_err());
+    assert_eq!(
+        validate_for_open(&bytes),
+        Err("invalid snapshot: relationships: item 0: expected an object".into())
+    );
+}
+
+#[test]
 fn safe_integer_fields_use_correctly_rounded_float64_values() {
     let s = std::str::from_utf8(COMMERCE).unwrap();
     let close = s.replace("\"version\": 1", "\"version\": 1.00000000000000009");
@@ -69,6 +103,33 @@ fn safe_integer_fields_use_correctly_rounded_float64_values() {
         read(fractional.as_bytes()).unwrap_err(),
         "invalid snapshot: version: expected a safe integer"
     );
+}
+
+#[test]
+fn column_positions_are_unique_per_owner_in_any_row_order() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["columns"] = json!([
+        {"id":"a","objectId":"r1","name":"a","type":"int","position":1},
+        {"id":"b","objectId":"r1","name":"b","type":"int","position":2},
+        {"id":"c","objectId":"r1","name":"c","type":"int","position":3},
+    ]);
+    snapshot["objects"] = json!([
+        {"id":"r1","schema":"s","name":"t","kind":"table"},
+        {"id":"r2","schema":"s","name":"u","kind":"table"},
+    ]);
+    for collection in ["relationships", "definitions", "evidence"] {
+        snapshot[collection] = json!([]);
+    }
+    snapshot["columns"][1]["position"] = json!(1);
+    assert_eq!(validate(&snapshot), Err("invalid column \"b\"".into()));
+    snapshot["columns"][1]["position"] = json!(3);
+    snapshot["columns"][2]["position"] = json!(1);
+    assert_eq!(validate(&snapshot), Err("invalid column \"c\"".into()));
+    snapshot["columns"][2]["position"] = json!(2);
+    assert_eq!(validate(&snapshot), Ok(()));
+    snapshot["columns"][2]["objectId"] = json!("r2");
+    snapshot["columns"][2]["position"] = json!(1);
+    assert_eq!(validate(&snapshot), Ok(()));
 }
 
 #[test]
@@ -118,6 +179,20 @@ fn selector_unicode_and_quoted_id_match_native_unicode_15() {
     assert_eq!(
         refs(&s, r#"@id:"\xff""#, false, "incoming", 1, true).unwrap_err(),
         br#"object not found: @id:"\xff""#
+    );
+}
+
+#[test]
+fn mismatched_compact_record_keeps_named_fields_and_validation_order() {
+    let value = json!({"id":"c1_1","objectId":"r1","name":"n","type":"int","position":1});
+    let compact = borrowed::Node::from_value(value.clone(), Some(Record::CatalogColumn));
+    assert_eq!(
+        check_row(&compact, Record::Object),
+        check_row(&value, Record::Object)
+    );
+    assert_eq!(
+        check_row(&compact, Record::Object),
+        Err("missing schema".into())
     );
 }
 
@@ -211,6 +286,65 @@ fn find_and_traverse_commerce() {
 }
 
 #[test]
+fn compact_queries_match_owned_queries_with_full_reference_evidence() {
+    let input = std::str::from_utf8(COMMERCE)
+        .unwrap()
+        .replace(
+            r#""id": "f""#,
+            r#""id":"f","detail":"private\n<\ud83d\udca1>""#,
+        )
+        .replace(
+            "SELECT sum(amount)",
+            "CrEaTe Or RePlAcE PrOcEdUrE sum(amount)",
+        )
+        .replace(
+            r#""snippet": "sum(amount)""#,
+            r#""snippet":"sum(\u0061mount)&""#,
+        )
+        .replace(r#""start": 11"#, r#""start":1.1e1"#)
+        .replace(
+            r#""id": "reads""#,
+            r#""id":"reads","position":-0.0,"constraintId":"""#,
+        );
+    let bytes = input.as_bytes();
+    let owned = read(bytes).unwrap();
+    let compact = read_query(bytes).unwrap();
+    assert!(matches!(compact.0, SnapshotData::Borrowed(_)));
+    assert_eq!(
+        compact.find("Invoice_Total").unwrap(),
+        "procedure\tbilling.invoice_total()\n"
+    );
+    let fallback_input = input.replace(r#"\ud83d\udca1"#, r#"\ud800"#);
+    let fallback_bytes = fallback_input.as_bytes();
+    let fallback = read_query(fallback_bytes).unwrap();
+    assert!(matches!(fallback.0, SnapshotData::Owned(_)));
+    let fallback_owned = read(fallback_bytes).unwrap();
+    for (query, expected) in [(compact, owned), (fallback, fallback_owned)] {
+        for (selector, column, direction) in [
+            ("billing.invoice_total()", false, "outgoing"),
+            (
+                r#"billing."Invoices".U&"!0061mount" UESCAPE '!'"#,
+                true,
+                "incoming",
+            ),
+            ("billing.\"Invoices\".id", true, "incoming"),
+            (r#"@"\xff""#, false, "incoming"),
+        ] {
+            for json_output in [false, true] {
+                assert_eq!(
+                    query.refs(selector, column, direction, 2, json_output),
+                    refs(&expected, selector, column, direction, 2, json_output),
+                );
+            }
+        }
+    }
+
+    for bytes in [b"{}x".as_slice(), b"[]", b"{}", b"\xff"] {
+        assert_eq!(read_query(bytes).err(), read(bytes).err());
+    }
+}
+
+#[test]
 fn redact_and_validate_graph() {
     let mut s = read(COMMERCE).unwrap();
     s["databaseIdentity"] = json!("f".repeat(64));
@@ -227,7 +361,7 @@ fn redact_and_validate_graph() {
     s["objects"][1]["kind"] = json!("function");
     let input = serde_json::to_vec(&s).unwrap();
     let export = read_structure(&input).unwrap();
-    assert!(matches!(export.0, StructureData::Borrowed(_)));
+    assert!(matches!(export.0, SnapshotData::Borrowed(_)));
     export.write(&mut out).unwrap();
     assert_eq!(
         out,
@@ -238,8 +372,56 @@ fn redact_and_validate_graph() {
 }
 
 #[test]
+fn validation_distinguishes_id_kinds_and_duplicate_ids() {
+    let original = read(COMMERCE).unwrap();
+    let mut snapshot = original.clone();
+    snapshot["relationships"][2]["constraintId"] = json!("t");
+    assert_eq!(
+        validate(&snapshot).unwrap_err(),
+        "invalid foreign key \"fk\""
+    );
+
+    let mut snapshot = original.clone();
+    snapshot["relationships"][0]["target"] = json!("reads");
+    assert_eq!(
+        validate(&snapshot).unwrap_err(),
+        "invalid relationship \"reads\""
+    );
+
+    let mut snapshot = original;
+    snapshot["evidence"][0]["id"] = json!("a");
+    assert_eq!(validate(&snapshot).unwrap_err(), "invalid evidence \"a\"");
+}
+
+#[test]
+fn structure_reader_discards_redacted_strings_after_checking_them() {
+    let base = std::str::from_utf8(COMMERCE).unwrap();
+    let original = r#""snippet": "sum(amount)""#;
+    let input = base
+        .replace(r#""id": "t""#, r#""detail":"a\n\u00e9","id":"t""#)
+        .replace(original, r#""snippet":"a\"b\n\ud83d\udca1""#);
+    let snapshot = borrowed::decode(input.as_bytes(), SnapshotContent::Structure).unwrap();
+    let object = &rows(&snapshot, "objects")[0];
+    let evidence = &rows(&snapshot, "evidence")[0];
+    assert!(object.get("detail").is_none());
+    assert_eq!(evidence["snippet"].as_str(), Some(""));
+    assert!(matches!(
+        read_structure(input.as_bytes()).unwrap().0,
+        SnapshotData::Borrowed(_)
+    ));
+
+    let input = base.replace(original, r#""snippet":42,"snippet":"valid""#);
+    assert!(borrowed::decode(input.as_bytes(), SnapshotContent::Structure).is_err());
+    assert!(matches!(
+        read_structure(input.as_bytes()).unwrap().0,
+        SnapshotData::Owned(_)
+    ));
+}
+
+#[test]
 fn structure_export_preserves_reader_and_wire_compatibility() {
     let base = std::str::from_utf8(COMMERCE).unwrap();
+    let non_object_row = base.replace(r#""columns": ["#, r#""columns": [null,"#);
     let mut invalid_utf8 = base.as_bytes().to_vec();
     invalid_utf8.splice(1..1, b"\"ignored\":\"\xff\",".iter().copied());
     let deep = format!(
@@ -263,6 +445,20 @@ fn structure_export_preserves_reader_and_wire_compatibility() {
         )
         .as_bytes(),
         deep.as_bytes(),
+        non_object_row.as_bytes(),
+        base.replace(r#""id": "t""#, r#""detail":"old","id":"t","detail":42"#)
+            .as_bytes(),
+        base.replace(r#""id": "t""#, r#""detail":42,"id":"t","detail":"new""#)
+            .as_bytes(),
+        base.replace(r#""snippet": "sum(amount)""#, r#""snippet":"\ud800""#)
+            .as_bytes(),
+        base.replace(r#""snippet": "sum(amount)""#, r#""snippet":"\x00""#)
+            .as_bytes(),
+        base.replace(
+            r#""snippet": "sum(amount)""#,
+            r#""snippet":"old","snippet":[]"#,
+        )
+        .as_bytes(),
         &invalid_utf8,
         b"{}x",
         br#"{"graph":{}}"#,
@@ -280,4 +476,41 @@ fn structure_export_preserves_reader_and_wire_compatibility() {
         });
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn structure_export_preserves_rows_across_shared_chunks() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    for i in 0..2500 {
+        let column = format!("column{i}");
+        snapshot["columns"].as_array_mut().unwrap().push(json!({
+            "id": column, "objectId": "t", "name": column, "position": i + 5, "type": "text",
+        }));
+        snapshot["relationships"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": format!("edge{i}"), "source": "f", "target": column, "kind": "reads",
+                "provenance": "catalog",
+            }));
+    }
+    let input = snapshot.to_string().replace(
+        r#""name":"column2230""#,
+        r#""name":"overwritten","ignored":{"extension":true},"name":"column2230""#,
+    );
+    let exported = read_structure(input.as_bytes()).unwrap();
+    let SnapshotData::Borrowed(node) = &exported.0 else {
+        panic!("expected a borrowed export");
+    };
+    let objects = node["objects"].as_array().unwrap();
+    assert!(matches!(
+        (&objects[0], &objects[1]),
+        (borrowed::Node::SharedObject(_, first, _), borrowed::Node::SharedObject(_, second, _))
+            if std::rc::Rc::ptr_eq(first, second)
+    ));
+    let mut actual = Vec::new();
+    exported.write(&mut actual).unwrap();
+    let mut expected = Vec::new();
+    crate::wire::write_snapshot(&mut expected, &structure(snapshot)).unwrap();
+    assert_eq!(actual, expected);
 }

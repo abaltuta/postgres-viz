@@ -1,12 +1,13 @@
-use super::{Changes, parser::Parser};
+use super::{Changes, evidence::EvidenceSource, parser::Parser};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 #[path = "calls.rs"]
 mod calls;
 #[path = "cardinality.rs"]
 mod cardinality;
-pub(super) use calls::Catalog as CallCatalog;
 #[path = "composite.rs"]
 mod composite;
 #[path = "predicate_query.rs"]
@@ -63,7 +64,7 @@ struct Slot {
 struct Range {
     schema: String,
     name: String,
-    slots: Vec<Slot>,
+    slots: Rc<Vec<Slot>>,
     cardinality: Rows,
     unknown: bool,
     system: bool,
@@ -74,7 +75,7 @@ struct Range {
 #[derive(Clone, Default)]
 struct Scope {
     levels: Vec<Vec<Range>>,
-    ctes: HashMap<String, Vec<Slot>>,
+    ctes: HashMap<String, Rc<Vec<Slot>>>,
     cte_rows: HashMap<String, Rows>,
     windows: HashMap<String, Vec<String>>,
     lazy: HashMap<String, cte::Entry>,
@@ -124,94 +125,209 @@ enum Mode {
     View,
 }
 
-struct Resolver<'a> {
+pub(super) struct Catalog<'c> {
+    pub(super) capture: &'c Capture,
+    #[cfg(test)]
+    pub(super) prior_edges_scanned: std::cell::Cell<usize>,
+    calls: OnceCell<calls::Catalog<'c>>,
+    indexes: OnceCell<Indexes<'c>>,
+    relations: OnceCell<references::Relations<'c>>,
+}
+
+struct Indexes<'c> {
+    base: HashMap<&'c str, Rc<Vec<Slot>>>,
+    parents: HashMap<&'c str, &'c str>,
+    unordered: HashSet<&'c str>,
+    existing: HashSet<&'c str>,
+    dependencies: HashMap<(&'c str, &'c str), Vec<&'c Value>>,
+}
+
+impl<'c> Catalog<'c> {
+    pub(super) fn new(capture: &'c Capture) -> Self {
+        Self {
+            capture,
+            #[cfg(test)]
+            prior_edges_scanned: Default::default(),
+            calls: OnceCell::new(),
+            indexes: OnceCell::new(),
+            relations: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn calls(&self) -> &calls::Catalog<'c> {
+        self.calls.get_or_init(|| calls::Catalog::new(self.capture))
+    }
+
+    fn relations(&self) -> &references::Relations<'c> {
+        self.relations
+            .get_or_init(|| references::Relations::new(self.capture))
+    }
+
+    fn indexes(&self) -> &Indexes<'c> {
+        self.indexes.get_or_init(|| {
+            let mut base: HashMap<_, Rc<Vec<Slot>>> = HashMap::new();
+            let mut parents = HashMap::new();
+            let mut unordered = HashSet::new();
+            let calls = self.calls();
+            for col in list(&self.capture.snapshot["columns"]) {
+                let id = field(col, "id");
+                let parent = field(col, "objectId");
+                parents.insert(id, parent);
+                let oid = calls.columns.get(id).copied().unwrap_or_default();
+                let slots = Rc::make_mut(base.entry(parent).or_default());
+                if col["position"].as_u64() != Some((slots.len() + 1) as u64) {
+                    unordered.insert(parent);
+                }
+                slots.push(Slot {
+                    name: field(col, "name").into(),
+                    ids: vec![id.into()],
+                    shape: composite::Shape {
+                        oid: oid.into(),
+                        fields: None,
+                    },
+                    ..Slot::default()
+                });
+            }
+            let mut existing = HashSet::new();
+            let mut dependencies: HashMap<_, Vec<_>> = HashMap::new();
+            for e in list(&self.capture.snapshot["relationships"]) {
+                existing.insert(field(e, "id"));
+                let kind = field(e, "kind");
+                if matches!(kind, "selects" | "depends-on") && e["provenance"] == "catalog" {
+                    dependencies
+                        .entry((field(e, "source"), kind))
+                        .or_default()
+                        .push(e);
+                }
+            }
+            Indexes {
+                base,
+                parents,
+                unordered,
+                existing,
+                dependencies,
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AddedEdges {
+    ids: HashSet<String>,
+    indexed: usize,
+}
+
+impl AddedEdges {
+    fn insert(&mut self, id: String) -> bool {
+        if self.ids.insert(id) {
+            self.indexed += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn discard(&mut self, edges: &[Value]) {
+        for edge in edges {
+            self.ids.remove(field(edge, "id"));
+        }
+        self.indexed -= edges.len();
+    }
+}
+
+struct Resolver<'a, 'c> {
     whole_events: Vec<String>,
     scalar_shapes: HashMap<i64, composite::Shape>,
-    calls: calls::Catalog<'a>,
+    calls: &'a calls::Catalog<'c>,
     predicate_rows: Option<predicate_query::Rows>,
+    catalog: &'a Catalog<'c>,
     capture: &'a Capture,
     owner: &'a Value,
     mode: Mode,
     changes: &'a mut Changes,
-    src: &'a str,
-    offset: Option<usize>,
+    source: EvidenceSource<'a>,
     tokens: Vec<[usize; 2]>,
-    base: HashMap<&'a str, Vec<Slot>>,
-    parents: HashMap<&'a str, &'a str>,
+    base: &'a HashMap<&'c str, Rc<Vec<Slot>>>,
+    parents: &'a HashMap<&'c str, &'c str>,
     catalog_deps: HashMap<&'a str, &'a str>,
     catalog_relations: HashSet<&'a str>,
-    existing: HashSet<String>,
+    snapshot_edges: &'a HashSet<&'c str>,
+    existing: &'a mut AddedEdges,
     tables: BTreeSet<(String, String)>,
     precise: HashSet<(String, String)>,
     uncertain: HashSet<String>,
     whole_rows: HashSet<String>,
 }
 
-impl<'a> Resolver<'a> {
+impl<'a, 'c> Resolver<'a, 'c> {
     fn new(
-        capture: &'a Capture,
+        catalog: &'a Catalog<'c>,
         owner: &'a Value,
         mode: Mode,
         src: &'a str,
         parser: &mut Parser,
         changes: &'a mut Changes,
+        existing: &'a mut AddedEdges,
     ) -> Option<Self> {
-        let def = field(owner, "definition");
-        let offset = def.find(src).filter(|first| def.rfind(src) == Some(*first));
         let tokens = parser.scan(src)?;
-        let calls = calls::Catalog::new(capture);
-        let mut base: HashMap<_, Vec<Slot>> = HashMap::new();
-        let mut parents = HashMap::new();
-        for col in list(&capture.snapshot["columns"]) {
-            let id = field(col, "id");
-            let parent = field(col, "objectId");
-            parents.insert(id, parent);
-            let oid = calls.columns.get(id).copied().unwrap_or_default();
-            base.entry(parent).or_default().push(Slot {
-                name: field(col, "name").into(),
-                ids: vec![id.into()],
-                shape: composite::Shape {
-                    oid: oid.into(),
-                    fields: None,
-                },
-                ..Slot::default()
-            });
-        }
+        Some(Self::with_tokens(
+            catalog, owner, mode, src, tokens, changes, existing,
+        ))
+    }
+
+    fn with_tokens(
+        catalog: &'a Catalog<'c>,
+        owner: &'a Value,
+        mode: Mode,
+        src: &'a str,
+        tokens: Vec<[usize; 2]>,
+        changes: &'a mut Changes,
+        existing: &'a mut AddedEdges,
+    ) -> Self {
+        let indexes = catalog.indexes();
         let mut catalog_deps = HashMap::new();
         let mut catalog_relations = HashSet::new();
-        let mut existing = HashSet::new();
-        for edge in list(&capture.snapshot["relationships"])
-            .iter()
-            .chain(&changes.edges)
-        {
-            existing.insert(field(edge, "id").to_owned());
-        }
+        // Other analyzers can append edges between SQL owners.
+        let appended = &changes.edges[existing.indexed..];
+        #[cfg(test)]
+        catalog.prior_edges_scanned.update(|n| n + appended.len());
+        existing
+            .ids
+            .extend(appended.iter().map(|edge| field(edge, "id").to_owned()));
+        existing.indexed = changes.edges.len();
         let kind = if mode == Mode::View {
             "selects"
         } else {
             "depends-on"
         };
-        for e in list(&capture.snapshot["relationships"]) {
-            if e["source"] == owner["id"] && e["kind"] == kind && e["provenance"] == "catalog" {
-                let id = field(e, "target");
-                catalog_deps.insert(id, field(e, "id"));
-                catalog_relations.insert(*parents.get(id).unwrap_or(&id));
+        for &e in indexes
+            .dependencies
+            .get(&(field(owner, "id"), kind))
+            .into_iter()
+            .flatten()
+        {
+            if e["source"] != owner["id"] {
+                continue;
             }
+            let id = field(e, "target");
+            catalog_deps.insert(id, field(e, "id"));
+            catalog_relations.insert(*indexes.parents.get(id).unwrap_or(&id));
         }
-        Some(Self {
+        Self {
             whole_events: Vec::new(),
             scalar_shapes: HashMap::new(),
             predicate_rows: None,
-            calls,
-            capture,
+            calls: catalog.calls(),
+            catalog,
+            capture: catalog.capture,
             owner,
             mode,
             changes,
-            src,
-            offset,
+            source: EvidenceSource::new(src, field(owner, "definition")),
             tokens,
-            base,
-            parents,
+            base: &indexes.base,
+            parents: &indexes.parents,
+            snapshot_edges: &indexes.existing,
             catalog_deps,
             catalog_relations,
             existing,
@@ -219,14 +335,14 @@ impl<'a> Resolver<'a> {
             precise: HashSet::new(),
             uncertain: HashSet::new(),
             whole_rows: HashSet::new(),
-        })
+        }
     }
     fn id(&self) -> &str {
         field(self.owner, "id")
     }
     fn edge(&mut self, kind: &str, target: &str, origin: &str) -> String {
         let id = format!("{kind}|{}|{target}", self.id());
-        if self.existing.insert(id.clone()) {
+        if !self.snapshot_edges.contains(id.as_str()) && self.existing.insert(id.clone()) {
             self.changes.edges.push(
                 json!({"id":id,"kind":kind,"source":self.id(),"target":target,"provenance":origin}),
             );
@@ -477,7 +593,7 @@ impl<'a> Resolver<'a> {
                 let (slots, cardinality) =
                     self.select_with_rows(&n["subquery"]["SelectStmt"], &visible)?;
                 Range {
-                    slots,
+                    slots: Rc::new(slots),
                     cardinality,
                     ..Range::default()
                 }
@@ -500,7 +616,13 @@ impl<'a> Resolver<'a> {
         if let Some(alias) = n.get("alias") {
             binding.name = field(alias, "aliasname").into();
             binding.schema.clear();
-            rename(&mut binding.slots, &alias["colnames"])?;
+            let aliases = names(&alias["colnames"]);
+            if aliases.len() > binding.slots.len() {
+                return None;
+            }
+            if !aliases.is_empty() {
+                apply_aliases(Rc::make_mut(&mut binding.slots).as_mut_slice(), aliases);
+            }
         }
         s.levels.last_mut()?.push(binding);
         Some(())
@@ -653,20 +775,24 @@ fn rename(slots: &mut [Slot], v: &Value) -> Option<()> {
     if aliases.len() > slots.len() {
         return None;
     }
+    apply_aliases(slots, aliases);
+    Some(())
+}
+fn apply_aliases(slots: &mut [Slot], aliases: Vec<&str>) {
     for (slot, name) in slots.iter_mut().zip(aliases) {
         slot.name = name.into();
     }
-    Some(())
 }
 pub(super) fn standard(
-    c: &Capture,
+    catalog: &Catalog,
     p: &mut Parser,
     r: &Value,
     changes: &mut Changes,
+    existing: &mut AddedEdges,
 ) -> Option<()> {
     let src = field(r, "definition");
     let tree = p.sql(src)?;
-    let mut a = Resolver::new(c, r, Mode::Standard, src, p, changes)?;
+    let mut a = Resolver::new(catalog, r, Mode::Standard, src, p, changes, existing)?;
     for stmt in list(&tree["stmts"]) {
         let body = stmt["stmt"]["CreateFunctionStmt"].get("sql_body")?;
         a.call_walk(body)?;
@@ -677,47 +803,65 @@ pub(super) fn standard(
     a.finish();
     Some(())
 }
-pub(super) fn routine(c: &Capture, p: &mut Parser, r: &Value, changes: &mut Changes) -> Option<()> {
+pub(super) fn routine(
+    catalog: &Catalog,
+    p: &mut Parser,
+    r: &Value,
+    changes: &mut Changes,
+    existing: &mut AddedEdges,
+) -> Option<()> {
     let src = field(r, "body");
     let tree = p.sql(src)?;
-    let mut a = Resolver::new(c, r, Mode::Routine, src, p, changes)?;
+    let mut a = Resolver::new(catalog, r, Mode::Routine, src, p, changes, existing)?;
     for stmt in list(&tree["stmts"]) {
         a.statement(&stmt["stmt"])?;
     }
     a.finish();
     Some(())
 }
-pub(super) fn views(c: &Capture, p: &mut Parser, changes: &mut Changes) -> Option<()> {
-    for def in list(&c.snapshot["definitions"]) {
-        view(c, p, changes, def)?;
+pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) -> Option<()> {
+    let mut existing = AddedEdges::default();
+    for def in list(&catalog.capture.snapshot["definitions"]) {
+        analyze_view(catalog, p, changes, def, &mut existing)?;
     }
     Some(())
 }
-pub(super) fn view(c: &Capture, p: &mut Parser, changes: &mut Changes, def: &Value) -> Option<()> {
+#[cfg(test)]
+pub(super) fn view(
+    catalog: &Catalog,
+    p: &mut Parser,
+    changes: &mut Changes,
+    def: &Value,
+) -> Option<()> {
+    analyze_view(catalog, p, changes, def, &mut AddedEdges::default())
+}
+fn analyze_view(
+    catalog: &Catalog,
+    p: &mut Parser,
+    changes: &mut Changes,
+    def: &Value,
+    existing: &mut AddedEdges,
+) -> Option<()> {
     let owner = field(def, "ownerId");
     let sql = field(def, "sql");
-    let object = list(&c.snapshot["objects"])
-        .iter()
-        .find(|v| v["id"] == owner)?;
+    let object = catalog.relations().by_id.get(owner)?;
     match field(object, "kind") {
         "view" | "matview" => {}
         _ => return Some(()),
     }
-    let tree = p.sql(sql)?;
+    let (tree, tokens) = p.sql_scan(sql)?;
     let [stmt] = list(&tree["stmts"]) else {
         return None;
     };
     let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
-    let mut a = Resolver::new(c, &r, Mode::View, sql, p, changes)?;
+    let mut a = Resolver::with_tokens(catalog, &r, Mode::View, sql, tokens, changes, existing);
     let slots = a.select(&stmt["stmt"]["SelectStmt"], &Scope::default())?;
-    let outputs = a.base.get(owner).map(Vec::as_slice).unwrap_or_default();
-    if slots.len() != outputs.len()
-        || list(&c.snapshot["columns"])
-            .iter()
-            .filter(|col| col["objectId"] == owner)
-            .enumerate()
-            .any(|(i, col)| col["position"].as_u64() != Some((i + 1) as u64))
-    {
+    let outputs = a
+        .base
+        .get(owner)
+        .map(|slots| slots.as_slice())
+        .unwrap_or_default();
+    if slots.len() != outputs.len() || catalog.indexes().unordered.contains(owner) {
         return Some(());
     }
     for (col, slot) in outputs.iter().zip(slots) {
@@ -732,7 +876,7 @@ pub(super) fn view(c: &Capture, p: &mut Parser, changes: &mut Changes, def: &Val
                 continue;
             }
             let id = format!("selects|{source}|{target}");
-            if a.existing.insert(id.clone()) {
+            if !a.snapshot_edges.contains(id.as_str()) && a.existing.insert(id.clone()) {
                 a.changes.edges.push(json!({"id":id,"kind":"selects","source":source,"target":target,"provenance":"parsed"}));
             }
         }
@@ -758,6 +902,7 @@ fn replay_native_sql_owners() {
             version: input[1].as_i64().unwrap() as i32,
             metadata: serde_json::from_value(input[2].clone()).unwrap(),
         };
+        let catalog = Catalog::new(&c);
         for (_, r) in c
             .metadata
             .iter()
@@ -766,9 +911,21 @@ fn replay_native_sql_owners() {
             let mut changes = Changes::default();
             let mut p = Parser::new();
             let res = if r["hasSQLBody"] == true {
-                standard(&c, &mut p, r, &mut changes)
+                standard(
+                    &catalog,
+                    &mut p,
+                    r,
+                    &mut changes,
+                    &mut AddedEdges::default(),
+                )
             } else {
-                routine(&c, &mut p, r, &mut changes)
+                routine(
+                    &catalog,
+                    &mut p,
+                    r,
+                    &mut changes,
+                    &mut AddedEdges::default(),
+                )
             };
             if res.is_none() {
                 failures.push(format!("{db} {} unsupported", r["name"]));
@@ -796,11 +953,107 @@ fn replay_native_sql_owners() {
         }
         let mut changes = Changes::default();
         let mut p = Parser::new();
-        if views(&c, &mut p, &mut changes).is_none() {
+        if views(&catalog, &mut p, &mut changes).is_none() {
             failures.push(format!("{db} unsupported views"));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
+    let capture = Capture {
+        deferred: Default::default(),
+        version: 160000,
+        metadata: Vec::new(),
+        snapshot: json!({
+            "objects": [
+                {"id":"t","schema":"s","name":"t","kind":"table"},
+                {"id":"v","schema":"s","name":"v","kind":"view"},
+                {"id":"w","schema":"s","name":"w","kind":"view"},
+            ],
+            "columns": [
+                {"id":"c","objectId":"t","name":"n","position":1},
+                {"id":"v1","objectId":"v","name":"n","position":2},
+                {"id":"w1","objectId":"w","name":"n","position":1},
+            ],
+            "relationships": [
+                {"id":"selects|w|c","kind":"selects","source":"w","target":"c","provenance":"catalog"},
+            ],
+            "definitions": [
+                {"ownerId":"v","sql":"SELECT n FROM s.t"},
+                {"ownerId":"v","sql":"SELECT n FROM s.t"},
+                {"ownerId":"w","sql":"SELECT n FROM s.t"},
+            ],
+        }),
+    };
+    let mut changes = Changes {
+        edges: vec![json!({"id":"selects|w1|c"})],
+        ..Changes::default()
+    };
+    views(&Catalog::new(&capture), &mut Parser::new(), &mut changes).unwrap();
+    assert_eq!(
+        changes
+            .edges
+            .iter()
+            .map(|edge| field(edge, "id"))
+            .collect::<Vec<_>>(),
+        ["selects|w1|c", "selects|v|c"]
+    );
+    assert_eq!(changes.proofs.len(), 3);
+}
+
+#[test]
+fn set_operations_distinguish_column_lineage_from_row_dependencies() {
+    let capture = Capture {
+        deferred: Default::default(),
+        version: 160000,
+        metadata: Vec::new(),
+        snapshot: json!({
+            "objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
+            "columns":[{"id":"a","objectId":"t","name":"a","position":1},
+                       {"id":"b","objectId":"t","name":"b","position":2},
+                       {"id":"c","objectId":"t","name":"c","position":3}],
+        }),
+    };
+    let mut parser = Parser::new();
+    let catalog = Catalog::new(&capture);
+    let distinct = &["c"][..];
+    let all = &["c", "a", "b"][..];
+    for (op, existence, count) in [
+        ("UNION ALL", &[][..], distinct),
+        ("UNION", &[][..], all),
+        ("INTERSECT", &["a", "b"][..], all),
+        ("EXCEPT ALL", &["a", "b", "c"][..], all),
+    ] {
+        let sql = format!("SELECT a, b FROM s.t {op} SELECT DISTINCT ON (c) b, a FROM s.t");
+        let owner = json!({"id":"f","definition":sql});
+        let mut changes = Changes::default();
+        let mut existing = AddedEdges::default();
+        let tree = parser.sql(&sql).unwrap();
+        let mut resolver = Resolver::new(
+            &catalog,
+            &owner,
+            Mode::Routine,
+            &sql,
+            &mut parser,
+            &mut changes,
+            &mut existing,
+        )
+        .unwrap();
+        let (slots, rows) = resolver
+            .select_with_rows(&tree["stmts"][0]["stmt"]["SelectStmt"], &Scope::default())
+            .unwrap();
+        if op == "EXCEPT ALL" {
+            assert_eq!(slots[0].ids, ["a"]);
+            assert_eq!(slots[1].ids, ["b"]);
+        } else {
+            assert_eq!(slots[0].ids, ["a", "b"], "{op}");
+            assert_eq!(slots[1].ids, ["b", "a"], "{op}");
+        }
+        assert_eq!(rows.existence, existence, "{op}");
+        assert_eq!(rows.count, count, "{op}");
+    }
 }
 
 #[test]
@@ -815,7 +1068,14 @@ fn quantified_subquery_reads_inner_then_outer_columns() {
         "columns":[{"id":"col","objectId":"t","name":"n","position":1}],"relationships":[]}),
     };
     let mut changes = Changes::default();
-    routine(&capture, &mut Parser::new(), &owner, &mut changes).unwrap();
+    routine(
+        &Catalog::new(&capture),
+        &mut Parser::new(),
+        &owner,
+        &mut changes,
+        &mut AddedEdges::default(),
+    )
+    .unwrap();
     let spans: Vec<_> = changes
         .proofs
         .iter()
@@ -844,7 +1104,14 @@ fn standard_classifies_catalog_reads_and_preserves_call_proof_order() {
     {"id":"dep_cn","kind":"depends-on","source":"f","target":"cn","provenance":"catalog"},{"id":"dep_ci","kind":"depends-on","source":"f","target":"ci","provenance":"catalog"}]}),
     };
     let mut changes = Changes::default();
-    standard(&capture, &mut Parser::new(), &r, &mut changes).unwrap();
+    standard(
+        &Catalog::new(&capture),
+        &mut Parser::new(),
+        &r,
+        &mut changes,
+        &mut AddedEdges::default(),
+    )
+    .unwrap();
     assert_eq!(changes.proofs.len(), 1);
     assert_eq!(changes.proofs[0]["relationshipId"], "calls|f|g");
     assert_eq!(changes.removed.len(), 2);

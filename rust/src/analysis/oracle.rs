@@ -28,6 +28,7 @@ fn replay_live_integration_corpus() {
         let want = read(&path.join("go.json"));
         let label = path.file_name().unwrap().to_string_lossy();
         let mut parser = parser::Parser::for_version(c.version);
+        let catalog = query::Catalog::new(&c);
         let mut issues = Vec::new();
         for (_, r) in c
             .metadata
@@ -36,9 +37,21 @@ fn replay_live_integration_corpus() {
         {
             let mut changes = Changes::default();
             let status = if r["hasSQLBody"] == true {
-                query::standard(&c, &mut parser, r, &mut changes)
+                query::standard(
+                    &catalog,
+                    &mut parser,
+                    r,
+                    &mut changes,
+                    &mut query::AddedEdges::default(),
+                )
             } else {
-                query::routine(&c, &mut parser, r, &mut changes)
+                query::routine(
+                    &catalog,
+                    &mut parser,
+                    r,
+                    &mut changes,
+                    &mut query::AddedEdges::default(),
+                )
             };
             let normalize = |v: &Value| {
                 let mut v = v.clone();
@@ -98,7 +111,7 @@ fn replay_live_integration_corpus() {
                 continue;
             };
             let mut changes = Changes::default();
-            let status = query::view(&c, &mut parser, &mut changes, def);
+            let status = query::view(&catalog, &mut parser, &mut changes, def);
             let normalized = |v: &Value| {
                 let mut v = v.clone();
                 v.as_object_mut().unwrap().remove("id");

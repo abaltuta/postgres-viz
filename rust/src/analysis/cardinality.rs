@@ -1,6 +1,7 @@
 use super::{Mode, Range, Resolver, Scope, Slot, calls, field, list, merge, names};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Rows {
@@ -237,6 +238,7 @@ fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
 pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Option<Range> {
     let funcs = list(&n["functions"]);
     let mut range = Range::default();
+    let slots = Rc::make_mut(&mut range.slots);
     let mut unknown_width = false;
     for (i, function) in funcs.iter().enumerate() {
         let [expr, definitions] = list(&function["List"]["items"]) else {
@@ -268,7 +270,7 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
                 return None;
             }
             for col in cols {
-                range.slots.push(Slot {
+                slots.push(Slot {
                     name: field(&col["ColumnDef"], "colname").into(),
                     ids: Vec::new(),
                     ..Slot::default()
@@ -294,7 +296,7 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
             } else {
                 name
             };
-            range.slots.push(Slot {
+            slots.push(Slot {
                 name,
                 ids: if series { ids } else { Vec::new() },
                 ..Slot::default()
@@ -304,18 +306,16 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
         }
     }
     let aliases = names(&n["alias"]["colnames"]);
-    let known_outputs = range.slots.len();
+    let known_outputs = slots.len();
     if n["ordinality"] == true && (!unknown_width || aliases.len() <= known_outputs) {
-        range.slots.push(Slot {
+        slots.push(Slot {
             name: "ordinality".into(),
             ids: Vec::new(),
             ..Slot::default()
         });
     }
     if unknown_width {
-        range
-            .slots
-            .resize_with(aliases.len().max(range.slots.len()), Slot::default);
+        slots.resize_with(aliases.len().max(slots.len()), Slot::default);
     }
     range.unknown = unknown_width;
     range.cardinality.count = range.cardinality.existence.clone();
@@ -356,7 +356,7 @@ pub(super) fn xml_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Ra
     }
     Some(Range {
         name: "xmltable".into(),
-        slots,
+        slots: Rc::new(slots),
         cardinality: Rows {
             existence: ids.clone(),
             count: ids,
@@ -405,7 +405,7 @@ fn json_columns(
         let col = column.get("JsonTableColumn")?;
         let kind = field(col, "coltype");
         if kind == "JTC_FOR_ORDINALITY" {
-            out.slots.push(Slot {
+            Rc::make_mut(&mut out.slots).push(Slot {
                 name: field(col, "name").into(),
                 ids: Vec::new(),
                 ..Slot::default()
@@ -424,7 +424,7 @@ fn json_columns(
             json_columns(a, col, scope, passing, &ids, out)?;
             merge(&mut out.cardinality.count, path_ids);
         } else {
-            out.slots.push(Slot {
+            Rc::make_mut(&mut out.slots).push(Slot {
                 name: field(col, "name").into(),
                 ids,
                 ..Slot::default()
@@ -691,11 +691,11 @@ mod tests {
     fn optional_range_affects_count_and_filters_but_not_plain_existence() {
         let mut optional = Range {
             name: "optional".into(),
-            slots: vec![Slot {
+            slots: Rc::new(vec![Slot {
                 name: "constant_value".into(),
                 ids: Vec::new(),
                 ..Slot::default()
-            }],
+            }]),
             cardinality: Rows {
                 existence: vec!["input".into()],
                 count: vec!["input".into()],

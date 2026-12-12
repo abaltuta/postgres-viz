@@ -88,7 +88,7 @@ pub(super) fn choose(
         if current == 0 || policy == "use_variable" || n["boundVariable"] == true {
             let mut ids = Vec::new();
             for row in list(rows) {
-                for slot in a.base.get(row.as_str()?)? {
+                for slot in a.base.get(row.as_str()?)?.iter() {
                     merge(&mut ids, slot.ids.clone());
                 }
             }
@@ -151,7 +151,11 @@ mod tests {
             };
             let Changes {
                 edges, diagnostics, ..
-            } = routines::analyze(&c, &mut Parser::for_version(c.version)).unwrap();
+            } = routines::analyze(
+                &crate::analysis::query::Catalog::new(&c),
+                &mut Parser::for_version(c.version),
+            )
+            .unwrap();
             let reads: Vec<_> = edges
                 .iter()
                 .filter(|e| e["kind"] == "reads" && e["provenance"] == "parsed")

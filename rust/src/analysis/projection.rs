@@ -1,19 +1,31 @@
 use super::*;
 use crate::catalog::CaptureData;
-use crate::wire::value::JsonValue;
+use crate::snapshot::borrowed::{Node, StringNode, shared_objects};
+use crate::wire::{Record, value::JsonValue};
 use sqlparser::ast::{
-    Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, SelectItem, SetExpr, Statement,
-    TableFactor,
+    Distinct, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderByKind, OrderBySort,
+    SelectItem, SetExpr, Statement, TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token};
 use std::borrow::Cow;
-use std::fmt::Write;
+use std::collections::hash_map::Entry;
+use std::fmt;
+use std::rc::Rc;
 
 fn text<'a>(v: &'a impl JsonValue, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
+}
+
+#[cfg(test)]
+fn analyze_values(input: &Capture) -> (Vec<Value>, Vec<Value>) {
+    let (edges, proofs) = analyze(input).unwrap();
+    (
+        edges.into_values().collect(),
+        proofs.into_values().collect(),
+    )
 }
 
 #[test]
@@ -28,9 +40,112 @@ fn records_column_reads_and_lineage_for_a_scalar_projection() {
       "definitions":[{"ownerId":"r2","sql":" SELECT x + 1 AS y FROM s.tbl;"}]}),
     };
     let (rels, proofs) = analyze(&input).unwrap();
-    assert_eq!(rels[0]["id"], "selects|c2|c1");
-    assert_eq!(proofs[0]["start"], 8);
-    assert_eq!(proofs[0]["end"], 9);
+    let rel = rels.into_nodes().next().unwrap();
+    let proof = proofs.into_nodes().next().unwrap();
+    assert_eq!(rel["id"].as_str(), Some("selects|c2|c1"));
+    assert_eq!(proof["start"].as_i64(), Some(8));
+    assert_eq!(proof["end"].as_i64(), Some(9));
+}
+
+#[test]
+fn distinct_projection_matches_the_resolver_and_distinct_on_defers() {
+    let mut input = Capture {
+        deferred: Default::default(),
+        version: 160000,
+        metadata: vec![],
+        snapshot: json!({
+            "objects":[{"id":"r1","schema":"s","name":"tbl","kind":"table"},{"id":"r2","schema":"s","name":"v","kind":"view"}],
+            "columns":[{"id":"c1","name":"x","objectId":"r1","position":1},{"id":"c2","name":"y","objectId":"r2","position":1}],
+            "relationships":[{"id":"selects|r2|c1","source":"r2","target":"c1","kind":"selects","provenance":"catalog"}],
+            "definitions":[{"ownerId":"r2","sql":"SELECT DISTINCT x + 1 AS y FROM s.tbl;"}]
+        }),
+    };
+    let (edges, proofs) = analyze_values(&input);
+    let expected = native(&input, ViewAnalysis::NeedsResolver).unwrap();
+    assert_eq!(edges, expected.edges);
+    assert_eq!(proofs, expected.proofs);
+
+    input.snapshot["definitions"][0]["sql"] =
+        json!("SELECT DISTINCT ON (x) x + 1 AS y FROM s.tbl;");
+    assert!(analyze(&input).is_none());
+}
+
+#[test]
+fn simple_order_by_matches_the_resolver_and_other_sorts_defer() {
+    let mut input = Capture {
+        deferred: Default::default(),
+        version: 160000,
+        metadata: vec![],
+        snapshot: json!({
+            "objects":[{"id":"r1","schema":"s","name":"tbl","kind":"table"},{"id":"r2","schema":"s","name":"v","kind":"view"}],
+            "columns":[{"id":"c1","name":"x","objectId":"r1","position":1},{"id":"c2","name":"x","objectId":"r2","position":1}],
+            "relationships":[{"id":"selects|r2|c1","source":"r2","target":"c1","kind":"selects","provenance":"catalog"}],
+            "definitions":[{"ownerId":"r2","sql":"SELECT x FROM s.tbl WHERE x > 0 ORDER BY x DESC NULLS LAST;"}]
+        }),
+    };
+    let (edges, proofs) = analyze_values(&input);
+    let expected = native(&input, ViewAnalysis::NeedsResolver).unwrap();
+    assert_eq!(edges, expected.edges);
+    assert_eq!(proofs, expected.proofs);
+    assert_eq!(proofs.len(), 3);
+
+    for sql in [
+        "SELECT x AS y FROM s.tbl ORDER BY y;",
+        "SELECT x FROM s.tbl ORDER BY 1;",
+        "SELECT x FROM s.tbl ORDER BY x, x;",
+        "SELECT x FROM s.tbl ORDER BY x + 1;",
+        "SELECT x FROM s.tbl ORDER BY x USING <;",
+        "SELECT x FROM s.tbl ORDER BY y;",
+        "SELECT x, x FROM s.tbl ORDER BY x;",
+        "SELECT x FROM s.tbl CROSS JOIN s.tbl AS other ORDER BY x;",
+    ] {
+        input.snapshot["definitions"][0]["sql"] = json!(sql);
+        assert!(analyze(&input).is_none(), "{sql}");
+    }
+}
+
+#[test]
+fn compact_projection_reuses_column_ids_and_generates_canonical_ids() {
+    let snapshot = json!({
+        "objects": [{"id":"r1","schema":"s","name":"tbl","kind":"table"},{"id":"r2","schema":"s","name":"v","kind":"view"}],
+        "columns": [{"id":"cα","name":"x","objectId":"r1","position":1},{"id":"cβ","name":"y","objectId":"r2","position":1}],
+        "relationships": [{"id":"custom-id","source":"r2","target":"cα","kind":"selects","provenance":"catalog"}],
+        "definitions": [{"ownerId":"r2","sql":"SELECT x + x AS y FROM s.tbl;"}]
+    });
+    let backing: Rc<str> = Rc::from(snapshot.to_string());
+    let input = CaptureData {
+        snapshot: crate::snapshot::borrowed::decode_catalog(
+            &backing,
+            0..backing.len(),
+            Record::Snapshot,
+        )
+        .unwrap(),
+        deferred: Default::default(),
+        version: 160000,
+        metadata: Vec::new(),
+    };
+    let (edges, proofs) = analyze(&input).unwrap();
+    drop(input);
+    let mut edges = edges.into_nodes();
+    let edge = edges.next().unwrap();
+    assert!(edges.next().is_none());
+    for (field, id) in [("source", "cβ"), ("target", "cα")] {
+        assert_eq!(edge[field].as_str(), Some(id));
+        assert!(
+            matches!(&edge[field], Node::CatalogString(text, ..) if Rc::ptr_eq(text, &backing))
+        );
+    }
+    assert_eq!(edge["id"].as_str(), Some("selects|cβ|cα"));
+    let proofs: Vec<_> = proofs.into_nodes().collect();
+    assert_eq!(proofs.len(), 2);
+    for (proof, id) in proofs.iter().zip(["e0", "e1"]) {
+        assert_eq!(proof["id"].as_str(), Some(id));
+        assert_eq!(proof["relationshipId"].as_str(), Some("selects|r2|cα"));
+    }
+    assert!(matches!(
+        (&proofs[0]["id"], &proofs[1]["relationshipId"]),
+        (Node::CatalogString(a, ..), Node::CatalogString(b, ..)) if Rc::ptr_eq(a, b)
+    ));
 }
 
 #[test]
@@ -46,7 +161,7 @@ fn joined_columns_and_filter_have_distinct_evidence_and_lineage() {
             "definitions":[{"ownerId":"v","sql":"SELECT x.id FROM s.a x JOIN s.b y ON x.id = y.id WHERE y.id > 0;"}]
         }),
     };
-    let (rels, proofs) = analyze(&input).unwrap();
+    let (rels, proofs) = analyze_values(&input);
     assert_eq!(
         rels.iter().map(|r| &r["target"]).collect::<Vec<_>>(),
         [&json!("a_id")]
@@ -63,6 +178,42 @@ fn joined_columns_and_filter_have_distinct_evidence_and_lineage() {
             "selects|v|b_id"
         ]
     );
+}
+
+#[test]
+fn interleaved_columns_preserve_projection_order_and_last_name_match() {
+    let mut input = Capture {
+        deferred: Default::default(),
+        version: 160000,
+        metadata: vec![],
+        snapshot: json!({
+            "objects":[
+                {"id":"a","schema":"s","name":"tbl","kind":"table"},
+                {"id":"v","schema":"s","name":"v","kind":"view"}
+            ],
+            "columns":[
+                {"id":"a1","objectId":"a","name":"x","position":1},
+                {"id":"v1","objectId":"v","name":"x","position":1},
+                {"id":"a2","objectId":"a","name":"y","position":2},
+                {"id":"v2","objectId":"v","name":"y","position":2},
+                {"id":"a3","objectId":"a","name":"x","position":3}
+            ],
+            "relationships":[
+                {"id":"selects|v|a2","source":"v","target":"a2","kind":"selects","provenance":"catalog"},
+                {"id":"selects|v|a3","source":"v","target":"a3","kind":"selects","provenance":"catalog"}
+            ],
+            "definitions":[{"ownerId":"v","sql":"SELECT x, y FROM s.tbl;"}]
+        }),
+    };
+    let interleaved = analyze_values(&input);
+    assert_eq!(interleaved.0[0]["id"], "selects|v1|a3");
+    assert_eq!(interleaved.0[1]["id"], "selects|v2|a2");
+
+    input.snapshot["columns"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by(|a, b| text(a, "objectId").cmp(text(b, "objectId")));
+    assert_eq!(analyze_values(&input), interleaved);
 }
 
 #[test]
@@ -111,7 +262,7 @@ fn repeated_numbered_tables_rebind_through_catalog() {
     let mut parser = ViewParser::default();
     assert_eq!(parser.parse(sql(0)).unwrap().1, None);
     assert_eq!(parser.parse(sql(1)).unwrap().1, Some("tbl_10"));
-    let (rels, proofs) = analyze(&input).unwrap();
+    let (rels, proofs) = analyze_values(&input);
     assert_eq!(rels[0]["id"], "selects|x1|a1");
     assert_eq!(rels[1]["id"], "selects|y1|b1");
     assert_eq!(proofs[0]["start"], 14);
@@ -137,12 +288,41 @@ fn table_like_text_outside_final_table_token_is_not_reused() {
     }
 }
 
+enum ColumnGroup<'a, V> {
+    Contiguous(&'a [V]),
+    Scattered(Vec<&'a V>),
+}
+
+impl<'a, V> ColumnGroup<'a, V> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(columns) => columns.len(),
+            Self::Scattered(columns) => columns.len(),
+        }
+    }
+
+    fn at(&self, index: usize) -> &'a V {
+        match self {
+            Self::Contiguous(columns) => &columns[index],
+            Self::Scattered(columns) => columns[index],
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &'a V> {
+        let (contiguous, scattered): (&[V], &[&V]) = match self {
+            Self::Contiguous(columns) => (columns, &[]),
+            Self::Scattered(columns) => (&[], columns),
+        };
+        contiguous.iter().chain(scattered.iter().copied())
+    }
+}
+
 struct Catalog<'a, V> {
     objects: HashMap<&'a str, &'a V>,
     relations: HashMap<(&'a str, &'a str), &'a str>,
     visible: HashMap<&'a str, &'a str>,
-    columns: HashMap<&'a str, Vec<&'a V>>,
-    named_columns: HashMap<&'a str, HashMap<&'a str, &'a str>>,
+    columns: HashMap<&'a str, ColumnGroup<'a, V>>,
+    named_columns: HashMap<&'a str, HashMap<&'a str, &'a V>>,
     dependencies: HashSet<(&'a str, &'a str)>,
     set_ops: HashSet<&'a str>,
 }
@@ -167,11 +347,30 @@ impl<'a, V: JsonValue> Catalog<'a, V> {
                     .insert((text(obj, "schema"), text(obj, "name")), id);
             }
         }
-        for col in s["columns"].as_array()? {
-            c.columns
-                .entry(text(col, "objectId"))
-                .or_default()
-                .push(col);
+        let mut columns = s["columns"].as_array()?;
+        while let Some((first, rest)) = columns.split_first() {
+            let owner = text(first, "objectId");
+            let end = rest
+                .iter()
+                .position(|column| text(column, "objectId") != owner)
+                .map_or(columns.len(), |index| index + 1);
+            let (run, rest) = columns.split_at(end);
+            match c.columns.entry(owner) {
+                Entry::Vacant(entry) => {
+                    entry.insert(ColumnGroup::Contiguous(run));
+                }
+                Entry::Occupied(mut entry) => {
+                    // Capture sorts by owner, but other inputs can interleave them.
+                    let group = entry.get_mut();
+                    match group {
+                        ColumnGroup::Contiguous(first) => {
+                            *group = ColumnGroup::Scattered(first.iter().chain(run).collect());
+                        }
+                        ColumnGroup::Scattered(columns) => columns.extend(run),
+                    }
+                }
+            }
+            columns = rest;
         }
         for edge in s["relationships"].as_array()? {
             if text(edge, "kind") == "selects" && text(edge, "provenance") == "catalog" {
@@ -240,10 +439,10 @@ struct Line<'a> {
     sql: &'a str,
     offset: usize,
     ascii: bool,
-    snippet: Option<Cow<'a, str>>,
+    snippet: Option<Rc<str>>,
 }
 
-fn snippet(line: &str) -> Cow<'_, str> {
+pub(super) fn snippet(line: &str) -> Cow<'_, str> {
     let line = line.trim();
     let mut space = false;
     for (index, (offset, ch)) in line.char_indices().enumerate() {
@@ -314,11 +513,23 @@ impl<'a> Source<'a> {
         )
     }
 
-    fn snippet(&mut self, loc: Location) -> Option<&str> {
+    fn snippet(&mut self, loc: Location, snippets: &mut HashSet<Rc<str>>) -> Option<Rc<str>> {
         let line = self
             .lines
             .get_mut(usize::try_from(loc.line).ok()?.checked_sub(1)?)?;
-        Some(line.snippet.get_or_insert_with(|| snippet(line.sql)))
+        Some(
+            line.snippet
+                .get_or_insert_with(|| {
+                    let text = snippet(line.sql);
+                    if let Some(shared) = snippets.get(text.as_ref()) {
+                        return shared.clone();
+                    }
+                    let shared: Rc<str> = Rc::from(text.as_ref());
+                    snippets.insert(shared.clone());
+                    shared
+                })
+                .clone(),
+        )
     }
 }
 
@@ -362,7 +573,7 @@ fn bind<'a: 'b, 'b, V: JsonValue>(
     c.named_columns.entry(rel).or_insert_with(|| {
         columns
             .iter()
-            .map(|&col| (text(col, "name"), text(col, "id")))
+            .map(|col| (text(col, "name"), &col["id"]))
             .collect()
     });
     Some(Binding {
@@ -374,14 +585,15 @@ fn bind<'a: 'b, 'b, V: JsonValue>(
 
 struct View<'a, 'b, V> {
     catalog: &'b mut Catalog<'a, V>,
-    owner: &'b str,
+    owner: Rc<str>,
     source: Source<'b>,
     tables: Vec<Binding<'b>>,
-    proofs: &'b mut Vec<Value>,
+    proofs: &'b mut ProjectedRows,
+    snippets: &'b mut HashSet<Rc<str>>,
 }
 
 impl<'a, 'b, V: JsonValue> View<'a, 'b, V> {
-    fn read(&mut self, expr: &Expr, mut origin: impl FnMut(&str)) -> Option<()> {
+    fn read(&mut self, expr: &Expr, mut origin: impl FnMut(&V, &str)) -> Option<()> {
         references(expr, &self.catalog.set_ops, &mut |ids| {
             let col = ids.last()?;
             let mut candidates = self
@@ -397,49 +609,39 @@ impl<'a, 'b, V: JsonValue> View<'a, 'b, V> {
                 })
                 .filter_map(|t| self.catalog.named_columns[t.relation].get(col.value.as_str()));
             let target = *candidates.next()?;
+            let target_id = target.as_str().unwrap_or_default();
             if candidates.next().is_some()
-                || !self.catalog.dependencies.contains(&(self.owner, target))
+                || !self
+                    .catalog
+                    .dependencies
+                    .contains(&(self.owner.as_ref(), target_id))
             {
                 return None;
             }
             let first = ids.first()?.span.start;
             let start = self.source.position(first)?;
             let end = self.source.position(col.span.end)?;
-            let snippet = self.source.snippet(first)?;
+            let snippet = self.source.snippet(first, self.snippets)?;
             let index = self.proofs.len();
-            let mut proof_id =
-                String::with_capacity(2 + index.checked_ilog10().unwrap_or(0) as usize);
-            write!(&mut proof_id, "e{index}").unwrap();
-            self.proofs.push(record([
-                ("id", proof_id.into()),
-                ("ownerId", self.owner.into()),
-                ("relationshipId", select_id(self.owner, target).into()),
-                ("provenance", "parsed".into()),
-                ("snippet", snippet.into()),
-                ("start", start.into()),
-                ("end", end.into()),
-            ]));
-            origin(target);
+            self.proofs.push([
+                None,
+                None,
+                Some(Node::SharedString(self.owner.clone())),
+                Some(Node::String(Cow::Borrowed("parsed"))),
+                Some(Node::SharedString(snippet)),
+                Some(Node::Number(start.into())),
+                Some(Node::Number(end.into())),
+            ]);
+            self.proofs.write_id(
+                0,
+                2 + usize::MAX.ilog10() as usize,
+                format_args!("e{index}"),
+            );
+            self.proofs.write_select_id(1, &self.owner, target_id);
+            origin(target, target_id);
             Some(())
         })
     }
-}
-
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    let mut row = serde_json::Map::new();
-    for (key, value) in fields {
-        row.insert(key.to_owned(), value);
-    }
-    Value::Object(row)
-}
-
-fn select_id(source: &str, target: &str) -> String {
-    let mut id = String::with_capacity("selects||".len() + source.len() + target.len());
-    id.push_str("selects|");
-    id.push_str(source);
-    id.push('|');
-    id.push_str(target);
-    id
 }
 
 #[derive(Default)]
@@ -506,13 +708,14 @@ impl<'a> ViewParser<'a> {
     }
 }
 
-fn view<'a, V: JsonValue>(
+fn view<'a, V: StringNode>(
     c: &mut Catalog<V>,
     owner: &str,
     sql: &'a str,
-    edges: &mut Vec<Value>,
-    proofs: &mut Vec<Value>,
+    edges: &mut ProjectedRows,
+    proofs: &mut ProjectedRows,
     parser: &mut ViewParser<'a>,
+    snippets: &mut HashSet<Rc<str>>,
 ) -> Option<()> {
     // PostgreSQL deparses views to one SELECT. Very large definitions use the
     // existing parser worker, which enforces a hard deadline.
@@ -523,30 +726,69 @@ fn view<'a, V: JsonValue>(
     let [Statement::Query(q)] = ast else {
         return None;
     };
-    if q.with.is_some()
-        || q.order_by.is_some()
-        || q.limit_clause.is_some()
-        || q.fetch.is_some()
-        || !q.locks.is_empty()
-    {
+    if q.with.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || !q.locks.is_empty() {
         return None;
     }
     let SetExpr::Select(select) = q.body.as_ref() else {
         return None;
     };
-    if select.distinct.is_some()
+    // DISTINCT ON can read expressions outside the projection.
+    if matches!(select.distinct, Some(Distinct::On(_)))
         || select.having.is_some()
         || !select.named_window.is_empty()
         || !matches!(&select.group_by, GroupByExpr::Expressions(exprs,mods) if exprs.is_empty()&&mods.is_empty())
     {
         return None;
     }
+    let order = if let Some(order) = &q.order_by {
+        let [from] = select.from.as_slice() else {
+            return None;
+        };
+        let OrderByKind::Expressions(expressions) = &order.kind else {
+            return None;
+        };
+        let [sort] = expressions.as_slice() else {
+            return None;
+        };
+        let Expr::Identifier(name) = &sort.expr else {
+            return None;
+        };
+        if !from.joins.is_empty()
+            || order.interpolate.is_some()
+            || sort.with_fill.is_some()
+            || matches!(sort.options.sort, Some(OrderBySort::Using(_)))
+            || name.quote_style.is_some()
+        {
+            return None;
+        }
+        // PostgreSQL binds a bare sort name to an output before the input.
+        let mut matches = 0;
+        for item in &select.projection {
+            let SelectItem::UnnamedExpr(Expr::Identifier(col)) = item else {
+                return None;
+            };
+            if col.quote_style.is_some()
+                || col.value.len() > 63
+                || col.value.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                return None;
+            }
+            matches += usize::from(col.value == name.value);
+        }
+        if matches != 1 {
+            return None;
+        }
+        Some(&sort.expr)
+    } else {
+        None
+    };
     let mut v = View {
         catalog: c,
-        owner,
+        owner: Rc::from(owner),
         source: Source::new(sql),
         tables: Vec::new(),
         proofs,
+        snippets,
     };
     for from in &select.from {
         // A JOIN condition sees only this join's operands. Comma-separated
@@ -560,7 +802,7 @@ fn view<'a, V: JsonValue>(
             match &join.join_operator {
                 JoinOperator::Join(JoinConstraint::On(on))
                 | JoinOperator::Inner(JoinConstraint::On(on)) => {
-                    v.read(on, |_| {})?;
+                    v.read(on, |_, _| {})?;
                 }
                 JoinOperator::CrossJoin(JoinConstraint::None) => {}
                 _ => return None,
@@ -571,7 +813,7 @@ fn view<'a, V: JsonValue>(
         return None;
     }
     for (i, item) in select.projection.iter().enumerate() {
-        let output = v.catalog.columns[owner][i];
+        let output = v.catalog.columns[owner].at(i);
         if output["position"].as_u64() != Some((i + 1) as u64) {
             return None;
         }
@@ -579,34 +821,124 @@ fn view<'a, V: JsonValue>(
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
             _ => return None,
         };
-        let out = text(output, "id");
-        let first = edges.len();
-        v.read(expr, |target| {
-            if !edges[first..].iter().any(|e| text(e, "target") == target) {
-                edges.push(record([
-                    ("id", select_id(out, target).into()),
-                    ("kind", "selects".into()),
-                    ("source", out.into()),
-                    ("target", target.into()),
-                    ("provenance", "parsed".into()),
-                ]));
+        let out = &output["id"];
+        let first = edges.fields.len();
+        v.read(expr, |target, target_id| {
+            if !edges.fields[first..]
+                .chunks_exact(Record::Relationship.fields().len())
+                .any(|edge| edge[2].as_ref().unwrap().as_str() == Some(target_id))
+            {
+                edges.push([
+                    None,
+                    Some(out.own_string()),
+                    Some(target.own_string()),
+                    Some(Node::String(Cow::Borrowed("selects"))),
+                    Some(Node::String(Cow::Borrowed("parsed"))),
+                    None,
+                    None,
+                ]);
+                edges.write_select_id(0, out.as_str().unwrap_or_default(), target_id);
             }
         })?;
     }
     if let Some(predicate) = &select.selection {
-        v.read(predicate, |_| {})?;
+        v.read(predicate, |_, _| {})?;
+    }
+    if let Some(sort) = order {
+        v.read(sort, |_, _| {})?;
     }
     Some(())
 }
 
-pub(crate) fn analyze(input: &CaptureData<impl JsonValue>) -> Option<(Vec<Value>, Vec<Value>)> {
+pub(crate) struct ProjectedRows {
+    record: Record,
+    fields: Vec<Option<Node<'static>>>,
+    ids: String,
+    id_slots: Vec<(usize, u32, u32)>,
+}
+
+impl ProjectedRows {
+    fn new(record: Record) -> Self {
+        Self {
+            record,
+            fields: Vec::new(),
+            ids: String::new(),
+            id_slots: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.fields.len() / self.record.fields().len()
+    }
+
+    fn push<const N: usize>(&mut self, fields: [Option<Node<'static>>; N]) {
+        debug_assert_eq!(N, self.record.fields().len());
+        self.fields.extend(fields);
+    }
+
+    fn write_select_id(&mut self, field: usize, source: &str, target: &str) {
+        self.write_id(
+            field,
+            "selects||".len() + source.len() + target.len(),
+            format_args!("selects|{source}|{target}"),
+        );
+    }
+
+    fn write_id(&mut self, field: usize, max_bytes: usize, id: fmt::Arguments<'_>) {
+        const SLAB_BYTES: usize = 64 * 1024;
+        let slot = self.fields.len() - self.record.fields().len() + field;
+        if max_bytes > SLAB_BYTES {
+            self.fields[slot] = Some(Node::String(Cow::Owned(id.to_string())));
+            return;
+        }
+        if self.ids.len() + max_bytes > SLAB_BYTES {
+            self.freeze_ids();
+        }
+        let start = self.ids.len();
+        fmt::write(&mut self.ids, id).unwrap();
+        debug_assert!(self.ids.len() <= start + max_bytes);
+        self.id_slots
+            .push((slot, start as u32, self.ids.len() as u32));
+    }
+
+    fn freeze_ids(&mut self) {
+        if self.id_slots.is_empty() {
+            return;
+        }
+        let ids: Rc<str> = Rc::from(self.ids.as_str());
+        for (slot, start, end) in self.id_slots.drain(..) {
+            self.fields[slot] = Some(Node::CatalogString(ids.clone(), start, end));
+        }
+        self.ids.clear();
+    }
+
+    pub(crate) fn into_nodes(mut self) -> impl Iterator<Item = Node<'static>> {
+        self.freeze_ids();
+        shared_objects(self.record, self.fields)
+    }
+
+    pub(crate) fn into_values(mut self) -> impl Iterator<Item = Value> {
+        self.freeze_ids();
+        let width = self.record.fields().len();
+        let count = self.len();
+        let record = self.record;
+        let mut fields = self.fields.into_iter();
+        (0..count).map(move |_| Node::object_value(record, fields.by_ref().take(width)))
+    }
+}
+
+pub(crate) type Records = (ProjectedRows, ProjectedRows);
+
+pub(crate) fn analyze(input: &CaptureData<impl StringNode>) -> Option<Records> {
     let definitions = input.snapshot["definitions"].as_array()?;
-    let (mut edges, mut proofs) = (Vec::new(), Vec::new());
+    let mut edges = ProjectedRows::new(Record::Relationship);
+    let mut proofs = ProjectedRows::new(Record::Evidence);
     if definitions.is_empty() {
         return Some((edges, proofs));
     }
     let mut catalog = Catalog::new(input)?;
     let mut parser = ViewParser::default();
+    let mut snippets = HashSet::new();
     for def in definitions {
         let owner = text(def, "ownerId");
         let sql = text(def, "sql");
@@ -618,6 +950,7 @@ pub(crate) fn analyze(input: &CaptureData<impl JsonValue>) -> Option<(Vec<Value>
                 &mut edges,
                 &mut proofs,
                 &mut parser,
+                &mut snippets,
             )?,
             "function" | "procedure" | "index" | "policy" | "trigger" => {}
             _ => return None,
