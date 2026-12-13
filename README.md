@@ -28,6 +28,8 @@ postgres-viz demo
 
 The demo needs no database. In **Object explorer**, search for `billing.invoices.total`, select **total**, then follow **Referenced by** two hops to see the invoice-total function and reporting view.
 
+To keep tracing a dependency, select a path in **Object explorer** or **Visual neighborhood**. Each hop shows its evidence and an **Explore** button. For example, search for `reporting.receivables.outstanding`, select **outstanding**, choose **Depends on** and **2 hops**, then select the path to `billing.invoices.id`. Use **Explore reporting.open_invoices.amount** to continue from the intermediate column, or **Explore billing.invoices.id** to start from the invoice ID.
+
 <details>
 <summary>Homebrew and Scoop</summary>
 
@@ -58,6 +60,64 @@ Use `find --file FILE TERM` to look up selectors for `refs --column` or `refs --
 Snapshots contain schema names and captured SQL. Use `postgres-viz export-structure database.pgviz.json --out shared.pgviz.json` to share the graph without SQL or evidence.
 
 Try a saved snapshot from [Commerce](examples/commerce/commerce.pgviz.json), [Simple ledger](examples/simple/simple.pgviz.json), or [Ledger routines](examples/routines/routines.pgviz.json). Editor setup is available for [VS Code](editors/vscode), [Zed](editors/zed/README.md), and [Vim](editors/vim/README.md).
+
+### Review the impact of a change
+
+Use `impact` to follow all reachable recorded links in a saved snapshot before changing a table or renaming a column.
+
+```sh
+postgres-viz impact --file examples/commerce/commerce.pgviz.json --object billing.invoices
+postgres-viz impact --file examples/commerce/commerce.pgviz.json --column sales.orders.tenant_id --json
+```
+
+The table check starts from the object, its columns and its direct child objects, including indexes and constraints. The column check starts from that column alone. In Commerce, the third hop from `sales.orders.tenant_id` reaches `reporting.receivables.tenant_id` through the invoices table and the open-invoices view.
+
+Incoming links show what depends on the selection. Use `--direction outgoing` to follow dependencies upstream. Each recorded link appears once, with its distance from the starting set. Use `--depth N` to limit the traversal to a positive number of hops. Use `refs` for one- or two-hop paths with SQL evidence.
+
+For scripts, `--json` returns the starting endpoints in `scope`, the recorded relationships in `links`, and a `truncated` flag indicating whether the depth limit left links unexplored. The report omits SQL definitions and snippets but includes schema names and unresolved identifiers.
+
+An empty result means no recorded links in that direction. For a computed view column, inspect its owning view separately for calls that the analyzer could only establish at view level. Diagnostics cover the entire snapshot. If an unresolved reference has possible targets, the report lists them separately and marks candidates in the starting set with `[in scope]` (`inScope` in JSON). Traversal follows confirmed links only. Structure exports omit diagnostics, so empty counts in a shared file cannot establish complete analysis.
+
+In VS Code, select a qualified column name and run **postgres-viz: Check Column Impact**. Confirm the name and choose a local snapshot to open the incoming report.
+
+### Explain a specific dependency
+
+```sh
+postgres-viz impact --file examples/commerce/commerce.pgviz.json \
+  --column billing.invoices.id --to-column reporting.receivables.outstanding
+postgres-viz impact --file examples/commerce/commerce.pgviz.json \
+  --object 'billing.invoice_total(bigint, bigint)' --to-object reporting.open_invoices
+```
+
+Use `--to-column` or `--to-object` for one shortest path to an exact destination. The first example follows two recorded selections through `reporting.open_invoices.amount`. For an upstream search, swap the endpoints and add `--direction outgoing`. The links appear in traversal order and retain the recorded source, target and provenance. A foreign key shows a dependency and does not establish that a value was copied.
+
+In JSON, `destination` identifies the requested endpoint. If `found` is true and `links` is empty, the destination was already in the starting scope. If `found` is false, check `truncated` before concluding that there is no recorded path. A depth limit can leave part of the graph unexplored.
+
+For a broader review before retiring a routine, use an incoming object check.
+
+```sh
+postgres-viz impact --file examples/commerce/commerce.pgviz.json \
+  --object 'billing.invoice_total(bigint, bigint)' --object-scope
+```
+
+The routine has a recorded caller, `reporting.open_invoices`. Its consumers reference individual columns. `--object-scope` also explores the columns of reached views and materialized views at the same depth, surfacing `reporting.receivables` at hop two. This is a conservative review of possible impact. It cannot establish which column uses the routine. JSON lists the extra starting points in `scopeExpansions`, separately from recorded `links`. Scope expansion cannot be combined with a path destination.
+
+### Compare two saved snapshots
+
+```sh
+postgres-viz diff before.pgviz.json after.pgviz.json
+postgres-viz diff before.pgviz.json after.pgviz.json --definitions --json --check
+```
+
+Use the same schema filters for both captures. The comparison matches objects by their names, kinds and parents, including routine signatures. It compares columns and recorded relationships across databases even when local IDs, timestamps or array order change. A rename appears as a removal and an addition.
+
+By default the comparison covers structure. Add `--definitions` to check captured SQL text for changes, including formatting and constraint definitions such as composite primary key order. The generic `FOREIGN KEY` label doesn't count as a definition. Reports name the affected owners and omit SQL bodies, snippets and diagnostic text. Names and types are still visible. A snapshot can only show what was captured. For example, an expression change that preserves the same dependencies is invisible if the expression was never saved.
+
+JSON output separates `changes` from `coverage`. A column type or position change appears as a removal and an addition. A `null` warning or unresolved count means the file lacks enough information to tell whether diagnostics were stripped. With `--definitions`, `unavailableDefinitions` counts owners present on both sides whose SQL is available on only one side.
+
+For CI, `--check` exits with status 2 when the comparison finds changes, 0 when it finds none, and 1 on error. Without `--check`, a successful comparison exits with status 0 either way. Coverage differences alone do not trigger status 2.
+
+Use `postgres-viz diff before.pgviz.json after.pgviz.json --require-definitions --check` when CI must compare SQL. This implies `--definitions` and exits 1 if no shared definitions can be compared, a shared owner has SQL on only one side, or a compared definition is blank. Shared views, materialized views, routines, indexes and policies also fail this check if both files omit their SQL. Other objects such as tables and triggers may legitimately have no captured SQL. New and removed objects are structural changes.
 
 ## About this project
 

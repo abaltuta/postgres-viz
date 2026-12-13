@@ -1,0 +1,570 @@
+use super::{field, number, read, rows, selectors::quote};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{self, Write};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct ObjectName<'a> {
+    schema: &'a str,
+    kind: &'a str,
+    name: &'a str,
+}
+
+impl<'a> ObjectName<'a> {
+    fn new(row: &'a Value) -> Self {
+        Self {
+            schema: field(row, "schema"),
+            kind: field(row, "kind"),
+            name: field(row, "name"),
+        }
+    }
+}
+
+impl fmt::Display for ObjectName<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "{} {}.{}",
+            self.kind,
+            quote(self.schema),
+            quote(self.name)
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Object<'a> {
+    #[serde(flatten)]
+    name: ObjectName<'a>,
+    parent: Option<ObjectName<'a>>,
+}
+
+impl fmt::Display for Object<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}", self.name)?;
+        if let Some(parent) = self.parent {
+            write!(out, " on {parent}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct ColumnName<'a> {
+    owner: Object<'a>,
+    name: &'a str,
+}
+
+impl fmt::Display for ColumnName<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}.{}", self.owner, quote(self.name))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Column<'a> {
+    #[serde(flatten)]
+    name: ColumnName<'a>,
+    data_type: &'a str,
+    position: i64,
+}
+
+impl fmt::Display for Column<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "{} {} (position {})",
+            self.name,
+            quote(self.data_type),
+            self.position
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(untagged)]
+enum Endpoint<'a> {
+    Object(Object<'a>),
+    Column(ColumnName<'a>),
+}
+
+impl fmt::Display for Endpoint<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Object(object) => object.fmt(out),
+            Self::Column(column) => column.fmt(out),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Relationship<'a> {
+    source: Endpoint<'a>,
+    target: Endpoint<'a>,
+    kind: &'a str,
+    provenance: &'a str,
+    constraint: Option<Object<'a>>,
+    position: Option<i64>,
+}
+
+impl fmt::Display for Relationship<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "{} {} -> {} ({})",
+            self.kind, self.source, self.target, self.provenance
+        )?;
+        if let Some(constraint) = self.constraint {
+            write!(out, " via {constraint}")?;
+        }
+        if let Some(position) = self.position {
+            write!(out, " (position {position})")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Coverage {
+    definitions: usize,
+    warnings: Option<usize>,
+    unresolved: Option<usize>,
+}
+
+impl Coverage {
+    fn new(snapshot: &Value, definitions: usize) -> Self {
+        let warnings = rows(&snapshot["diagnostics"], "warnings").len();
+        let unresolved = rows(&snapshot["diagnostics"], "unresolved").len();
+        // Version 1 has no marker to distinguish an empty capture from an export
+        // with the private records stripped.
+        let recorded = definitions > 0
+            || warnings > 0
+            || unresolved > 0
+            || !rows(snapshot, "evidence").is_empty()
+            || rows(snapshot, "objects")
+                .iter()
+                .any(|row| row.get("detail").is_some());
+        Self {
+            definitions,
+            warnings: recorded.then_some(warnings),
+            unresolved: recorded.then_some(unresolved),
+        }
+    }
+}
+
+impl fmt::Display for Coverage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = |n: Option<usize>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+        write!(
+            out,
+            "{} definitions, {} warnings, {} unresolved references",
+            self.definitions,
+            count(self.warnings),
+            count(self.unresolved)
+        )
+    }
+}
+
+struct Graph<'a> {
+    objects: BTreeSet<Object<'a>>,
+    columns: BTreeMap<ColumnName<'a>, Column<'a>>,
+    relationships: Vec<Relationship<'a>>,
+    definitions: BTreeMap<Object<'a>, &'a str>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(snapshot: &'a Value, side: &str) -> Result<Self, String> {
+        let objects = rows(snapshot, "objects");
+        let names: HashMap<_, _> = objects
+            .iter()
+            .map(|row| (field(row, "id"), ObjectName::new(row)))
+            .collect();
+        let objects_by_id: HashMap<_, _> = objects
+            .iter()
+            .map(|row| {
+                let id = field(row, "id");
+                let parent = row["parentId"].as_str().map(|id| names[id]);
+                (
+                    id,
+                    Object {
+                        name: names[id],
+                        parent,
+                    },
+                )
+            })
+            .collect();
+        let objects: BTreeSet<_> = objects_by_id.values().copied().collect();
+        if objects.len() != objects_by_id.len() {
+            return Err(format!("{side} snapshot has ambiguous object identities"));
+        }
+
+        let mut endpoints: HashMap<_, _> = objects_by_id
+            .iter()
+            .map(|(&id, &object)| (id, Endpoint::Object(object)))
+            .collect();
+        let mut columns = BTreeMap::new();
+        for row in rows(snapshot, "columns") {
+            let name = ColumnName {
+                owner: objects_by_id[field(row, "objectId")],
+                name: field(row, "name"),
+            };
+            endpoints.insert(field(row, "id"), Endpoint::Column(name));
+            let column = Column {
+                name,
+                data_type: field(row, "type"),
+                position: number(&row["position"]).unwrap(),
+            };
+            if columns.insert(name, column).is_some() {
+                return Err(format!("{side} snapshot has ambiguous column identities"));
+            }
+        }
+
+        let mut relationships = Vec::new();
+        for row in rows(snapshot, "relationships") {
+            let constraint = match row["constraintId"].as_str() {
+                Some(id) => Some(*objects_by_id.get(id).ok_or_else(|| {
+                    format!("{side} snapshot has an unknown relationship constraint")
+                })?),
+                None => None,
+            };
+            relationships.push(Relationship {
+                source: endpoints[field(row, "source")],
+                target: endpoints[field(row, "target")],
+                kind: field(row, "kind"),
+                provenance: field(row, "provenance"),
+                constraint,
+                position: number(&row["position"]),
+            });
+        }
+
+        let mut definitions: BTreeMap<_, _> = rows(snapshot, "definitions")
+            .iter()
+            .map(|row| (objects_by_id[field(row, "ownerId")], field(row, "sql")))
+            .collect();
+        // The catalog stores pg_get_constraintdef in detail instead of sql.
+        for row in rows(snapshot, "objects") {
+            let detail = field(row, "detail");
+            if field(row, "kind") == "constraint" && !matches!(detail, "" | "FOREIGN KEY") {
+                definitions
+                    .entry(objects_by_id[field(row, "id")])
+                    .or_insert(detail);
+            }
+        }
+        Ok(Self {
+            objects,
+            columns,
+            relationships,
+            definitions,
+        })
+    }
+}
+
+fn schema_filter<'a>(snapshot: &'a Value, key: &str) -> Option<BTreeSet<&'a str>> {
+    snapshot["schemas"][key]
+        .as_array()
+        .map(|values| values.iter().map(|v| v.as_str().unwrap()).collect())
+}
+
+fn structural_changes<T: Ord>(
+    before: impl IntoIterator<Item = T>,
+    after: impl IntoIterator<Item = T>,
+    mut add: impl FnMut(&str, &T),
+) {
+    let mut counts = BTreeMap::<T, isize>::new();
+    for row in before {
+        *counts.entry(row).or_default() -= 1;
+    }
+    for row in after {
+        *counts.entry(row).or_default() += 1;
+    }
+    for (row, delta) in counts {
+        let action = if delta < 0 { "removed" } else { "added" };
+        for _ in 0..delta.unsigned_abs() {
+            add(action, &row);
+        }
+    }
+}
+
+pub fn diff(
+    before: &[u8],
+    after: &[u8],
+    definitions: bool,
+    require_definitions: bool,
+    json_output: bool,
+) -> Result<(String, bool), String> {
+    let definitions = definitions || require_definitions;
+    let load = |bytes, side| read(bytes).map_err(|_| format!("invalid {side} snapshot"));
+    let before = load(before, "before")?;
+    let after = load(after, "after")?;
+    if ["include", "exclude"]
+        .iter()
+        .any(|key| schema_filter(&before, key) != schema_filter(&after, key))
+    {
+        return Err("snapshots use different schema filters".into());
+    }
+
+    let before_graph = Graph::new(&before, "before")?;
+    let after_graph = Graph::new(&after, "after")?;
+    let before_coverage = Coverage::new(&before, before_graph.definitions.len());
+    let after_coverage = Coverage::new(&after, after_graph.definitions.len());
+    let (before, after) = (before_graph, after_graph);
+
+    let mut report = Report {
+        json_output,
+        json: Vec::new(),
+        text: String::new(),
+    };
+    structural_changes(
+        before.objects.iter().copied(),
+        after.objects.iter().copied(),
+        |action, row| {
+            report.push(action, "object", "object", row);
+        },
+    );
+    structural_changes(
+        before.columns.into_values(),
+        after.columns.into_values(),
+        |action, row| {
+            report.push(action, "column", "column", row);
+        },
+    );
+    structural_changes(before.relationships, after.relationships, |action, row| {
+        report.push(action, "relationship", "relationship", row);
+    });
+
+    let mut compared = 0;
+    let mut unavailable = 0;
+    let mut missing = 0;
+    if definitions {
+        for owner in before.objects.intersection(&after.objects) {
+            match (before.definitions.get(owner), after.definitions.get(owner)) {
+                (Some(a), Some(b)) => {
+                    if require_definitions && (a.trim().is_empty() || b.trim().is_empty()) {
+                        return Err("cannot compare an empty definition".into());
+                    }
+                    compared += 1;
+                    if a != b {
+                        report.push("changed", "definition", "owner", owner);
+                    }
+                }
+                (None, None) => {
+                    if matches!(
+                        owner.name.kind,
+                        "view" | "matview" | "function" | "procedure" | "index" | "policy"
+                    ) {
+                        missing += 1;
+                    }
+                }
+                _ => unavailable += 1,
+            }
+        }
+    }
+
+    if require_definitions {
+        if unavailable > 0 {
+            return Err(format!(
+                "cannot compare definitions: {unavailable} shared owners have SQL on only one side"
+            ));
+        }
+        if compared == 0 {
+            return Err("no comparable definitions for shared objects".into());
+        }
+        if missing > 0 {
+            return Err(format!(
+                "definitions missing on both sides for {missing} shared objects"
+            ));
+        }
+    }
+
+    if json_output {
+        let changed = !report.json.is_empty();
+        let mut output = json!({
+            "coverage": {
+                "before": before_coverage,
+                "after": after_coverage,
+                "comparedDefinitions": definitions.then_some(compared),
+                "unavailableDefinitions": definitions.then_some(unavailable),
+            },
+        });
+        output["changes"] = Value::Array(report.json);
+        Ok((format!("{output}\n"), changed))
+    } else {
+        let changed = !report.text.is_empty();
+        if !changed {
+            report.text.push_str("No changes.\n");
+        }
+        writeln!(report.text, "Before: {before_coverage}").unwrap();
+        writeln!(report.text, "After: {after_coverage}").unwrap();
+        if definitions {
+            writeln!(
+                report.text,
+                "Definitions compared: {compared}. Available on only one side: {unavailable}."
+            )
+            .unwrap();
+        }
+        Ok((report.text, changed))
+    }
+}
+
+struct Report {
+    json_output: bool,
+    json: Vec<Value>,
+    text: String,
+}
+
+impl Report {
+    fn push(&mut self, action: &str, kind: &str, key: &str, value: impl Serialize + fmt::Display) {
+        if self.json_output {
+            let mut change = json!({"action": action, "kind": kind});
+            change[key] = json!(value);
+            self.json.push(change);
+        } else {
+            writeln!(self.text, "{action} {kind}: {value}").unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn snapshot() -> Value {
+        json!({
+            "format": "postgres-viz", "version": 1,
+            "database": "before", "capturedAt": "2026-01-01T00:00:00Z",
+            "schemas": {"include": ["a", "b"], "exclude": []},
+            "objects": [
+                {"id": "t1", "kind": "table", "schema": "a", "name": "b.c"},
+                {"id": "t2", "kind": "table", "schema": "a.b", "name": "c"},
+                {"id": "p1", "kind": "policy", "schema": "a", "name": "p", "parentId": "t1"},
+                {"id": "p2", "kind": "policy", "schema": "a", "name": "p", "parentId": "t2"},
+                {"id": "f1", "kind": "function", "schema": "a", "name": "f(int)"},
+                {"id": "f2", "kind": "function", "schema": "a", "name": "f(text)"}
+            ],
+            "columns": [
+                {"id": "c1", "objectId": "t1", "name": "x", "type": "int", "position": 1}
+            ],
+            "relationships": [
+                {"id": "r1", "source": "f1", "target": "c1", "kind": "reads", "provenance": "parsed"},
+                {"id": "r2", "source": "f1", "target": "c1", "kind": "reads", "provenance": "parsed"}
+            ],
+            "definitions": [], "evidence": [], "diagnostics": {"warnings": [], "unresolved": []}
+        })
+    }
+
+    fn compare(before: &Value, after: &Value, definitions: bool) -> (Value, bool) {
+        let (output, changed) = diff(
+            before.to_string().as_bytes(),
+            after.to_string().as_bytes(),
+            definitions,
+            false,
+            true,
+        )
+        .unwrap();
+        (serde_json::from_str(&output).unwrap(), changed)
+    }
+
+    #[test]
+    fn matches_names_across_order_ids_and_filter_order() {
+        let before = snapshot();
+        let mut after = before.clone();
+        after["database"] = json!("after");
+        after["schemas"]["include"] = json!(["b", "a", "b"]);
+        for collection in ["objects", "columns", "relationships"] {
+            let rows = after[collection].as_array_mut().unwrap();
+            rows.reverse();
+            for row in rows {
+                for key in ["id", "objectId", "parentId", "source", "target"] {
+                    if let Some(id) = row[key].as_str() {
+                        row[key] = json!(format!("new-{id}"));
+                    }
+                }
+            }
+        }
+        let (report, changed) = compare(&before, &after, false);
+        assert!(!changed);
+        assert_eq!(report["changes"], json!([]));
+    }
+
+    #[test]
+    fn reports_one_removed_repeated_relationship_and_old_and_new_column() {
+        let before = snapshot();
+        let mut after = before.clone();
+        after["relationships"].as_array_mut().unwrap().pop();
+        after["columns"][0]["type"] = json!("text");
+        after["columns"][0]["position"] = json!(2);
+        let (report, changed) = compare(&before, &after, false);
+        assert!(changed);
+        let changes = report["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 3);
+        assert!(changes.iter().any(|change| {
+            change["action"] == "removed"
+                && change["column"]["dataType"] == "int"
+                && change["column"]["position"] == 1
+        }));
+        assert!(changes.iter().any(|change| {
+            change["action"] == "added"
+                && change["column"]["dataType"] == "text"
+                && change["column"]["position"] == 2
+        }));
+        assert!(changes.iter().any(|change| {
+            change["action"] == "removed" && change["relationship"]["kind"] == "reads"
+        }));
+    }
+
+    #[test]
+    fn compares_only_available_definitions_and_reports_counts_without_text() {
+        let mut before = snapshot();
+        before["definitions"] = json!([{"ownerId": "f1", "sql": "before-private"}]);
+        let mut after = snapshot();
+        after["diagnostics"]["warnings"] = json!(["warning-private"]);
+        let (report, changed) = compare(&before, &after, true);
+        assert!(!changed);
+        assert_eq!(report["coverage"]["unavailableDefinitions"], 1);
+        assert_eq!(report["coverage"]["after"]["warnings"], 1);
+        assert!(!report.to_string().contains("-private"));
+
+        after["definitions"] = json!([{"ownerId": "f1", "sql": "after-private"}]);
+        assert!(!compare(&before, &after, false).1);
+        let (report, changed) = compare(&before, &after, true);
+        assert!(changed);
+        assert_eq!(report["changes"][0]["kind"], "definition");
+        assert_eq!(report["changes"][0]["owner"]["name"], "f(int)");
+        assert_eq!(report["coverage"]["comparedDefinitions"], 1);
+        assert!(!report.to_string().contains("-private"));
+    }
+
+    #[test]
+    fn compares_constraint_order_without_exposing_constraint_text() {
+        let mut before = snapshot();
+        before["objects"][2]["kind"] = json!("constraint");
+        before["objects"][2]["detail"] = json!("PRIMARY KEY (company, id)");
+        let mut after = before.clone();
+        after["objects"][2]["detail"] = json!("PRIMARY KEY (id, company)");
+        assert!(!compare(&before, &after, false).1);
+        let (report, changed) = compare(&before, &after, true);
+        assert!(changed);
+        assert_eq!(report["changes"][0]["owner"]["name"], "p");
+        assert!(!report.to_string().contains("PRIMARY KEY"));
+    }
+
+    #[test]
+    fn validation_errors_omit_raw_snapshot_data() {
+        let mut invalid = snapshot();
+        invalid["objects"][0]["id"] = json!("invalid-private");
+        invalid["objects"][0]["kind"] = json!("unsupported");
+        let error = diff(
+            invalid.to_string().as_bytes(),
+            snapshot().to_string().as_bytes(),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("before"));
+        assert!(!error.contains("invalid-private"));
+    }
+}

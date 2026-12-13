@@ -98,6 +98,151 @@ try {
   );
   const simple = join(cwd, "simple.pgviz.json");
   await copyFile(new URL("../examples/simple/simple.pgviz.json", import.meta.url), simple);
+  const impact = (snapshot, ...args) => {
+    const result = run("impact", "--file", snapshot, ...args, "--json");
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const table = impact(simple, "--object", "ledger.invoices");
+  assert.equal(table.direction, "incoming");
+  assert.equal(table.truncated, false);
+  assert.deepEqual(
+    table.links.map(({ distance, kind, targetName }) => [distance, kind, targetName]),
+    [
+      [1, "constrains", "ledger.invoices.id"],
+      [1, "reads", "ledger.invoices.id"],
+      [1, "reads", "ledger.invoices.total"],
+      [2, "calls", "ledger.invoice_total(bigint)"],
+    ],
+  );
+  const outgoing = ["--direction", "outgoing"];
+  const amount = impact(simple, "--column", "ledger.invoice_summary.amount", ...outgoing);
+  assert.deepEqual(amount.links, []);
+  assert.equal(amount.ownerName, "ledger.invoice_summary");
+  const owner = impact(simple, "--object", amount.ownerSelector, ...outgoing);
+  assert.deepEqual(owner.links.map((link) => link.kind), ["calls", "reads", "reads"]);
+  const commerce = fileURLToPath(new URL("../examples/commerce/commerce.pgviz.json", import.meta.url));
+  const invoices = impact(commerce, "--object", "billing.invoices", ...outgoing);
+  assert.ok(
+    invoices.links.some(
+      (link) =>
+        link.distance === 1 &&
+        link.kind === "fk" &&
+        link.sourceName === "billing.invoices.tenant_id" &&
+        link.targetName === "sales.orders.tenant_id" &&
+        link.position === 1,
+    ),
+  );
+  assert.ok(
+    invoices.links.some(
+      (link) =>
+        link.distance === 1 &&
+        link.sourceName === "billing.invoice_open_amount" &&
+        link.targetName === "billing.invoices.total",
+    ),
+  );
+  const tenant = ["--column", "sales.orders.tenant_id"];
+  const full = impact(commerce, ...tenant);
+  assert.ok(
+    full.links.some(
+      (link) =>
+        link.distance === 3 &&
+        link.sourceName === "reporting.receivables.tenant_id" &&
+        link.targetName === "reporting.open_invoices.tenant_id",
+    ),
+  );
+  const limited = impact(commerce, ...tenant, "--depth", "2");
+  assert.equal(limited.truncated, true);
+  assert.deepEqual(limited.links, full.links.filter((link) => link.distance <= 2));
+  const destination = ["--to-column", "reporting.receivables.outstanding"];
+  const path = impact(commerce, ...tenant, ...destination);
+  assert.equal(path.found, true);
+  assert.equal(path.destination.name, destination[1]);
+  assert.deepEqual(path.links.map((link) => link.sourceName), [
+    "billing.invoices.tenant_id",
+    "reporting.open_invoices.amount",
+    destination[1],
+  ]);
+  const short = impact(commerce, ...tenant, ...destination, "--depth", "2");
+  assert.equal(short.found, false);
+  assert.equal(short.truncated, true);
+  assert.deepEqual(short.links, []);
+  const reportPath = impact(commerce, "--column", "billing.invoices.id", ...destination);
+  assert.deepEqual(reportPath.links.map((link) => link.distance), [1, 2]);
+  assert.deepEqual(reportPath.links.map((link) => link.sourceName), [
+    "reporting.open_invoices.amount", destination[1],
+  ]);
+  assert.ok(reportPath.links.every((link) => link.provenance === "parsed"));
+  const routine = ["--object", "billing.invoice_total(bigint, bigint)"];
+  const caller = impact(commerce, ...routine, "--to-object", "reporting.open_invoices");
+  assert.equal(caller.found, true);
+  assert.deepEqual(caller.links.map((link) => link.kind), ["calls"]);
+  const exact = impact(commerce, ...routine, ...destination);
+  assert.equal(exact.found, false);
+  assert.equal(exact.truncated, false);
+  const wider = impact(commerce, ...routine, "--object-scope");
+  assert.equal(wider.scopeExpansions[0].objectName, "reporting.open_invoices");
+  assert.ok(wider.links.some((l) => l.sourceName === "reporting.receivables" && l.distance === 2));
+  assert.equal(impact(commerce, ...routine, "--object-scope", "--depth", "1").truncated, true);
+  for (const flags of [
+    [...tenant, "--object-scope"],
+    [...routine, "--object-scope", ...outgoing],
+    [...routine, "--object-scope", ...destination],
+    [...tenant, ...destination, "--to-object", "reporting.receivables"],
+    [...tenant, ...destination, ...destination],
+    [...tenant, "--to-column="],
+    [...tenant, "--to-object", "reporting.missing"],
+  ]) {
+    assert.equal(run("impact", "--file", commerce, ...flags).status, 1);
+  }
+  const routines = fileURLToPath(new URL("../examples/routines/routines.pgviz.json", import.meta.url));
+  const note = ["--column", "ledger.accounts.note"];
+  const empty = impact(routines, ...note);
+  assert.deepEqual(empty.links, []);
+  assert.equal(empty.diagnostics.warningCount, 1);
+  assert.equal(empty.diagnostics.unresolvedCount, 1);
+  assert.equal(empty.diagnostics.unresolved[0].identifier, "EXECUTE");
+  assert.match(empty.diagnostics.unresolved[0].ownerName, /ledger\.post_deltas/);
+  const text = run("impact", "--file", routines, ...note);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /EXECUTE/);
+  assert.match(text.stdout, /1 warning, 1 unresolved SQL reference\./);
+  assert.ok(text.stdout.includes(`--object '${empty.ownerSelector}' --direction incoming`));
+  assert.doesNotMatch(text.stdout, /INSERT INTO/);
+  const regression = fileURLToPath(
+    new URL("./fixtures/regression/expected.pgviz.json", import.meta.url),
+  );
+  const overload = ["--object", "public.child_sum(integer)"];
+  const ambiguous = impact(regression, ...overload);
+  assert.deepEqual(ambiguous.links, []);
+  const calls = ambiguous.diagnostics.unresolved.filter((entry) => entry.identifier === "child_sum");
+  const fixture = JSON.parse(await readFile(regression, "utf8"));
+  const overloads = fixture.objects.filter((object) => object.name.startsWith("child_sum("));
+  assert.equal(overloads.length, 2);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.deepEqual(
+      call.candidates,
+      overloads.map(({ id, name }) => ({
+        id,
+        name: "public." + name,
+        inScope: name === "child_sum(integer)",
+      })),
+    );
+  }
+  const uncertain = run("impact", "--file", regression, ...overload);
+  assert.match(uncertain.stdout, /Possible target: public\.child_sum\(integer\) \[in scope\]/);
+  assert.doesNotMatch(uncertain.stdout, /child_sum\(\.\.\.\)/);
+  for (const args of [
+    [],
+    [...note, "--object", "ledger.accounts"],
+    [...note, "--depth", "0"],
+    [...note, "--direction", "sideways"],
+  ]) {
+    const invalid = run("impact", "--file", routines, ...args);
+    assert.equal(invalid.status, 1);
+    assert.equal(invalid.stdout, "");
+  }
   const find = (...args) => run("find", "--file", simple, ...args);
   const found = find("ICE_TOTAL");
   assert.equal(found.status, 0, found.stderr);
@@ -154,9 +299,17 @@ try {
   const privateFile = join(cwd, "private.pgviz.json");
   const sharedFile = join(cwd, "structure.pgviz.json");
   await writeFile(privateFile, original);
+  const privateImpact = impact(privateFile, "--object", "ledger.invoices");
+  assert.equal(privateImpact.diagnostics.warningCount, 1);
+  assert(!("detail" in privateImpact.object));
+  assert.deepEqual(privateImpact.links, table.links);
   const structure = run("export-structure", privateFile, "--out", sharedFile);
   assert.equal(structure.status, 0, structure.stderr);
   const shared = await readFile(sharedFile, "utf8");
+  const sharedImpact = impact(sharedFile, "--object", "ledger.invoices");
+  assert.deepEqual(sharedImpact.links, table.links);
+  assert.ok(sharedImpact.diagnostics.notice);
+  assert(!JSON.stringify(sharedImpact).includes(marker));
   const sharedFind = run("find", "--file", sharedFile, "invoice");
   assert.equal(sharedFind.status, 0, sharedFind.stderr);
   assert.equal(sharedFind.stdout, find("invoice").stdout);
@@ -179,6 +332,92 @@ try {
   assert.deepEqual(graph.definitions, []);
   assert.deepEqual(graph.evidence, []);
   assert.deepEqual(graph.diagnostics, { warnings: [], unresolved: [] });
+  const after = join(cwd, "after migration.pgviz.json");
+  const compare = (before, ...flags) => run("diff", before, after, ...flags);
+  const recaptured = JSON.parse(await readFile(commerce, "utf8"));
+  recaptured.capturedAt = "2026-02-01T00:00:00Z";
+  recaptured.database = "staging";
+  const localIds = [
+    "id", "objectId", "ownerId", "parentId", "constraintId", "source", "target", "relationshipId",
+  ];
+  for (const key of ["objects", "columns", "relationships", "definitions", "evidence"]) {
+    for (const row of recaptured[key].reverse()) {
+      for (const field of localIds) {
+        if (row[field]) row[field] = "new-" + row[field];
+      }
+    }
+  }
+  await writeFile(after, JSON.stringify(recaptured));
+  const unchanged = compare(commerce, "--json", "--check", "--definitions");
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.deepEqual(JSON.parse(unchanged.stdout).changes, []);
+  const removed = recaptured.relationships.find((edge) => edge.kind === "reads");
+  recaptured.relationships = recaptured.relationships.filter((edge) => edge !== removed);
+  recaptured.evidence = recaptured.evidence.filter((e) => e.relationshipId !== removed.id);
+  await writeFile(after, JSON.stringify(recaptured));
+  const drift = compare(commerce, "--json", "--check");
+  assert.equal(drift.status, 2, drift.stderr);
+  const changes = JSON.parse(drift.stdout).changes;
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].action, "removed");
+  assert.equal(changes[0].relationship.kind, "reads");
+  assert(!drift.stdout.includes(removed.id));
+  const report = compare(commerce);
+  assert.equal(report.status, 0, report.stderr);
+  assert.match(report.stdout, /reads/);
+  assert.equal(report.stdout, compare(commerce).stdout);
+  await writeFile(after, original);
+  assert.equal(compare(simple, "--check").status, 0);
+  for (const flags of [[], ["--json"]]) {
+    const bodies = compare(simple, "--definitions", "--check", ...flags);
+    assert.equal(bodies.status, 2, bodies.stderr);
+    assert(!bodies.stdout.includes(marker));
+    assert(!bodies.stderr.includes(marker));
+    if (flags.length) {
+      const { changes, coverage } = JSON.parse(bodies.stdout);
+      assert.equal(changes.length, marked.definitions.length + 1);
+      assert.ok(changes.some((change) => change.owner.name === "invoices_pkey"));
+      assert.ok(changes.every((change) => change.kind === "definition"));
+      assert.equal(coverage.after.unresolved, 1);
+    }
+  }
+  const redacted = compare(sharedFile, "--json", "--check");
+  assert.equal(redacted.status, 0, redacted.stderr);
+  assert.equal(JSON.parse(redacted.stdout).coverage.before.unresolved, null);
+  const strict = ["--require-definitions", "--check", "--json"];
+  assert.equal(compare(simple, ...strict).status, 2);
+  assert.equal(compare(privateFile, ...strict).status, 0);
+  const missingSql = compare(sharedFile, ...strict);
+  assert.equal(missingSql.status, 1);
+  assert.equal(missingSql.stdout, "");
+  assert.match(missingSql.stderr, /definitions.*only one side/);
+  assert(!missingSql.stderr.includes(marker));
+  const noSql = run("diff", sharedFile, sharedFile, ...strict);
+  assert.equal(noSql.status, 1);
+  assert.match(noSql.stderr, /no comparable definitions/i);
+  const partial = { ...marked, evidence: [], definitions: marked.definitions.slice(1) };
+  await writeFile(after, JSON.stringify(partial));
+  const bothPartial = compare(after, ...strict);
+  assert.equal(bothPartial.status, 1);
+  assert.match(bothPartial.stderr, /missing.*both sides/);
+  partial.definitions[0].sql = "  ";
+  await writeFile(after, JSON.stringify(partial));
+  assert.match(compare(after, ...strict).stderr, /empty definition/);
+  const legacy = JSON.parse(await readFile(routines, "utf8"));
+  const procedure = legacy.objects.find((object) => object.kind === "procedure");
+  procedure.kind = "function";
+  await writeFile(after, JSON.stringify(legacy));
+  const stripped = join(cwd, "legacy-structure.pgviz.json");
+  assert.equal(run("export-structure", after, "--out", stripped).status, 0);
+  const legacyDiff = compare(stripped, "--check", "--json");
+  assert.equal(legacyDiff.status, 0, legacyDiff.stderr);
+  assert.deepEqual(JSON.parse(legacyDiff.stdout).changes, []);
+  await writeFile(after, JSON.stringify({ ...graph, schemas: { include: ["public"], exclude: [] } }));
+  const differentScope = compare(simple, "--check");
+  assert.equal(differentScope.status, 1);
+  assert.equal(differentScope.stdout, "");
+  await writeFile(after, "broken snapshot");
+  assert.equal(compare(simple, "--check").status, 1);
   const sharedRefs = run(
     "refs",
     "--file",

@@ -85,6 +85,12 @@ h2 {
   font-size: 18px;
   letter-spacing: -0.035em;
 }
+h1,
+.layout h2,
+.layout h3,
+.layout aside {
+  overflow-wrap: anywhere;
+}
 h3 {
   font-size: 14px;
 }
@@ -326,12 +332,60 @@ svg .node-kind {
   overflow-wrap: anywhere;
   text-align: left;
 }
+.hop-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 16px;
+}
+.hop-actions small {
+  font-weight: 600;
+}
+.explore-hop {
+  max-width: 100%;
+  min-height: 40px;
+  overflow-wrap: anywhere;
+  text-align: left;
+  color: var(--accent);
+  border-color: var(--wire);
+  font-weight: 600;
+}
+.explore-hop:hover {
+  background: var(--active);
+}
+.hop-actions + .proof {
+  margin-top: 6px;
+}
+.catalog .entry:focus-visible,
+td button:focus-visible {
+  outline-offset: -3px;
+}
 .proof pre,
 .object-detail {
   padding: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   background: var(--tint);
+}
+.proof pre::highlight(pgviz-evidence) {
+  color: #30232a;
+  background-color: #f5d992;
+}
+.proof pre mark {
+  color: #30232a;
+  background-color: #f5d992;
+}
+@media (forced-colors: active) {
+  .proof pre::highlight(pgviz-evidence) {
+    color: HighlightText;
+    background-color: Highlight;
+  }
+  .proof pre mark {
+    color: HighlightText;
+    background-color: Highlight;
+  }
 }
 #error {
   padding: 10px;
@@ -364,6 +418,7 @@ input[type="search"] {
 }
 .catalog-column {
   margin-inline-start: 14px;
+  width: calc(100% - 14px);
 }
 #visibility {
   margin: 8px 0 14px;
@@ -379,10 +434,13 @@ input[type="search"] {
 summary {
   cursor: pointer;
 }
+details:is(:open, [open]) > summary {
+  text-decoration: underline;
+}
 @media (max-width: 760px) {
   .layout,
   .explorer {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .layout > aside {
     border-left: 0;
@@ -390,5 +448,24 @@ summary {
   }
   .catalog {
     max-height: 28vh;
+  }
+  .layout > section,
+  .layout > aside {
+    padding: 12px;
+  }
+  .explorer > section:first-child {
+    border-right: 0;
+  }
+  .explorer :is(button, input, select),
+  nav button,
+  .card,
+  td button {
+    min-height: 44px;
+  }
+  td button {
+    min-width: 44px;
+  }
+  .explore-hop {
+    width: 100%;
   }
 }

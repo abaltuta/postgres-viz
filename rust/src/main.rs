@@ -8,6 +8,7 @@ mod wire;
 use cli::Args;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::process::ExitCode;
 use wire::value::JsonValue;
 
 fn present_snapshot(
@@ -53,9 +54,11 @@ fn save_with(
     Ok(())
 }
 
-fn run() -> Result<(), Vec<u8>> {
+fn run() -> Result<ExitCode, Vec<u8>> {
     if std::env::args().nth(1).as_deref() == Some("__native-parser") {
-        return analysis::parser::worker().map_err(|e| e.to_string().into_bytes());
+        return analysis::parser::worker()
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|e| e.to_string().into_bytes());
     }
     let args = Args::parse(std::env::args().skip(1).collect())?;
     let pos = &args.positional[..];
@@ -64,6 +67,25 @@ fn run() -> Result<(), Vec<u8>> {
         "help" => {
             println!("{}", cli::USAGE);
             Ok(())
+        }
+        "diff" => {
+            let [before, after] = pos else {
+                return Err("diff requires two snapshot files: BEFORE AFTER".into());
+            };
+            let read = |file: &str| std::fs::read(file).map_err(|e| path_error("open", file, e));
+            let (output, changed) = snapshot::diff(
+                &read(before)?,
+                &read(after)?,
+                args.enabled("definitions"),
+                args.enabled("require-definitions"),
+                args.enabled("json"),
+            )?;
+            print_output(output)?;
+            return Ok(if changed && args.enabled("check") {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            });
         }
         "demo" => {
             if !pos.is_empty() {
@@ -110,7 +132,7 @@ fn run() -> Result<(), Vec<u8>> {
         command => {
             let file = match command {
                 "find" if pos.len() == 1 && !pos[0].is_empty() => args.get("file"),
-                "refs"
+                "refs" | "impact"
                     if pos.is_empty()
                         && (args.get("column").is_some() ^ args.get("object").is_some())
                         && args
@@ -126,7 +148,9 @@ fn run() -> Result<(), Vec<u8>> {
             .filter(|f| !f.is_empty())
             .ok_or_else(|| match command {
                 "find" => "find requires --file and one non-empty search term".into(),
-                "refs" => "refs requires --file and exactly one of --column or --object".into(),
+                "refs" | "impact" => {
+                    format!("{command} requires --file and exactly one of --column or --object")
+                }
                 c => format!("{c} expects one snapshot file"),
             })?;
             if command == "export-structure" && output.is_none() {
@@ -163,11 +187,36 @@ fn run() -> Result<(), Vec<u8>> {
                     args.get("depth").unwrap_or("2").parse().unwrap_or(0),
                     args.enabled("json"),
                 )?),
+                "impact" => {
+                    if args.values("to-column").len() + args.values("to-object").len() > 1 {
+                        return Err("specify only one --to-column or --to-object".into());
+                    }
+                    let target = args
+                        .get("to-column")
+                        .or(args.get("to-object"))
+                        .map(|s| (s, args.get("to-column").is_some()));
+                    if let Some(("", _)) = target {
+                        return Err("impact requires a non-empty destination".into());
+                    }
+                    print_output(snapshot::read_query(&bytes)?.impact(
+                        args.get("column").or(args.get("object")).unwrap(),
+                        args.get("column").is_some(),
+                        args.get("direction").unwrap_or("incoming"),
+                        args.get("depth").map(|depth| depth.parse().unwrap_or(0)),
+                        args.enabled("json"),
+                        snapshot::ImpactOptions {
+                            target,
+                            object_scope: args.enabled("object-scope"),
+                        },
+                    )?)
+                }
                 _ => unreachable!(),
             }
         }
     };
-    result.map_err(String::into_bytes)
+    result
+        .map(|()| ExitCode::SUCCESS)
+        .map_err(String::into_bytes)
 }
 
 fn path_error(operation: &str, path: &str, error: std::io::Error) -> String {
@@ -185,11 +234,11 @@ fn print_output(s: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn main() {
-    if let Err(e) = run() {
+fn main() -> ExitCode {
+    run().unwrap_or_else(|e| {
         let _ = std::io::stderr()
             .lock()
             .write_all(&[b"postgres-viz: ".as_slice(), &e, b"\n"].concat());
-        std::process::exit(1);
-    }
+        ExitCode::FAILURE
+    })
 }

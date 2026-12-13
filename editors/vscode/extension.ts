@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   constants,
@@ -241,6 +242,89 @@ export function activate(context: vscode.ExtensionContext): void {
     if (output) await writeSnapshot(output.uri, snapshot, undefined, output.digest);
   }
 
+  async function columnImpact(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    const column = (
+      await vscode.window.showInputBox({
+        title: "postgres-viz: Check Column Impact",
+        prompt: "Enter a SQL-qualified schema.table.column name",
+        value: editor?.document.getText(editor.selection).trim(),
+        validateInput: (value) => (value.trim() ? undefined : "Enter a column name."),
+      })
+    )?.trim();
+    if (!column) return;
+
+    const [snapshot] =
+      (await vscode.window.showOpenDialog({
+        title: "Choose a local postgres-viz snapshot",
+        canSelectMany: false,
+        filters: { JSON: ["json"] },
+      })) ?? [];
+    if (!snapshot) return;
+    if (snapshot.scheme !== "file" || !snapshot.fsPath.endsWith(".pgviz.json")) {
+      throw new Error("Choose a local .pgviz.json snapshot.");
+    }
+
+    const output = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "postgres-viz: Checking column impact",
+        cancellable: true,
+      },
+      async (_progress, cancellation) => {
+        if (cancellation.isCancellationRequested) return;
+        const controller = new AbortController();
+        const listener = cancellation.onCancellationRequested(() => controller.abort());
+        try {
+          return await new Promise<string | undefined>((resolve, reject) => {
+            execFile(
+              executable,
+              ["impact", "--file", snapshot.fsPath, `--column=${column}`],
+              {
+                encoding: "utf8",
+                env: { ...process.env, DATABASE_URL: undefined, PGPASSWORD: undefined },
+                maxBuffer: 16 * 1024 * 1024,
+                signal: controller.signal,
+                windowsHide: true,
+              },
+              (error, stdout, stderr) => {
+                if (controller.signal.aborted) resolve(undefined);
+                else if (!error) resolve(stdout);
+                else if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+                  reject(
+                    new Error(
+                      "The impact report is too large to open in VS Code. Use the CLI with --depth N.",
+                    ),
+                  );
+                } else if (typeof error.code === "string") {
+                  reject(
+                    new Error(
+                      "Could not start the packaged CLI. Reinstall postgres-viz for this platform.",
+                    ),
+                  );
+                } else {
+                  reject(
+                    new Error(
+                      stderr.trim().replace(/^postgres-viz: /, "") || "Column impact failed.",
+                    ),
+                  );
+                }
+              },
+            );
+          });
+        } finally {
+          listener.dispose();
+        }
+      },
+    );
+    if (output === undefined) return;
+    const document = await vscode.workspace.openTextDocument({
+      content: output,
+      language: "plaintext",
+    });
+    await vscode.window.showTextDocument(document);
+  }
+
   const register = (id: string, run: () => Promise<void>) =>
     vscode.commands.registerCommand(id, async () => {
       try {
@@ -267,6 +351,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     register("postgresViz.exportGraphJson", exportSnapshot),
     register("postgresViz.connectionMenu", manageConnections),
+    register("postgresViz.columnImpact", columnImpact),
   );
 }
 

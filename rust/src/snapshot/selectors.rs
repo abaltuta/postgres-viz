@@ -4,7 +4,7 @@ use crate::wire::value::JsonValue;
 use std::fmt::Write;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-fn printable(c: char) -> bool {
+pub(super) fn printable(c: char) -> bool {
     use GeneralCategory::*;
     c == ' '
         || !matches!(

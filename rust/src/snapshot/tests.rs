@@ -286,6 +286,330 @@ fn find_and_traverse_commerce() {
 }
 
 #[test]
+fn impact_walks_actual_endpoints_in_both_directions() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["columns"].as_array_mut().unwrap().extend([
+        json!({"id":"total","objectId":"v","name":"total","type":"numeric","position":1}),
+        json!({"id":"other","objectId":"v","name":"other","type":"numeric","position":2}),
+    ]);
+    snapshot["relationships"].as_array_mut().unwrap().extend([
+        json!({"id":"constrains","source":"k","target":"key","kind":"constrains","provenance":"catalog"}),
+        json!({"id":"selects","source":"total","target":"v","kind":"selects","provenance":"catalog"}),
+        json!({"id":"parallel","source":"total","target":"f","kind":"selects","provenance":"catalog"}),
+        json!({"id":"cycle","source":"a","target":"total","kind":"reads","provenance":"parsed"}),
+        json!({"id":"sibling","source":"b","target":"other","kind":"reads","provenance":"parsed"}),
+    ]);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let query = read_query(&bytes).unwrap();
+    let impact = |selector, column, direction, depth| {
+        let report: Value = serde_json::from_str(
+            &query
+                .impact(selector, column, direction, depth, true, Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let links: Vec<_> = rows(&report, "links")
+            .iter()
+            .map(|link| {
+                (
+                    field(link, "id").to_owned(),
+                    link["distance"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        (report, links)
+    };
+    let (report, links) = impact(r#"billing."Invoices".amount"#, true, "incoming", None);
+    assert_eq!(
+        links,
+        [
+            ("reads", 1),
+            ("calls", 2),
+            ("parallel", 2),
+            ("selects", 3),
+            ("cycle", 3)
+        ]
+        .map(|(id, distance)| (id.to_owned(), distance))
+    );
+    assert_eq!(report["truncated"], false);
+    assert_eq!(report["ownerName"], r#"billing."Invoices""#);
+    assert_eq!(rows(&report, "scope").len(), 1);
+    let (limited, links) = impact(r#"billing."Invoices".amount"#, true, "incoming", Some(2));
+    assert_eq!(links.len(), 3);
+    assert_eq!(limited["truncated"], true);
+    let (exact, _) = impact("billing.summary.other", true, "incoming", Some(1));
+    assert_eq!(exact["truncated"], false);
+
+    let (object, links) = impact(r#"@id:"t""#, false, "outgoing", None);
+    let ids: Vec<_> = rows(&object, "scope")
+        .iter()
+        .map(|row| field(row, "id"))
+        .collect();
+    assert_eq!(ids, ["t", "a", "b", "key", "previous", "k"]);
+    assert!(links.contains(&("constrains".into(), 1)));
+    let fk = rows(&object, "links")
+        .iter()
+        .find(|row| row["id"] == "fk")
+        .unwrap();
+    assert_eq!(fk["constraintId"], "k");
+    assert_eq!(fk["position"], 1);
+    assert_eq!(fk["sourceName"], r#"billing."Invoices".previous_id"#);
+}
+
+#[test]
+fn impact_targets_one_shortest_recorded_path() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["relationships"].as_array_mut().unwrap().extend([
+        json!({"id":"cycle","source":"a","target":"f","kind":"reads","provenance":"parsed"}),
+        json!({"id":"branch","source":"b","target":"a","kind":"selects","provenance":"parsed"}),
+        json!({"id":"branch_to_view","source":"v","target":"b","kind":"selects","provenance":"parsed"}),
+    ]);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let query = read_query(&bytes).unwrap();
+    let column = r#"billing."Invoices".amount"#;
+    let target = |selector, is_column| ImpactOptions {
+        target: Some((selector, is_column)),
+        ..Default::default()
+    };
+    let incoming = |destination, is_column, depth, json_output| {
+        query
+            .impact(
+                column,
+                true,
+                "incoming",
+                depth,
+                json_output,
+                target(destination, is_column),
+            )
+            .unwrap()
+    };
+    let output = incoming("billing.summary", false, Some(2), true);
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        report["destination"],
+        json!({"id":"v","name":"billing.summary","kind":"view"})
+    );
+    assert_eq!(report["found"], true);
+    assert_eq!(report["truncated"], false);
+    let links = rows(&report, "links");
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0]["id"], "reads");
+    assert_eq!(links[0]["source"], "f");
+    assert_eq!(links[0]["target"], "a");
+    assert_eq!(links[0]["distance"], 1);
+    assert_eq!(links[1]["id"], "calls");
+    assert_eq!(links[1]["distance"], 2);
+    assert!(!output.contains("SELECT sum(amount)"));
+    assert!(!output.contains("snippet"));
+
+    let limited: Value =
+        serde_json::from_str(&incoming("billing.summary", false, Some(1), true)).unwrap();
+    assert_eq!(limited["found"], false);
+    assert_eq!(limited["links"], json!([]));
+    assert_eq!(limited["truncated"], true);
+    assert!(
+        incoming("billing.summary", false, Some(1), false)
+            .contains("No recorded path to billing.summary within depth 1")
+    );
+
+    let unreachable: Value =
+        serde_json::from_str(&incoming(r#"billing."Invoices".id"#, true, Some(2), true)).unwrap();
+    assert_eq!(unreachable["found"], false);
+    assert_eq!(unreachable["truncated"], false);
+    assert_eq!(unreachable["links"], json!([]));
+
+    let same: Value = serde_json::from_str(&incoming(column, true, None, true)).unwrap();
+    assert_eq!(same["found"], true);
+    assert_eq!(same["links"], json!([]));
+    assert!(incoming(column, true, None, false).contains("0 hops"));
+
+    let outgoing: Value = serde_json::from_str(
+        &query
+            .impact(
+                "billing.summary",
+                false,
+                "outgoing",
+                None,
+                true,
+                target(column, true),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outgoing["destination"]["kind"], "column");
+    let ids: Vec<_> = rows(&outgoing, "links")
+        .iter()
+        .map(|link| field(link, "id"))
+        .collect();
+    assert_eq!(ids, ["calls", "reads"]);
+    assert!(
+        query
+            .impact(
+                column,
+                true,
+                "incoming",
+                None,
+                false,
+                target("billing.missing", false),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn impact_object_scope_expands_reached_views_at_their_recorded_depth() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["objects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"m","schema":"reporting","name":"receivables","kind":"matview"}));
+    snapshot["columns"].as_array_mut().unwrap().extend([
+        json!({"id":"total","objectId":"v","name":"total","type":"numeric","position":1}),
+        json!({"id":"outstanding","objectId":"m","name":"outstanding","type":"numeric","position":1}),
+    ]);
+    snapshot["relationships"].as_array_mut().unwrap().extend([
+        json!({"id":"view_dependency","source":"m","target":"total","kind":"selects","provenance":"catalog"}),
+        json!({"id":"cycle","source":"v","target":"outstanding","kind":"selects","provenance":"catalog"}),
+        json!({"id":"downstream","source":"b","target":"outstanding","kind":"selects","provenance":"catalog"}),
+    ]);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let query = read_query(&bytes).unwrap();
+    let object = "billing.invoice_total()";
+    let options = ImpactOptions {
+        object_scope: true,
+        ..Default::default()
+    };
+    let report_at = |depth, options| {
+        serde_json::from_str::<Value>(
+            &query
+                .impact(object, false, "incoming", depth, true, options)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let exact = report_at(None, Default::default());
+    assert_eq!(rows(&exact, "links").len(), 1);
+    assert!(exact.get("scopeExpansions").is_none());
+    let broad = report_at(None, options);
+    assert_eq!(broad["objectScope"], true);
+    assert_eq!(
+        broad["scopeExpansions"],
+        json!([
+            {
+                "objectId":"v","objectName":"billing.summary","distance":1,
+                "columns":[{"id":"total","name":"billing.summary.total","kind":"column"}]
+            },
+            {
+                "objectId":"m","objectName":"reporting.receivables","distance":2,
+                "columns":[{"id":"outstanding","name":"reporting.receivables.outstanding","kind":"column"}]
+            }
+        ])
+    );
+    let links: Vec<_> = rows(&broad, "links")
+        .iter()
+        .map(|row| (field(row, "id"), row["distance"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("calls", 1),
+            ("view_dependency", 2),
+            ("cycle", 3),
+            ("downstream", 3)
+        ]
+    );
+    let limited = report_at(Some(1), options);
+    assert_eq!(rows(&limited, "links").len(), 1);
+    assert_eq!(limited["scopeExpansions"][0]["distance"], 1);
+    assert_eq!(limited["truncated"], true);
+    let text = query
+        .impact(object, false, "incoming", None, false, options)
+        .unwrap();
+    assert!(text.contains("Object scope"));
+    assert!(text.contains("billing.summary.total"));
+    assert!(!text.contains("SELECT sum(amount)"));
+    assert!(
+        query
+            .impact(object, false, "outgoing", None, false, options)
+            .is_err()
+    );
+    assert!(
+        query
+            .impact(
+                r#"billing."Invoices".amount"#,
+                true,
+                "incoming",
+                None,
+                false,
+                options
+            )
+            .is_err()
+    );
+    assert!(
+        query
+            .impact(
+                object,
+                false,
+                "incoming",
+                None,
+                false,
+                ImpactOptions {
+                    target: Some(("billing.summary", false)),
+                    ..options
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn empty_impact_reports_snapshot_diagnostics_without_sql() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["diagnostics"] = json!({
+        "warnings": ["private warning"],
+        "unresolved": [{"ownerId":"f","identifier":"EXECUTE\r","reason":"dynamic SQL","snippet":"private statement"}],
+    });
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let query = read_query(&bytes).unwrap();
+    let selector = r#"billing."Invoices".memo"#;
+    let json = query
+        .impact(selector, true, "incoming", None, true, Default::default())
+        .unwrap();
+    let report: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report["links"], json!([]));
+    assert_eq!(
+        report["diagnostics"],
+        json!({
+            "warningCount": 1,
+            "unresolvedCount": 1,
+            "unresolved": [{
+                "ownerId": "f",
+                "ownerName": "billing.invoice_total()",
+                "identifier": "EXECUTE\r",
+                "reason": "dynamic SQL",
+            }],
+        })
+    );
+    let text = query
+        .impact(selector, true, "incoming", None, false, Default::default())
+        .unwrap();
+    assert!(text.contains("EXECUTE\\r"));
+    assert!(!text.contains('\r'));
+    for output in [json, text] {
+        assert!(!output.contains("private"));
+    }
+
+    let bytes = serde_json::to_vec(&structure(snapshot)).unwrap();
+    let json = read_query(&bytes)
+        .unwrap()
+        .impact(selector, true, "incoming", None, true, Default::default())
+        .unwrap();
+    let report: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report["diagnostics"]["unresolvedCount"], 0);
+    assert!(report["diagnostics"]["notice"].is_string());
+}
+
+#[test]
 fn compact_queries_match_owned_queries_with_full_reference_evidence() {
     let input = std::str::from_utf8(COMMERCE)
         .unwrap()
@@ -334,6 +658,25 @@ fn compact_queries_match_owned_queries_with_full_reference_evidence() {
                 assert_eq!(
                     query.refs(selector, column, direction, 2, json_output),
                     refs(&expected, selector, column, direction, 2, json_output),
+                );
+                assert_eq!(
+                    query.impact(
+                        selector,
+                        column,
+                        direction,
+                        None,
+                        json_output,
+                        Default::default()
+                    ),
+                    impact::impact(
+                        &expected,
+                        selector,
+                        column,
+                        direction,
+                        None,
+                        json_output,
+                        Default::default()
+                    ),
                 );
             }
         }

@@ -5,6 +5,7 @@ use crate::wire::{
 };
 use caseless::Caseless;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -33,12 +34,12 @@ fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
     out
 }
 
-struct Labels<'a, V> {
+pub(super) struct Labels<'a, V> {
     objects: HashMap<&'a str, &'a V>,
 }
 
 impl<'a, V: JsonValue> Labels<'a, V> {
-    fn new(snapshot: &'a V) -> Self {
+    pub(super) fn new(snapshot: &'a V) -> Self {
         Self {
             objects: rows(snapshot, "objects")
                 .iter()
@@ -67,6 +68,17 @@ impl<'a, V: JsonValue> Labels<'a, V> {
         push_qualified_name(&mut label, raw);
         label.push_str(args);
         label
+    }
+
+    pub(super) fn endpoint(&self, id: &str, columns: &HashMap<&str, &V>) -> String {
+        if let Some(&column) = columns.get(id) {
+            let parent = self.objects[field(column, "objectId")];
+            let mut label = self.object(parent);
+            push_qualified_name(&mut label, field(column, "name"));
+            label
+        } else {
+            self.object(self.objects[id])
+        }
     }
 }
 
@@ -133,7 +145,17 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn endpoint<'a, V: JsonValue>(
+pub(super) fn selector_bytes(selector: &str, column: bool) -> Result<Cow<'_, [u8]>, Vec<u8>> {
+    if selector.starts_with('@') && (column || !selector.starts_with("@id:")) {
+        Ok(Cow::Owned(
+            unquote(&selector[1..]).ok_or("invalid escaped selector")?,
+        ))
+    } else {
+        Ok(Cow::Borrowed(selector.as_bytes()))
+    }
+}
+
+pub(super) fn endpoint<'a, V: JsonValue>(
     s: &'a V,
     labels: &Labels<'a, V>,
     selector: &[u8],
@@ -186,7 +208,7 @@ struct Report<'a, V> {
     columns: HashMap<&'a str, &'a V>,
 }
 
-fn output_row(record: Record, row: &impl JsonValue) -> Value {
+pub(super) fn output_row(record: Record, row: &impl JsonValue) -> Value {
     Value::Object(
         record
             .fields_with_values(row)
@@ -204,14 +226,7 @@ fn output_row(record: Record, row: &impl JsonValue) -> Value {
 
 impl<V: JsonValue> Report<'_, V> {
     fn label(&self, id: &str) -> String {
-        if let Some(&column) = self.columns.get(id) {
-            let parent = self.labels.objects[field(column, "objectId")];
-            let mut label = self.labels.object(parent);
-            push_qualified_name(&mut label, field(column, "name"));
-            label
-        } else {
-            self.labels.object(self.labels.objects[id])
-        }
+        self.labels.endpoint(id, &self.columns)
     }
 
     fn hop(&self, edge: &V) -> Value {
@@ -285,13 +300,7 @@ pub(super) fn refs(
     depth: usize,
     json_output: bool,
 ) -> Result<String, Vec<u8>> {
-    let escaped;
-    let bytes = if selector.starts_with('@') && (column || !selector.starts_with("@id:")) {
-        escaped = unquote(&selector[1..]).ok_or("invalid escaped selector")?;
-        escaped.as_slice()
-    } else {
-        selector.as_bytes()
-    };
+    let bytes = selector_bytes(selector, column)?;
     if bytes.is_empty() {
         return Err("refs requires exactly one of --column or --object".into());
     }
@@ -302,7 +311,7 @@ pub(super) fn refs(
         return Err("--depth must be 1 or 2".into());
     }
     let labels = Labels::new(s);
-    let selected = endpoint(s, &labels, bytes, column)?;
+    let selected = endpoint(s, &labels, &bytes, column)?;
     let id = field(selected, "id");
     let (from, to) = if direction == "outgoing" {
         ("source", "target")

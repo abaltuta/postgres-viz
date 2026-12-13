@@ -22,10 +22,17 @@ const tabs = [
 ] as const;
 type Tab = (typeof tabs)[number];
 type Pair = ReturnType<SnapshotIndex["objectPairs"]>[number];
+type Direction = "incoming" | "outgoing";
 const colors = ["#c18da6", "#a99ccb", "#80aca4", "#c3ac75", "#8da8c2", "#c39985"];
 const $ = <T extends Element>(selector: string) => document.querySelector<T>(selector)!;
 const workspace = $("#workspace");
 const picker = $<HTMLInputElement>("#file");
+const evidenceHighlightName = "pgviz-evidence";
+const evidenceHighlights =
+  typeof Highlight === "function" &&
+  CSS.supports("selector(::highlight(" + evidenceHighlightName + "))")
+    ? CSS.highlights
+    : undefined;
 const explorerSearch = '.explorer input[type="search"]';
 const controlEndpoints = new WeakMap<Element, readonly string[]>();
 type Disclosure = {
@@ -138,9 +145,9 @@ let objectId = "",
   schema = "",
   targetSchema: { name: string; hadLinks: boolean } | undefined;
 let pair: Pair | undefined,
-  path: Relationship[] = [];
+  selectedPath: { direction: Direction; hops: Relationship[] } | undefined;
 let depth: 1 | 2 = 2,
-  direction: "incoming" | "outgoing" = "incoming";
+  direction: Direction = "incoming";
 let visualDirection: typeof direction | "both" = "both";
 let filter = "",
   zoom = 1,
@@ -197,7 +204,7 @@ function openEndpoint(id: string, next: Tab = tab) {
   objectId = column?.objectId ?? id;
   columnId = column?.id ?? "";
   pair = undefined;
-  path = [];
+  selectedPath = undefined;
   const preservePane = tab === next && tab !== tabs[5] && tab !== tabs[6];
   tab = next;
   draw(preservePane);
@@ -206,7 +213,7 @@ function openPair(value: Pair) {
   pair = value;
   objectId = value.source;
   columnId = "";
-  path = [];
+  selectedPath = undefined;
   draw(true);
 }
 function error(message: string) {
@@ -223,6 +230,11 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     ? ([search.selectionStart, search.selectionEnd, search.selectionDirection ?? undefined] as const)
     : undefined;
   const focused = preserve ? document.activeElement : null;
+  const visibilityCheckbox = '#visibility .tools input[type="checkbox"]';
+  const focusedVisibilityKind =
+    focused instanceof HTMLInputElement && focused.matches(visibilityCheckbox)
+      ? focused.value
+      : undefined;
   const focusedKey =
     focused instanceof HTMLElement || focused instanceof SVGElement
       ? focused.dataset.workspaceControl
@@ -283,14 +295,14 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   for (const id of hiddenObjects) if (!sameEndpoint(id)) hiddenObjects.delete(id);
   if (
     !preserve ||
-    !path.every(
+    selectedPath?.hops.some(
       (r) =>
-        sameEndpoint(r.source) &&
-        sameEndpoint(r.target) &&
-        (!r.constraintId || sameEndpoint(r.constraintId)),
+        !sameEndpoint(r.source) ||
+        !sameEndpoint(r.target) ||
+        (r.constraintId && !sameEndpoint(r.constraintId)),
     )
   )
-    path = [];
+    selectedPath = undefined;
   const selectedSchema = schema;
   if (!preserve || !sameEndpoint(objectId)) {
     const previousSchema = previousObjects.get(objectId)?.schema;
@@ -336,6 +348,13 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     const replacement = workspace.querySelector<HTMLInputElement>(explorerSearch);
     replacement?.focus({ preventScroll: true });
     replacement?.setSelectionRange(...searchSelection);
+  } else if (focusedVisibilityKind !== undefined) {
+    const visibility = $<HTMLDetailsElement>("#visibility");
+    if (visibility.open && !visibility.hidden) {
+      document
+        .querySelector<HTMLInputElement>(`${visibilityCheckbox}[value="${CSS.escape(focusedVisibilityKind)}"]`)
+        ?.focus({ preventScroll: true });
+    }
   } else if (focused && focusedKey && (controlEndpoints.get(focused) ?? []).every(sameEndpoint)) {
     workspaceControl(focusedKey)?.focus({ preventScroll: true });
   }
@@ -421,13 +440,14 @@ function draw(preservePane = false) {
     for (const title of tabs)
       button(nav, title, () => {
         tab = title;
-        path = [];
+        selectedPath = undefined;
         draw();
       });
   for (const b of nav.children) {
     if (b.textContent === tab) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
   }
+  evidenceHighlights?.delete(evidenceHighlightName);
   workspace.replaceChildren();
   disclosures = new Map();
   $<HTMLDetailsElement>("#visibility").hidden = !objects.size || tab === tabs[5];
@@ -472,9 +492,10 @@ function overview() {
     for (const id of [p.source, p.target]) degree.set(id, (degree.get(id) ?? 0) + 1);
   if (!shownGroups.size) el(main, "p", "No visible objects.", "muted");
   for (const [name, items] of shownGroups) {
-    const card = button(
+    const card = mapButton(
       cards,
       "",
+      JSON.stringify(["schema", name]),
       () => {
         schema = name;
         targetSchema = undefined;
@@ -524,9 +545,10 @@ function overview() {
     el(row, "th", name);
     for (const target of shownGroups.keys()) {
       const count = counts.get(name)?.get(target) ?? 0;
-      const b = button(
+      const b = mapButton(
         el(row, "td"),
         String(count),
+        JSON.stringify(["schema-pair", name, target]),
         () => {
           schema = name;
           targetSchema = { name: target, hadLinks: count > 0 };
@@ -876,7 +898,12 @@ function objectDetail(parent: Element) {
   const detail = objects.get(objectId)?.detail;
   if (detail) el(parent, "pre", detail, "object-detail");
 }
-function evidence(parent: Element, rel: Relationship, context: string) {
+function evidence(
+  parent: Element,
+  rel: Relationship,
+  context: string,
+  occurrenceOffsets?: (number | undefined)[],
+) {
   const proof = el(parent, "section", undefined, "proof");
   el(proof, "small", rel.provenance + " · " + rel.kind);
   el(proof, "h3", label(rel.source) + " → " + label(rel.target));
@@ -916,10 +943,32 @@ function evidence(parent: Element, rel: Relationship, context: string) {
       ],
     });
     const definition = el(details, "pre");
+    occurrenceOffsets?.push(record?.start, record?.end);
     if (record?.start !== undefined && record.end !== undefined) {
-      definition.append(sql.slice(0, record.start));
-      el(definition, "mark", sql.slice(record.start, record.end));
-      definition.append(sql.slice(record.end));
+      if (evidenceHighlights) {
+        if (record.start !== record.end) {
+          definition.setAttribute("role", "group");
+          definition.setAttribute(
+            "aria-label",
+            "Highlighted SQL: " + sql.slice(record.start, record.end),
+          );
+        }
+        const text = document.createTextNode(sql);
+        definition.append(text);
+        const range = document.createRange();
+        range.setStart(text, record.start);
+        range.setEnd(text, record.end);
+        let highlight = evidenceHighlights.get(evidenceHighlightName);
+        if (!highlight) {
+          highlight = new Highlight();
+          evidenceHighlights.set(evidenceHighlightName, highlight);
+        }
+        highlight.add(range);
+      } else {
+        definition.append(sql.slice(0, record.start));
+        el(definition, "mark", sql.slice(record.start, record.end));
+        definition.append(sql.slice(record.end));
+      }
     } else definition.textContent = sql;
   }
   if (!records.length) {
@@ -952,6 +1001,11 @@ function explorer() {
   search.setAttribute("aria-label", search.placeholder);
   search.value = filter;
   const catalog = el(side, "div", undefined, "catalog");
+  const matchesLabel = (id: string, term: string) => !term || foldCase(label(id)).includes(term);
+  const matchesColumn = (column: Snapshot["columns"][number], term: string) =>
+    matchesLabel(column.id, term) || foldCase(column.name).includes(term);
+  const matchesObject = (id: string, term: string) =>
+    matchesLabel(id, term) || columnsByObject.get(id)?.some((column) => matchesColumn(column, term));
   function selectResult(event: MouseEvent, id: string) {
     const pointer = event.detail > 0;
     const previous = event.currentTarget as HTMLButtonElement;
@@ -980,15 +1034,10 @@ function explorer() {
   function list() {
     catalog.replaceChildren();
     const term = foldCase(filter);
-    const matchesLabel = (id: string) => !term || foldCase(label(id)).includes(term);
-    const matchesColumn = (column: Snapshot["columns"][number]) =>
-      matchesLabel(column.id) || foldCase(column.name).includes(term);
-    const visible = data.objects.filter(
-      (o) => matchesLabel(o.id) || columnsByObject.get(o.id)?.some(matchesColumn),
-    );
+    const visible = data.objects.filter((o) => matchesObject(o.id, term));
     catalogSections(catalog, visible, (group, o) => {
       const cols = columnsByObject.get(o.id) ?? [];
-      const matches = matchesLabel(o.id);
+      const matches = matchesLabel(o.id, term);
       const row = el(group, "div", undefined, "list");
       const object = button(
         row,
@@ -1000,7 +1049,7 @@ function explorer() {
       bindWorkspaceControl(object, JSON.stringify(["catalog", o.id]), [o.id]);
       if (objectId === o.id || term)
         for (const c of cols) {
-          if (!matches && !matchesColumn(c)) continue;
+          if (!matches && !matchesColumn(c, term)) continue;
           const cb = button(
             row,
             c.name,
@@ -1025,7 +1074,26 @@ function explorer() {
   const endpointsVisible = (r: Relationship) =>
     visibleEndpoint(r.source) && visibleEndpoint(r.target);
   el(main, "small", columnId ? "Column" : objects.get(objectId)?.kind);
-  el(main, "h2", label(root), "mono");
+  const heading = el(main, "h2", label(root), "mono");
+  heading.tabIndex = -1;
+  bindWorkspaceControl(heading, JSON.stringify(["explorer-heading", root]), [root]);
+  function exploreHop(id: string) {
+    const term = foldCase(filter);
+    const column = columns.get(id);
+    const visible = column
+      ? matchesLabel(column.objectId, term) || matchesColumn(column, term)
+      : matchesObject(id, term);
+    if (!visible) filter = "";
+    openEndpoint(id);
+    const selected = workspaceControl(JSON.stringify(["catalog", id]))!;
+    const nextCatalog = selected.closest(".catalog")!;
+    const result = selected.getBoundingClientRect();
+    const pane = nextCatalog.getBoundingClientRect();
+    if (result.bottom > pane.bottom) nextCatalog.scrollTop = result.top - pane.top;
+    const nextHeading = workspaceControl(JSON.stringify(["explorer-heading", id]))!;
+    nextHeading.focus({ preventScroll: true });
+    nextHeading.scrollIntoView({ block: "start", inline: "nearest" });
+  }
   if (!columnId) objectDetail(main);
   const tools = el(main, "div", undefined, "tools");
   if (visual && !columnId) objectVisibility(tools);
@@ -1041,7 +1109,7 @@ function explorer() {
     (v) => {
       if (visual) visualDirection = v as typeof visualDirection;
       else direction = v as typeof direction;
-      path = [];
+      selectedPath = undefined;
       draw(true);
     },
   );
@@ -1055,7 +1123,7 @@ function explorer() {
     String(depth),
     (v) => {
       depth = v === "1" ? 1 : 2;
-      path = [];
+      selectedPath = undefined;
       draw(true);
     },
   );
@@ -1064,7 +1132,7 @@ function explorer() {
     ...(columnsByObject.get(objectId) ?? []).map((c) => c.id),
     ...data.objects.filter((o) => o.parentId === objectId).map((o) => o.id),
   ];
-  function referencePaths(id: string, direction: "incoming" | "outgoing", limit: 1 | 2) {
+  function referencePaths(id: string, direction: Direction, limit: 1 | 2) {
     const crossesObjects = (r: Relationship) =>
       endpointObject(r.source).id !== endpointObject(r.target).id;
     return index
@@ -1074,7 +1142,7 @@ function explorer() {
       );
   }
   const selectedDirection = visual ? visualDirection : direction;
-  const directions: ("incoming" | "outgoing")[] =
+  const directions: Direction[] =
     selectedDirection === "both" ? ["incoming", "outgoing"] : [selectedDirection];
   const neighborhoods = selectionHidden
     ? []
@@ -1082,9 +1150,10 @@ function explorer() {
         direction,
         paths: (columnId ? [root] : members).flatMap((id) => referencePaths(id, direction, depth)),
       }));
-  if (path.length) {
+  if (selectedPath) {
+    const { direction, hops } = selectedPath;
     const matches = (candidate: Relationship[]) =>
-      path.every((old, i) => {
+      hops.every((old, i) => {
         const current = candidate[i];
         return (
           current?.id === old.id &&
@@ -1095,21 +1164,24 @@ function explorer() {
           current.position === old.position
         );
       });
-    const current = neighborhoods.flatMap((n) => n.paths).find(matches);
-    path = current?.slice(0, path.length) ?? [];
+    const current = neighborhoods.find((n) => n.direction === direction)?.paths.find(matches);
+    selectedPath = current ? { direction, hops: current.slice(0, hops.length) } : undefined;
   }
-  function renderDirection(direction: "incoming" | "outgoing", paths: Relationship[][]) {
-    const endpoint = (rel: Relationship) => (direction === "incoming" ? rel.source : rel.target);
+  const path = selectedPath?.hops ?? [];
+  const endpoint = (rel: Relationship, direction: Direction) =>
+    direction === "incoming" ? rel.source : rel.target;
+  const pathKey = (value: Relationship[]) =>
+    value.map((r) => [r.id, r.source, r.target, r.kind, r.constraintId, r.position]);
+  const pathEndpoints = (value: Relationship[]) =>
+    value.flatMap((r) => (r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target]));
+  function renderDirection(direction: Direction, paths: Relationship[][]) {
+    const selectedHops = selectedPath?.direction === direction ? path : [];
     const same = (a: Relationship[], b: Relationship[]) =>
       a.length === b.length && a.every((r, i) => r.id === b[i]?.id);
     const choose = (value: Relationship[]) => {
-      path = value;
+      selectedPath = value.length ? { direction, hops: value } : undefined;
       draw(true);
     };
-    const pathKey = (value: Relationship[]) =>
-      value.map((r) => [r.id, r.source, r.target, r.kind, r.constraintId, r.position]);
-    const pathEndpoints = (value: Relationship[]) =>
-      value.flatMap((r) => (r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target]));
     if (visual) {
       const direct = [...new Set(paths.map((p) => p[0]).filter((r): r is Relationship => !!r))];
       const next = paths.filter((p) => p.length === 2);
@@ -1152,7 +1224,7 @@ function explorer() {
         if (i <= depth) svg(nodes, "text", { x, y: 18 }, captions[i]);
       });
       function node(x: number, y: number, id: string, value: Relationship[], inactive = false) {
-        const active = !value.length || value.every((r, i) => path[i]?.id === r.id);
+        const active = !value.length || value.every((r, i) => selectedHops[i]?.id === r.id);
         const g = svgButton(
           nodes,
           label(id),
@@ -1221,7 +1293,7 @@ function explorer() {
           JSON.stringify(["wire", root, direction, ...pathKey(value)]),
           [root, ...pathEndpoints(value)],
         );
-        const active = value.every((r, i) => path[i]?.id === r.id);
+        const active = value.every((r, i) => selectedHops[i]?.id === r.id);
         svg(g, "path", {
           d,
           class: "wire" + (active ? " selected" : path.length ? " dim" : ""),
@@ -1235,14 +1307,14 @@ function explorer() {
       for (const [i, rel] of direct.entries()) {
         const y = 50 + i * 48;
         wire(10, rootY, y, [rel]);
-        node(295, y, endpoint(rel), [rel]);
+        node(295, y, endpoint(rel, direction), [rel]);
       }
       for (const [i, rel] of context.entries())
-        node(295, 50 + (i + direct.length) * 48, endpoint(rel), [rel], true);
+        node(295, 50 + (i + direct.length) * 48, endpoint(rel, direction), [rel], true);
       for (const [i, p] of next.entries()) {
         const y = 50 + i * 48;
         wire(295, 50 + direct.indexOf(p[0]!) * 48, y, p);
-        node(580, y, endpoint(p[1]!), p);
+        node(580, y, endpoint(p[1]!, direction), p);
       }
     } else {
       for (const p of paths) {
@@ -1252,10 +1324,10 @@ function explorer() {
           const value = p.slice(0, i + 1);
           const control = button(
             row,
-            label(endpoint(rel)),
+            label(endpoint(rel, direction)),
             (event) => activateWorkspaceControl(control, event.detail === 0, () => choose(value), true),
             "",
-            same(path, value),
+            same(selectedHops, value),
           );
           bindWorkspaceControl(
             control,
@@ -1270,10 +1342,19 @@ function explorer() {
   }
   if (selectionHidden) el(main, "p", "The selection is hidden in diagrams.", "muted");
   for (const { direction, paths } of neighborhoods) renderDirection(direction, paths);
-  if (path.length) {
+  if (selectedPath) {
+    const { direction, hops } = selectedPath;
     el(main, "h3", "Selected path");
-    for (const [i, rel] of path.entries()) {
-      el(main, "small", "Hop " + (i + 1));
+    for (const [i, rel] of hops.entries()) {
+      const actions = el(main, "div", undefined, "hop-actions");
+      el(actions, "small", "Hop " + (i + 1));
+      const id = endpoint(rel, direction);
+      const action = button(actions, "Explore " + label(id), () => exploreHop(id), "explore-hop");
+      bindWorkspaceControl(
+        action,
+        JSON.stringify(["explore-hop", root, direction, pathKey(hops), i]),
+        [root, ...pathEndpoints(hops)],
+      );
       evidence(main, rel, "hop " + i);
     }
   }
@@ -1313,7 +1394,8 @@ function explorer() {
   if (locals.length) {
     const details = el(main, "details");
     const summary = el(details, "summary", "Same-object details (" + locals.length + ")");
-    for (const r of locals) evidence(details, r, "same object");
+    const occurrenceOffsets: (number | undefined)[] = [];
+    for (const r of locals) evidence(details, r, "same object", occurrenceOffsets);
     disclosures.set(JSON.stringify(["same object", root]), {
       details,
       summary,
@@ -1323,7 +1405,7 @@ function explorer() {
           r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target],
         ),
       ],
-      signature: [details.innerHTML, ...locals.map((r) => r.id)],
+      signature: [details.innerHTML, ...locals.map((r) => r.id), ...occurrenceOffsets],
     });
   }
 }

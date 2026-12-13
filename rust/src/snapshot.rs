@@ -13,12 +13,19 @@ use std::io::{self, Write};
 
 #[path = "snapshot/borrowed.rs"]
 pub(crate) mod borrowed;
+#[path = "snapshot/diff.rs"]
+mod diff;
+#[path = "snapshot/impact.rs"]
+mod impact;
 #[path = "snapshot/json.rs"]
 mod json;
 #[path = "snapshot/query.rs"]
 mod query;
 #[path = "snapshot/selectors.rs"]
 mod selectors;
+
+pub use diff::diff;
+pub use impact::ImpactOptions;
 
 type Check = Result<(), String>;
 
@@ -545,6 +552,25 @@ impl Query<'_> {
             }
             SnapshotData::Owned(snapshot) => {
                 query::refs(snapshot, selector, column, direction, depth, json_output)
+            }
+        }
+    }
+
+    pub fn impact(
+        &self,
+        selector: &str,
+        column: bool,
+        direction: &str,
+        depth: Option<usize>,
+        json_output: bool,
+        options: ImpactOptions<'_>,
+    ) -> Result<String, Vec<u8>> {
+        match &self.0 {
+            SnapshotData::Borrowed(s) => {
+                impact::impact(s, selector, column, direction, depth, json_output, options)
+            }
+            SnapshotData::Owned(s) => {
+                impact::impact(s, selector, column, direction, depth, json_output, options)
             }
         }
     }

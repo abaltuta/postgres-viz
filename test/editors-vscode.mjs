@@ -593,12 +593,18 @@ await test("Snapshot watchers follow file and directory symlink retargeting", as
 
 const launches = [];
 let behavior;
+const impactLaunches = [];
+let impactBehavior;
 const childProcess = {
   spawn(executable, args, options) {
     const child = new EventEmitter();
     launches.push({ executable, args, options, child });
     void behavior(child, args[2], options);
     return child;
+  },
+  execFile(executable, args, options, callback) {
+    impactLaunches.push({ executable, args, options });
+    impactBehavior(options, callback);
   },
 };
 const { captureSnapshot } = await loadEditorModule("editors/vscode/capture.ts", {
@@ -840,6 +846,106 @@ const extensionContext = {
   },
 };
 activate(extensionContext);
+
+await test("VS Code runs offline column impact from an editable selection", async () => {
+  const savedInputBox = vscode.window.showInputBox;
+  const savedShowDocument = vscode.window.showTextDocument;
+  const databaseUrl = process.env.DATABASE_URL;
+  const selection = {};
+  const selectedFile = uri("/space folder/local copy.pgviz.json");
+  const original = 'billing."Invoices"."Total Amount"';
+  const edited = 'billing."Invoices"."Net Amount"';
+  let pickerCalls = 0;
+  let selected = [selectedFile];
+  const opened = [];
+  const errorCount = errors.length;
+  process.env.DATABASE_URL = connection;
+  vscode.window.activeTextEditor = {
+    selection,
+    document: {
+      getText(range) {
+        assert.equal(range, selection);
+        return `  ${original}\n`;
+      },
+    },
+  };
+  vscode.window.showOpenDialog = async (options) => {
+    pickerCalls++;
+    assert.equal(options.canSelectMany, false);
+    return selected;
+  };
+  vscode.window.showTextDocument = async (document) => {
+    opened.push(document);
+  };
+  try {
+    const command = "postgresViz.columnImpact";
+    assert.ok(manifest.contributes.commands.some((item) => item.command === command));
+    const impact = commands.get(command);
+    assert.equal(typeof impact, "function");
+    vscode.window.showInputBox = async (options) => {
+      assert.equal(options.value, original);
+      return ` ${edited} `;
+    };
+    const output = "Impact for selected column\n";
+    impactBehavior = (_options, callback) => callback(null, output, "");
+    await impact();
+    assert.equal(pickerCalls, 1);
+    assert.equal(impactLaunches.length, 1);
+    const launched = impactLaunches[0];
+    const binary = process.platform === "win32" ? "postgres-viz.exe" : "postgres-viz";
+    assert.equal(launched.executable, `/extension with spaces/dist/${binary}`);
+    assert.deepEqual(launched.args, [
+      "impact",
+      "--file",
+      selectedFile.fsPath,
+      `--column=${edited}`,
+    ]);
+    assert.equal(launched.options.shell, undefined);
+    assert.equal(launched.options.env.DATABASE_URL, undefined);
+    assert.equal(cancellationDisposed, true);
+    assert.equal(opened[0].uri.path, "/untitled");
+    assert.equal(opened[0].getText(), output);
+
+    vscode.window.showInputBox = async () => undefined;
+    await impact();
+    assert.equal(pickerCalls, 1);
+    vscode.window.showInputBox = async () => edited;
+    selected = undefined;
+    await impact();
+    selected = [{ ...selectedFile, scheme: "vscode-remote" }];
+    await impact();
+    assert.equal(impactLaunches.length, 1);
+    assert.match(errors.pop(), /local .*\.pgviz\.json/i);
+
+    selected = [selectedFile];
+    impactBehavior = ({ signal }, callback) => {
+      signal.addEventListener("abort", () => callback(new Error("aborted"), "", ""));
+      cancelProgress();
+    };
+    await impact();
+    assert.equal(impactLaunches.at(-1).options.signal.aborted, true);
+    assert.equal(cancellationDisposed, true);
+    assert.equal(opened.length, 1);
+    assert.equal(errors.length, errorCount);
+
+    impactBehavior = (_options, callback) =>
+      callback(
+        Object.assign(new Error("opaque command failure"), { code: 1 }),
+        "",
+        "column not found",
+      );
+    await impact();
+    assert.match(errors.pop(), /column not found/);
+    assert.equal(opened.length, 1);
+  } finally {
+    vscode.window.showInputBox = savedInputBox;
+    vscode.window.showTextDocument = savedShowDocument;
+    delete vscode.window.activeTextEditor;
+    delete vscode.window.showOpenDialog;
+    if (databaseUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = databaseUrl;
+  }
+});
 
 quickPickLabels = ["Add connection"];
 const savedInputBox = vscode.window.showInputBox;

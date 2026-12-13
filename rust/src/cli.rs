@@ -5,13 +5,19 @@ pub const USAGE: &str = "Usage:
   postgres-viz scan [POSTGRESQL_URI] --out FILE [--schema NAME ...] [--exclude-schema NAME ...] [--no-fks]
   postgres-viz open FILE [--no-browser]
   postgres-viz export-structure FILE --out FILE
+  postgres-viz diff BEFORE AFTER [--definitions | --require-definitions] [--json] [--check]
   postgres-viz find --file FILE TERM
   postgres-viz refs --file FILE (--column SCHEMA.TABLE.COLUMN | --object SELECTOR) [--direction incoming|outgoing] [--depth 1|2] [--json]
+  postgres-viz impact --file FILE (--column SCHEMA.TABLE.COLUMN | --object SELECTOR) [--to-column SCHEMA.TABLE.COLUMN | --to-object SELECTOR | --object-scope] [--direction incoming|outgoing] [--depth N] [--json]
   postgres-viz demo [--no-browser]
 
 With a connection, capture the database and open the viewer. DATABASE_URL supplies
 the connection when omitted. The viewer prints a loopback URL and serves until
-interrupted. Use double quotes around case-sensitive SQL identifiers.";
+interrupted. Use double quotes around case-sensitive SQL identifiers.
+impact --to-column or --to-object returns one shortest recorded path.
+--object-scope expands reached views for incoming object checks only.
+diff --require-definitions rejects one-sided or empty definition comparisons.
+diff --check exits 2 for changes, 1 for errors, and 0 for no changes.";
 
 #[derive(Default)]
 pub struct Args {
@@ -30,9 +36,9 @@ impl Args {
                     ..Self::default()
                 });
             }
-            Some("scan" | "open" | "export-structure" | "find" | "refs" | "demo") => {
-                args.next().unwrap()
-            }
+            Some(
+                "scan" | "open" | "export-structure" | "find" | "refs" | "impact" | "diff" | "demo",
+            ) => args.next().unwrap(),
             _ => "view".into(),
         };
         let mut out = Self {
@@ -59,11 +65,14 @@ impl Args {
             let boolean = match (key, out.command.as_str()) {
                 ("no-browser", "demo" | "open" | "view")
                 | ("no-fks", "scan" | "view")
-                | ("json", "refs") => true,
+                | ("definitions" | "require-definitions" | "check", "diff")
+                | ("object-scope", "impact")
+                | ("json", "refs" | "impact" | "diff") => true,
                 ("schema" | "exclude-schema", "scan" | "view")
                 | ("out", "scan" | "export-structure")
-                | ("file", "refs" | "find")
-                | ("column" | "object" | "depth" | "direction", "refs") => false,
+                | ("file", "refs" | "impact" | "find")
+                | ("to-column" | "to-object", "impact")
+                | ("column" | "object" | "depth" | "direction", "refs" | "impact") => false,
                 _ => return Err("unknown option; see --help".into()),
             };
             let value = if boolean {

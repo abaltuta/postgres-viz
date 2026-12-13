@@ -45,6 +45,10 @@
       {
         "command": "postgresViz.connectionMenu",
         "title": "postgres-viz: Manage Connections"
+      },
+      {
+        "command": "postgresViz.columnImpact",
+        "title": "postgres-viz: Check Column Impact"
       }
     ],
     "configuration": {

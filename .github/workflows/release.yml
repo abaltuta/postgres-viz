@@ -4,19 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  pull_request:
-    paths:
-      - '.github/workflows/release.yml'
-      - 'rust/**'
-      - 'internal/**'
-      - 'scripts/**'
-      - 'editors/**'
-      - 'viewer/**'
-      - 'test/cli.mjs'
-      - 'examples/commerce/commerce.pgviz.json'
-      - 'esbuild.mjs'
-      - 'package.json'
-      - 'pnpm-*.yaml'
 
 permissions:
   contents: read
@@ -35,13 +22,13 @@ jobs:
           - { platform: windows-arm64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6.1.1
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
       - if: runner.os == 'Windows'
@@ -49,40 +36,42 @@ jobs:
         run: |
           $clangPath = (Get-Command clang).Source | Split-Path
           "LIBCLANG_PATH=$clangPath" >> $env:GITHUB_ENV
-      - run: rustup toolchain install 1.97.1 --profile default
+      - run: rustup toolchain install 1.97.1 --profile minimal --component rust-docs
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:release
         env:
           RUSTUP_TOOLCHAIN: '1.97.1'
       - run: node test/cli.mjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.platform }}
           path: release/${{ matrix.platform }}/
           if-no-files-found: error
+          compression-level: 1
   package:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6.1.1
       - run: pnpm install --frozen-lockfile
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           path: release
       - run: node esbuild.mjs && node scripts/package-release.mjs
       - run: sha256sum --check SHA256SUMS
         working-directory: release/assets
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-assets
           path: release/assets/
           if-no-files-found: error
+          compression-level: 0
   draft:
     if: github.ref_type == 'tag'
     needs: package
@@ -90,7 +79,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: release-assets
           path: release/assets

@@ -1,0 +1,72 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Commerce viewer navigation</title>
+<iframe width="320" height="740" src="../dist/viewer/index.html?source=cli"></iframe>
+<output id="result">pending</output>
+<script type="module">
+  const frame = document.querySelector("iframe");
+  const result = document.querySelector("output");
+  const check = (condition, message) => {
+    if (!condition) throw Error(message);
+  };
+  try {
+    for (let i = 0; i < 150 && !frame.contentDocument.querySelector("nav button"); i++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    const doc = frame.contentDocument;
+    const one = (selector) => doc.querySelector(selector);
+    const find = (selector, text) =>
+      [...doc.querySelectorAll(selector)].find((node) => node.textContent === text);
+    const heading = () => one(".explorer aside h2");
+    const fits = (node) => node.scrollWidth <= node.clientWidth + 1;
+    const choose = (value) => {
+      const direction = one(".explorer aside select");
+      direction.value = value;
+      direction.dispatchEvent(new Event("change"));
+    };
+    find("nav button", "Object explorer").click();
+    const search = one('.explorer input[type="search"]');
+    search.value = "outstanding";
+    search.dispatchEvent(new Event("input"));
+    one(".catalog-column").click();
+    check(heading().textContent === "reporting.receivables.outstanding", "Wrong column selected");
+    check(fits(heading()), "Qualified name clipped at 320px");
+    check(fits(one(".catalog")), "Indented catalog column overflows");
+    check(one(".catalog-column").clientHeight >= 42, "Small touch target in column results");
+    choose("outgoing");
+    const id = "billing.invoices.id";
+    const hop = find(".path button", id);
+    check(hop && fits(hop), "Two-hop path unreadable");
+    hop.click();
+    const open = find(".explore-hop", "Explore " + id);
+    check(open && fits(open) && open.clientHeight >= 42, "Explore action clipped or too small");
+    check([...doc.querySelectorAll(".proof h3")].every(fits), "Evidence heading clipped");
+    check(fits(doc.documentElement), "Page overflows on mobile");
+    open.focus();
+    open.click();
+    check(heading().textContent === id && !one(".hop-actions"), "Stale hop after navigating");
+    check(!one('.explorer input[type="search"]').value, "Stale search hides new column");
+    const active = one('.catalog-column[aria-pressed="true"]').getBoundingClientRect();
+    const pane = one(".catalog").getBoundingClientRect();
+    check(active.top >= pane.top - 1 && active.bottom <= pane.bottom + 1,
+      "New selection outside the visible catalog");
+    find("nav button", "Visual neighborhood").click();
+    choose("both");
+    const target = "reporting.open_invoices.amount";
+    const node = one('svg [aria-label="' + target + '"]');
+    check(node, "Incoming node missing in both directions");
+    node.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    find(".explore-hop", "Explore " + target).click();
+    check(heading().textContent === target, "Wrong endpoint in both directions");
+    check(fits(doc.documentElement), "Neighborhood overflows on mobile");
+    find("nav button", "Object explorer").click();
+    choose("incoming");
+    find(".path button", "reporting.receivables").click();
+    find(".explore-hop", "Explore reporting.receivables").click();
+    check(heading().textContent === "reporting.receivables" &&
+      one('.catalog [aria-pressed="true"]').textContent === "reporting.receivables",
+      "Exploring an object should select its catalog entry");
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL " + error.message;
+  }
+</script>

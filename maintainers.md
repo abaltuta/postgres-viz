@@ -1,5 +1,7 @@
 # Maintaining postgres-viz
 
+Pull requests run type checking and lint before setting up the Rust build. The Linux smoke build uses system OpenSSL and disables compiler optimization while still exercising the usual build script and CLI smoke test. New commits cancel older checks for the same pull request. Later runs of the same PR can reuse the pnpm store and Rust build outputs. Version tags run the optimized six-platform build, packaging, and checksum verification, including bundled OpenSSL in the Linux packages. GitHub scopes caches to refs, so release tags build independently.
+
 ## Cut a release
 
 Start on a clean `main` that matches `origin/main`. Run the [local development checks](README.md#development) and push the changes you want to ship. The account pushing the tag needs write access to the repository.

@@ -1,8 +1,10 @@
 # postgres-viz for VS Code
 
-Install the VSIX for your operating system and CPU with **Extensions: Install from VSIX**. Each package includes the matching Go CLI and the viewer.
+Install the VSIX for your operating system and CPU with **Extensions: Install from VSIX**. Each package includes the matching CLI and the viewer.
 
 Open a `.pgviz.json` file to explore its dependency graph offline. Select a column in **Object explorer** to follow its references. Select a relationship to inspect the SQL behind it.
+
+Select a SQL-qualified column such as `billing."Invoices"."Total Amount"` and run **postgres-viz: Check Column Impact** from the Command Palette. Edit or enter the column name, then choose a local `.pgviz.json` snapshot. The command opens the incoming impact report in a plain-text editor and works offline.
 
 To capture a live database, run **postgres-viz: Capture Database Snapshot** from the Command Palette. Use **postgres-viz: Manage Connections** to configure a connection and **postgres-viz: Refresh Database Snapshot** to update an existing capture. Connection credentials use VS Code's secret storage.
 

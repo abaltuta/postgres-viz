@@ -75,13 +75,19 @@
     const functionsToggle = () => doc.querySelector("input[type=checkbox][value=function]");
     assert(functionsToggle()?.checked, "Functions should be visible by default");
     const schemaCell = () => doc.querySelector('button[aria-label^="public depends on public,"]');
+    const schemaCard = () => doc.querySelector(".cards .card");
+    const flowFailures = [];
     assert(schemaCell()?.textContent === "3", "Schema dependency count before filtering");
+    schemaCell().focus();
     schemaCell().click();
+    if (doc.activeElement !== schemaCell()) flowFailures.push("Schema dependency cell lost keyboard focus");
     assert(
       doc.querySelectorAll("aside .entry").length === 3,
       "Schema dependencies before filtering",
     );
-    doc.querySelector(".cards .card").click();
+    schemaCard().focus();
+    schemaCard().click();
+    if (doc.activeElement !== schemaCard()) flowFailures.push("Schema card lost keyboard focus");
     functionsToggle().click();
     assert(
       headings("aside h3").includes("Functions"),
@@ -617,7 +623,9 @@
     [...hd.querySelectorAll("nav button")].find((b) => b.textContent === "Object explorer").click();
     [...hd.querySelectorAll("button")].find((b) => b.textContent.startsWith("total")).click();
     const hostNav = hd.querySelectorAll("nav button")[1];
+    host.focus();
     hostNav.focus();
+    assert(hd.activeElement === hostNav, "Hosted navigation should take focus before refresh");
     const renamed = { ...base, columns: [{ ...base.columns[0], name: "amount" }, base.columns[1]] };
     publish(renamed);
     assert(hd.activeElement === hostNav, "Hosted refresh should retain focused navigation");
@@ -692,7 +700,18 @@
     hd.querySelector("#visibility input[value=view]").click();
     const hostNode = (name) => hd.querySelector('svg [aria-label="public.' + name + '"]');
     const hostVisibility = () => hd.querySelector("#visibility summary").textContent;
+    const tableVisibility = () => hd.querySelector('#visibility input[value="table"]');
+    const focusTableVisibility = () => {
+      tableVisibility().focus();
+      assert(hd.activeElement === tableVisibility(), "Table visibility checkbox should take focus");
+    };
+    hd.querySelector("#visibility summary").click();
+    focusTableVisibility();
     publish(base);
+    assert(
+      hd.activeElement === tableVisibility(),
+      "Hosted refresh should retain focused table visibility checkbox",
+    );
     assert(
       hd.querySelector("aside h2").textContent === "public.sum_orders",
       "Hosted refresh should preserve a selected object other than the first",
@@ -769,11 +788,15 @@
     assert(!hd.querySelector("aside > .proof"), "A removed directed pair retained evidence");
     publish(base);
     selectPair();
+    focusTableVisibility();
     publish(base, false);
+    assert(hd.activeElement !== tableVisibility(), "An explicitly fresh load retained visibility checkbox focus");
     hd.querySelectorAll("nav button")[1].click();
     assert(!hd.querySelector("aside > .proof"), "An explicitly fresh load retained pair evidence");
     selectPair();
+    focusTableVisibility();
     publish({ ...base, database: "another database" });
+    assert(hd.activeElement !== tableVisibility(), "A different database inherited visibility checkbox focus");
     hd.querySelectorAll("nav button")[1].click();
     assert(!hd.querySelector("aside > .proof"), "A different database inherited pair evidence");
     const reciprocal = {
@@ -790,6 +813,12 @@
       definitions: [],
       evidence: [],
     };
+    focusTableVisibility();
+    publish({ ...reciprocal, database: "another database" });
+    assert(
+      !tableVisibility() && !hd.activeElement.matches("#visibility input"),
+      "Removing a focused checkbox kind should leave the remaining checkboxes unfocused",
+    );
     publish(reciprocal, false);
     const selectSchemaPair = () =>
       hd.querySelector('[aria-label="alpha depends on beta, 1 links"]').click();
@@ -1535,12 +1564,54 @@
     assert(viewDefinitions.length === 2 && viewDefinitions[0].includes("SELECT total AS gross") &&
       viewDefinitions[1].includes("SELECT gross AS net"),
       "Selected column-level hops should show both captured view definitions");
+    const explore = (destination, tab, detail) => {
+      const action = [...doc.querySelectorAll("aside .explore-hop")].find(
+        (b) => b.textContent === "Explore " + destination,
+      );
+      if (!action) {
+        flowFailures.push("Missing " + tab + " action to explore " + destination);
+        return false;
+      }
+      action.focus();
+      action.dispatchEvent(new doc.defaultView.MouseEvent("click", { bubbles: true, detail }));
+      const heading = doc.querySelector("aside h2");
+      const selection = doc.querySelector('.catalog [aria-pressed="true"]');
+      assert(
+        heading.textContent === destination && doc.activeElement === heading &&
+          selection?.classList.contains("catalog-column") &&
+          selection.firstChild.textContent === destination.split(".").at(-1) &&
+          doc.querySelector("nav [aria-current=page]").textContent === tab &&
+          !doc.querySelector("aside .explore-hop"),
+        "Exploring " + destination + " should focus the destination, update its catalog selection and reset the path in " + tab,
+      );
+      return true;
+    };
+    const searchCatalog = (value) => {
+      const search = doc.querySelector(".explorer input[type=search]");
+      search.value = value;
+      search.dispatchEvent(new Event("input"));
+    };
+    searchCatalog("orders");
+    if (explore("public.inner_report.gross", "Object explorer", 0)) {
+      assert(!doc.querySelector("input[type=search]").value, "A stale catalog search should clear for the destination");
+      clickText(".catalog button", "public.orders");
+      clickText(".catalog button", "total");
+    }
     nav(6);
     select(0, "incoming");
     assert(doc.querySelector('svg [aria-label="public.inner_report.gross"]') &&
       doc.querySelector('svg [aria-label="public.outer_report.net"]') &&
       !doc.querySelector('svg [aria-label="public.sibling_report.date"]'),
       "Visual neighborhood should follow both column hops and omit the unrelated branch");
+    select(0, "both");
+    doc.querySelector('svg [aria-label="public.outer_report.net"]').dispatchEvent(new MouseEvent("click"));
+    if (explore("public.outer_report.net", "Visual neighborhood", 1)) {
+      doc.querySelector('svg [aria-label="public.orders.total"]').dispatchEvent(new MouseEvent("click"));
+      searchCatalog("orders");
+      if (explore("public.orders.total", "Visual neighborhood", 0))
+        assert(doc.querySelector("input[type=search]").value === "orders", "A search matching the destination should survive");
+    }
+    assert(!flowFailures.length, flowFailures.join("; "));
     result.textContent = "PASS";
   } catch (error) {
     result.textContent = "FAIL " + error.message;
