@@ -51,7 +51,11 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/registry/src
-            rust/target/release
+            rust/target/release/.fingerprint
+            rust/target/release/build
+            rust/target/release/deps
           key: pr-linux-system-tls-ubuntu-22.04-${{ runner.arch }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-opt-${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: |
+            pr-linux-system-tls-ubuntu-22.04-${{ runner.arch }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-opt-${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-
       - run: pnpm build
       - run: node test/cli.mjs

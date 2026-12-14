@@ -21,6 +21,8 @@ jobs:
           - { platform: windows-amd64, runner: windows-2025 }
           - { platform: windows-arm64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: '1.97.1'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -36,11 +38,15 @@ jobs:
         run: |
           $clangPath = (Get-Command clang).Source | Split-Path
           "LIBCLANG_PATH=$clangPath" >> $env:GITHUB_ENV
-      - run: rustup toolchain install 1.97.1 --profile minimal --component rust-docs
-      - run: pnpm install --frozen-lockfile
+      - name: Install Rust and viewer build dependencies
+        shell: bash
+        run: |
+          # rustc ships COPYRIGHT-library.html with the minimal profile.
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update &
+          toolchain=$!
+          pnpm install --frozen-lockfile --prod
+          wait "$toolchain"
       - run: pnpm build:release
-        env:
-          RUSTUP_TOOLCHAIN: '1.97.1'
       - run: node test/cli.mjs
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -48,6 +54,7 @@ jobs:
           path: release/${{ matrix.platform }}/
           if-no-files-found: error
           compression-level: 1
+          retention-days: 7
   package:
     needs: build
     runs-on: ubuntu-latest
@@ -72,6 +79,7 @@ jobs:
           path: release/assets/
           if-no-files-found: error
           compression-level: 0
+          retention-days: 7
   draft:
     if: github.ref_type == 'tag'
     needs: package

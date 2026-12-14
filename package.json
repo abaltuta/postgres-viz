@@ -20,11 +20,13 @@
     "test:db": "pnpm build && node scripts/test-db.mjs",
     "test:ui": "node test/viewer-browser.mjs"
   },
+  "dependencies": {
+    "esbuild": "^0.28.1"
+  },
   "devDependencies": {
     "@types/node": "^24.13.3",
     "@types/vscode": "^1.125.0",
     "@vscode/vsce": "^3.9.2",
-    "esbuild": "^0.28.1",
     "oxfmt": "^0.61.0",
     "oxlint": "^1.76.0",
     "typescript": "^7.0.2"

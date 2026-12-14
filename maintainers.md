@@ -1,6 +1,8 @@
 # Maintaining postgres-viz
 
-Pull requests run type checking and lint before setting up the Rust build. The Linux smoke build uses system OpenSSL and disables compiler optimization while still exercising the usual build script and CLI smoke test. New commits cancel older checks for the same pull request. Later runs of the same PR can reuse the pnpm store and Rust build outputs. Version tags run the optimized six-platform build, packaging, and checksum verification, including bundled OpenSSL in the Linux packages. GitHub scopes caches to refs, so release tags build independently.
+Pull requests run type checking and lint before setting up Rust. The Linux smoke build uses system OpenSSL and disables compiler optimization. New commits cancel older checks for the same pull request. When a manifest or lockfile changes, the PR can restore the closest Cargo cache for the same runner, architecture, toolchain, TLS configuration and optimization level. Cargo checks which dependencies need rebuilding.
+
+Version tags build independently on six native runners with optimizations enabled and bundled OpenSSL on Linux. Each runner installs minimal Rust and the production JavaScript dependencies in parallel. The compiler supplies `COPYRIGHT-library.html` for the notices. Only esbuild is needed to bundle the viewer and extension. Keep the full development install in the packaging job for VSIX generation and in PR checks for type checking and lint.
 
 ## Cut a release
 
@@ -20,7 +22,7 @@ Open [GitHub Releases](https://github.com/abaltuta/postgres-viz/releases), revie
 ## Retry an interrupted release
 
 - **Git push rejected after the version commit.** Both remote refs are updated atomically. Resolve the reported Git error, confirm that HEAD is the intended release commit, and retry the push using the version already in `package.json`. For example, for `0.10.1`, run `git push --atomic origin HEAD:refs/heads/main HEAD:refs/tags/v0.10.1`.
-- **Packaging failed.** Inspect the tagged **Draft release** run and rerun the failed job after resolving the cause.
+- **Packaging failed.** Inspect the tagged **Draft release** run and rerun the failed job after resolving the cause. Actions retains intermediate builds and the packaged bundle for seven days. If inputs have expired, rerun the entire workflow for that tag. Published GitHub Release downloads are independent of Actions retention.
 - **Installer update failed.** Rerun **Update release installers** from Actions. It reads the latest published release and skips the commit if the files already match. If branch protections require a PR, run `node scripts/sync-installers.mjs` in a checkout with an authenticated `gh` CLI and submit the diff.
 
 ## Build packages locally
