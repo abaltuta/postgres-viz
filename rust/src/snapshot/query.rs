@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
-use unicode_general_category::{GeneralCategory, get_general_category};
 
 // Go 1.26 and the viewer use Unicode 15. caseless also covers characters
 // assigned in Unicode 16, which were still uncased in the snapshot tools.
@@ -25,7 +24,7 @@ fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
     out.clear();
     out.reserve(s.len());
     for c in s.chars() {
-        if get_general_category(c) == GeneralCategory::Unassigned {
+        if !assigned(c) {
             out.push(c);
         } else {
             out.extend(std::iter::once(c).default_case_fold());

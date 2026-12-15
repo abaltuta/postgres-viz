@@ -1,6 +1,6 @@
 # Rust CLI
 
-`postgres-viz-rs` scans PostgreSQL, reads and writes snapshot v1, serves the existing viewer, and implements `find`, `refs` and `export-structure`. The catalog reader, SQL and PL/pgSQL resolvers, evidence generator, snapshot commands and HTTP server run in Rust. PostgreSQL syntax parsing uses the C library supplied by `pg_query` 6.1.1 in a killable child process. The Rust worker also handles version-specific PostgreSQL 18 and 19 DML syntax.
+`postgres-viz-rs` scans PostgreSQL, reads and writes snapshot v1, serves the existing viewer, and implements `find`, `refs` and `export-structure`. The catalog reader, SQL and PL/pgSQL resolvers, evidence generator, snapshot commands and HTTP server run in Rust. PostgreSQL syntax parsing uses the C library supplied by `pg_query` 18.1.0 in a killable child process. The Rust worker also handles version-specific PostgreSQL 18 and 19 DML syntax.
 
 ## Build and run
 

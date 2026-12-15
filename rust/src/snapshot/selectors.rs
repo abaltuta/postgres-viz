@@ -2,22 +2,31 @@ use super::{field, rows};
 use crate::analysis::parser::Parser;
 use crate::wire::value::JsonValue;
 use std::fmt::Write;
+use std::sync::LazyLock;
 use unicode_general_category::{GeneralCategory, get_general_category};
+
+// Snapshot v1 uses Unicode 15.0 for both quoting and case folding.
+pub(super) fn assigned(c: char) -> bool {
+    static AGE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\p{Age:15.0}").unwrap());
+    c.is_ascii() || AGE.is_match(c.encode_utf8(&mut [0; 4]))
+}
 
 pub(super) fn printable(c: char) -> bool {
     use GeneralCategory::*;
     c == ' '
-        || !matches!(
-            get_general_category(c),
-            Control
-                | Format
-                | PrivateUse
-                | Surrogate
-                | Unassigned
-                | LineSeparator
-                | ParagraphSeparator
-                | SpaceSeparator
-        )
+        || assigned(c)
+            && !matches!(
+                get_general_category(c),
+                Control
+                    | Format
+                    | PrivateUse
+                    | Surrogate
+                    | Unassigned
+                    | LineSeparator
+                    | ParagraphSeparator
+                    | SpaceSeparator
+            )
 }
 
 pub(super) fn quote(s: &str) -> String {

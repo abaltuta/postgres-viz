@@ -825,7 +825,9 @@ fn view<'a, V: StringNode>(
         let first = edges.fields.len();
         v.read(expr, |target, target_id| {
             if !edges.fields[first..]
-                .chunks_exact(Record::Relationship.fields().len())
+                .as_chunks::<{ Record::Relationship.fields().len() }>()
+                .0
+                .iter()
                 .any(|edge| edge[2].as_ref().unwrap().as_str() == Some(target_id))
             {
                 edges.push([

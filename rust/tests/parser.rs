@@ -111,7 +111,7 @@ fn native_worker_combines_ast_and_spans_without_changing_either_response() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(responses.len(), 16);
-    for pair in responses.chunks_exact(4) {
+    for pair in responses.as_chunks::<4>().0 {
         assert_eq!(&pair[..2], &pair[2..]);
     }
     let spans: Vec<[usize; 2]> = serde_json::from_value(responses[3].clone()).unwrap();

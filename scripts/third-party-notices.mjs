@@ -43,16 +43,16 @@ export async function thirdPartyNotices(cargo, vendoredTLS) {
     if (texts.length === 0) texts.push(label + "\n" + (pkg.repository || pkg.source));
     rustNotices.push(...texts);
     if (pkg.name === "pg_query") {
-      // The registry crate omits the Rust wrapper's upstream LICENSE.
+      // Include licenses omitted from the crate, from pg_query.rs 20f3a182,
+      // its libpg_query submodule c1546e7e and PostgreSQL REL_18_6.
       rustNotices.push(
         label +
           "\n" +
           (await readFile(join("scripts", "licenses", `pg_query-${pkg.version}.txt`), "utf8")),
       );
-      for (const file of ["protobuf-c/protobuf-c.h", "xxhash/xxhash.h"]) {
-        const header = await readFile(join(dir, "libpg_query/vendor", file), "utf8");
-        rustNotices.push(file + "\n" + header.slice(0, header.indexOf("*/") + 2));
-      }
+      const file = "xxhash/xxhash.h";
+      const header = await readFile(join(dir, "libpg_query/vendor", file), "utf8");
+      rustNotices.push(file + "\n" + header.slice(0, header.indexOf("*/") + 2));
     }
   }
   const rustDoc = join(capture(rustc, ["--print", "sysroot"]), "share/doc/rust");

@@ -17,9 +17,53 @@ struct RawResult {
     stderr: *mut c_char,
     error: *mut c_void,
 }
+#[repr(C)]
+struct RawPlResult {
+    functions: *mut c_char,
+    error: *mut c_void,
+}
 unsafe extern "C" {
     fn pg_query_parse(sql: *const c_char) -> RawResult;
     fn pg_query_free_parse_result(result: RawResult);
+    fn pg_query_parse_plpgsql(sql: *const c_char) -> RawPlResult;
+    fn pg_query_free_plpgsql_parse_result(result: RawPlResult);
+}
+
+fn parse_pl(sql: &str) -> pg_query::Result<Value> {
+    let err = match pg_query::parse_plpgsql(sql) {
+        Err(err @ pg_query::Error::InvalidJson(_)) => err,
+        result => return result,
+    };
+    // libpg_query 18.6 emits an extra '}' for each unsupported trigger
+    // datum. Keep the empty slots so later datum numbers still resolve.
+    let input = CString::new(sql)?;
+    // The safe wrapper discards the original bytes on a decoding error.
+    let raw = unsafe {
+        let result = pg_query_parse_plpgsql(input.as_ptr());
+        let raw = if result.error.is_null() && !result.functions.is_null() {
+            Some(
+                CStr::from_ptr(result.functions)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
+        pg_query_free_plpgsql_parse_result(result);
+        raw
+    };
+    let Some(mut raw) = raw else { return Err(err) };
+    // Restrict repairs to the run immediately following OLD, never SQL text.
+    let old = r#"{"PLpgSQL_rec":{"refname":"old","dno":1}}"#;
+    let Some(start) = raw.find(old).map(|i| i + old.len()) else {
+        return Err(err);
+    };
+    let mut end = start;
+    while raw[end..].starts_with(",{}}") {
+        end += 4;
+    }
+    raw.replace_range(start..end, &",{}".repeat((end - start) / 4));
+    serde_json::from_str(&raw).map_err(|_| err)
 }
 
 fn with_sql_json<T>(sql: &str, map: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
@@ -48,6 +92,7 @@ fn write_sql(output: &mut impl Write, sql: &str, version: i32) -> io::Result<()>
         // Handle deep trees here so they do not interrupt the worker protocol.
         let mut depth = 0;
         let mut in_string = false;
+        let mut returning = false;
         let mut bytes = tree.iter();
         while let Some(&byte) = bytes.next() {
             match byte {
@@ -55,7 +100,10 @@ fn write_sql(output: &mut impl Write, sql: &str, version: i32) -> io::Result<()>
                 b'\\' if in_string => {
                     bytes.next();
                 }
-                b'"' => in_string = !in_string,
+                b'"' => {
+                    returning |= !in_string && bytes.as_slice().starts_with(b"returningClause\":");
+                    in_string = !in_string;
+                }
                 b'{' | b'[' if !in_string => {
                     depth += 1;
                     if depth == 128 {
@@ -65,6 +113,10 @@ fn write_sql(output: &mut impl Write, sql: &str, version: i32) -> io::Result<()>
                 b'}' | b']' if !in_string => depth -= 1,
                 _ => {}
             }
+        }
+        if returning {
+            let normalized = modern::normalize(serde_json::from_slice(tree).ok()?, version);
+            return Some(serde_json::to_writer(&mut *output, &normalized).map_err(Into::into));
         }
         Some(output.write_all(tree))
     });
@@ -127,17 +179,22 @@ fn scan_tokens(sql: &str) -> Option<Vec<[usize; 2]>> {
 }
 
 fn parse_request(mode: &Value, sql: &str, version: i32) -> Option<Value> {
-    let parse_sql = || sql_json(sql).or_else(|| modern::sql(sql, version));
+    let parse_sql = || match sql_json(sql) {
+        Some(tree) => modern::normalize(tree, version),
+        None => modern::sql(sql, version),
+    };
     let parse_pl = || {
-        pg_query::parse_plpgsql(sql).or_else(|err| match err {
-            pg_query::Error::Parse(_) => modern::pl(sql, version).unwrap_or(Err(err)),
+        parse_pl(sql).or_else(|err| match err {
+            pg_query::Error::Parse(ref message) => {
+                modern::pl(sql, version, message).unwrap_or(Err(err))
+            }
             _ => Err(err),
         })
     };
     if *mode == true {
         parse_pl().ok()
     } else if *mode == "sql_rejected" {
-        match pg_query::parse(sql) {
+        match pg_query::parse(sql, 0) {
             Ok(_) => Some(false.into()),
             Err(pg_query::Error::Parse(_)) => Some(modern::sql(sql, version).is_none().into()),
             Err(_) => None,

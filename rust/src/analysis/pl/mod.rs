@@ -89,6 +89,8 @@ impl<'a> Commands<'a> {
                 "perform"
             } else if word.eq_ignore_ascii_case("call") {
                 "call"
+            } else if word.eq_ignore_ascii_case("return") {
+                "return"
             } else {
                 continue;
             };
@@ -339,7 +341,10 @@ impl State<'_, '_> {
             return Some(());
         }
         let datums = f["datums"].as_array()?;
-        let new = f["new_varno"].as_u64()?;
+        // PostgreSQL 18 omits zero-valued fields in its sparse JSON.
+        let new = f["new_varno"]
+            .as_u64()
+            .or_else(|| (datums.first()?["PLpgSQL_rec"]["refname"] == "new").then_some(0))?;
         let old = f["old_varno"].as_u64()?;
         fn targets(v: &Value, out: &mut Vec<u64>) {
             if let Some(list) = v.as_array() {
@@ -399,6 +404,8 @@ impl State<'_, '_> {
                     if text(&ret["expr"]["PLpgSQL_expr"], "query")
                         .trim()
                         .eq_ignore_ascii_case(name)
+                        // PG18 omits the expression for a direct variable return.
+                        || (ret["expr"].is_null() && self.command_position(ret, "return", name).is_some())
                     {
                         for field in fields {
                             self.modifies(Some(field))?;

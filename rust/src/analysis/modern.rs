@@ -9,7 +9,6 @@ struct Edit {
     parsed_end: usize,
     marker: String,
     replacement: String,
-    aliases: Option<Value>,
 }
 
 fn scan(sql: &str) -> Option<Vec<(Range<usize>, Token)>> {
@@ -25,7 +24,7 @@ fn scan(sql: &str) -> Option<Vec<(Range<usize>, Token)>> {
 }
 
 fn edits(sql: &str, version: i32) -> Option<(String, Vec<Edit>)> {
-    if version != 0 && version < 180000 {
+    if version != 0 && version < 190000 {
         return None;
     }
     let tokens = scan(sql)?;
@@ -47,62 +46,24 @@ fn edits(sql: &str, version: i32) -> Option<(String, Vec<Edit>)> {
         let start = i + 1;
         let mut end = start;
         let marker = format!("{prefix}{}", edits.len());
-        let (replacement, aliases) =
-            if is(i, "returning") && is(start, "with") && is(start + 1, "(") {
-                let mut aliases = json!({});
-                let mut j = start + 2;
-                loop {
-                    let role = word(j).to_ascii_lowercase();
-                    if !matches!(role.as_str(), "old" | "new")
-                        || !aliases[&role].is_null()
-                        || !is(j + 1, "as")
-                    {
-                        return None;
-                    }
-                    j += 2;
-                    let (alias, token) = tokens.get(j)?;
-                    if *token == Token::Uident && is(j + 1, "uescape") {
-                        j += 2;
-                    }
-                    let sql = &sql[alias.start..tokens.get(j)?.0.end];
-                    // Let the grammar fold, truncate and decode Unicode identifiers.
-                    let from = sql_json(&format!("SELECT 1 FROM {sql}"))?;
-                    let [rv] = from["stmts"][0]["stmt"]["SelectStmt"]["fromClause"]
-                        .as_array()?
-                        .as_slice()
-                    else {
-                        return None;
-                    };
-                    aliases[role] = rv["RangeVar"]["relname"].as_str()?.into();
-                    j += 1;
-                    if is(j, ")") {
-                        end = j;
-                        break;
-                    }
-                    if !is(j, ",") {
-                        return None;
-                    }
-                    j += 1;
+        let replacement = if is(i, "do") && is(start, "select") {
+            if is(end + 1, "for") {
+                end += 2;
+                match word(end).to_ascii_lowercase().as_str() {
+                    "update" | "share" => {}
+                    "key" if is(end + 1, "share") => end += 1,
+                    "no" if is(end + 1, "key") && is(end + 2, "update") => end += 2,
+                    _ => return None,
                 }
-                (format!("{marker},"), Some(aliases))
-            } else if (version == 0 || version >= 190000) && is(i, "do") && is(start, "select") {
-                if is(end + 1, "for") {
-                    end += 2;
-                    match word(end).to_ascii_lowercase().as_str() {
-                        "update" | "share" => {}
-                        "key" if is(end + 1, "share") => end += 1,
-                        "no" if is(end + 1, "key") && is(end + 2, "update") => end += 2,
-                        _ => return None,
-                    }
-                }
-                if !is(end + 1, "where") && !is(end + 1, "returning") {
-                    return None;
-                }
-                (format!("UPDATE SET {marker}=0"), None)
-            } else {
-                i += 1;
-                continue;
-            };
+            }
+            if !is(end + 1, "where") && !is(end + 1, "returning") {
+                return None;
+            }
+            format!("UPDATE SET {marker}=0")
+        } else {
+            i += 1;
+            continue;
+        };
         let original = tokens[start].0.start..tokens[end].0.end;
         let replacement = "\n".repeat(sql[original.clone()].matches('\n').count()) + &replacement;
         out.push_str(&sql[cursor..original.start]);
@@ -113,7 +74,6 @@ fn edits(sql: &str, version: i32) -> Option<(String, Vec<Edit>)> {
             parsed_end: out.len(),
             marker,
             replacement,
-            aliases,
         });
         i = end + 1;
     }
@@ -191,29 +151,45 @@ fn walk(v: &mut Value, f: &mut impl FnMut(&mut Value) -> Option<()>) -> Option<(
     Some(())
 }
 
+// Keep the resolver's wire format while using PostgreSQL 18's native aliases.
+pub(super) fn normalize(mut tree: Value, version: i32) -> Option<Value> {
+    walk(&mut tree, &mut |node| {
+        let Some(mut clause) = node.as_object_mut()?.remove("returningClause") else {
+            return Some(());
+        };
+        node["returningList"] = clause["exprs"].take();
+        if let Some(options) = clause["options"].as_array() {
+            if version != 0 && version < 180000 {
+                return None;
+            }
+            let mut aliases = json!({});
+            for entry in options {
+                let option = &entry["ReturningOption"];
+                let role = match option["option"].as_str()? {
+                    "RETURNING_OPTION_OLD" => "old",
+                    "RETURNING_OPTION_NEW" => "new",
+                    _ => return None,
+                };
+                if !aliases[role].is_null() {
+                    return None;
+                }
+                aliases[role] = option["value"].clone();
+            }
+            node["returningAliases"] = aliases;
+        }
+        Some(())
+    })?;
+    Some(tree)
+}
+
 pub(super) fn sql(sql: &str, version: i32) -> Option<Value> {
     let (input, edits) = edits(sql, version)?;
-    let mut tree = sql_json(&input)?;
+    let mut tree = normalize(sql_json(&input)?, version)?;
     let markers: HashMap<_, _> = edits.iter().map(|e| (e.marker.as_str(), e)).collect();
     let mut restored = HashSet::new();
     walk(&mut tree, &mut |n| {
         if let Some(loc) = n["location"].as_u64() {
             n["location"] = original_location(&edits, loc as usize).into();
-        }
-        if let Some(list) = n.get_mut("returningList").and_then(Value::as_array_mut)
-            && list.len() > 1
-        {
-            let fields = &list[0]["ResTarget"]["val"]["ColumnRef"]["fields"];
-            if let Some([field]) = fields.as_array().map(Vec::as_slice)
-                && let Some(e) = field["String"]["sval"]
-                    .as_str()
-                    .and_then(|id| markers.get(id))
-                && let Some(aliases) = &e.aliases
-            {
-                list.remove(0);
-                n["returningAliases"] = aliases.clone();
-                restored.insert(e.marker.as_str());
-            }
         }
         if n["returningList"].as_array().is_some_and(|v| !v.is_empty())
             && let Some(c) = n.get_mut("onConflictClause")
@@ -221,7 +197,6 @@ pub(super) fn sql(sql: &str, version: i32) -> Option<Value> {
             && let Some(e) = target["ResTarget"]["name"]
                 .as_str()
                 .and_then(|id| markers.get(id))
-            && e.aliases.is_none()
             && c["infer"].is_object()
         {
             let start = original_location(
@@ -238,17 +213,40 @@ pub(super) fn sql(sql: &str, version: i32) -> Option<Value> {
     (restored.len() == edits.len()).then_some(tree)
 }
 
-pub(super) fn pl(def: &str, version: i32) -> Option<Result<Value, pg_query::Error>> {
-    if version != 0 && version < 180000 {
+pub(super) fn pl(def: &str, version: i32, error: &str) -> Option<Result<Value, pg_query::Error>> {
+    let namespace =
+        error == "Not implemented (LookupExplicitNamespace only supports pg_catalog and public)";
+    if !namespace && version != 0 && version < 190000 {
         return None;
     }
-    let mut decl = pg_query::parse(def).ok()?.protobuf;
+    let mut decl = pg_query::parse(def, 0).ok()?.protobuf;
     let [stmt] = decl.stmts.as_mut_slice() else {
         return None;
     };
     let Node::CreateFunctionStmt(f) = stmt.stmt.as_mut()?.node.as_mut()? else {
         return None;
     };
+    if namespace {
+        // The standalone parser lacks the server's type catalog. Drop custom
+        // schema qualifiers only in the signature used to parse the body.
+        let args = f
+            .parameters
+            .iter_mut()
+            .filter_map(|p| match p.node.as_mut()? {
+                Node::FunctionParameter(arg) => arg.arg_type.as_mut(),
+                _ => None,
+            });
+        for typ in args.chain(&mut f.return_type) {
+            if let [schema, _] = typ.names.as_slice()
+                && let Some(Node::String(s)) = &schema.node
+                && !matches!(s.sval.as_str(), "pg_catalog" | "public")
+            {
+                typ.names.remove(0);
+            }
+        }
+        let compat = pg_query::deparse(&decl, Default::default()).ok()?;
+        return Some(super::parse_pl(&compat));
+    }
     let opt = f.options.iter_mut().find_map(|o| match o.node.as_mut()? {
         Node::DefElem(d) if d.defname == "as" => Some(d),
         _ => None,
@@ -264,8 +262,8 @@ pub(super) fn pl(def: &str, version: i32) -> Option<Result<Value, pg_query::Erro
     };
     let (input, edits) = edits(&lit.sval, version)?;
     let original = std::mem::replace(&mut lit.sval, input);
-    let compat = pg_query::deparse(&decl).ok()?;
-    let mut tree = match pg_query::parse_plpgsql(&compat) {
+    let compat = pg_query::deparse(&decl, Default::default()).ok()?;
+    let mut tree = match super::parse_pl(&compat) {
         Ok(v) => v,
         Err(err) => return Some(Err(err)),
     };
@@ -348,6 +346,17 @@ mod tests {
         ] {
             assert!(Parser::for_version(ver).sql(sql).is_none(), "{ver}: {sql}");
         }
+    }
+
+    #[test]
+    fn trigger_datums_preserve_sql_literals() {
+        let def = "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM ',{}},'; RETURN NEW; END $$";
+        let tree = Parser::for_version(180000).pl_error(def).unwrap();
+        let body = &tree[0]["PLpgSQL_function"]["action"]["PLpgSQL_stmt_block"]["body"];
+        assert_eq!(
+            body[0]["PLpgSQL_stmt_perform"]["expr"]["PLpgSQL_expr"]["query"],
+            "SELECT ',{}},'"
+        );
     }
 
     #[test]
