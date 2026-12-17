@@ -321,6 +321,11 @@ svg .node-kind {
   border-left: 3px solid var(--accent);
   margin-top: 12px;
 }
+.layout aside h2,
+.proof h3 {
+  /* Give the dependency arrow a fallback before the browser searches system fonts. */
+  font-family: Inter, -apple-system, sans-serif, monospace;
+}
 .path {
   display: flex;
   align-items: center;
@@ -400,9 +405,8 @@ input[type="search"] {
   max-height: 65vh;
   overflow: auto;
 }
-.catalog-section {
-  display: grid;
-  gap: 5px;
+.catalog-section > * + * {
+  margin-top: 5px;
 }
 .catalog-section + .catalog-section {
   margin-top: 10px;
@@ -410,11 +414,11 @@ input[type="search"] {
   border-top: 1px solid var(--rule);
 }
 .catalog-section h3 {
-  margin: 0 0 2px;
+  margin: 0 0 7px;
   color: var(--sub);
 }
 .catalog-section > .list {
-  margin: 0;
+  margin: 5px 0 0;
 }
 .catalog-column {
   margin-inline-start: 14px;

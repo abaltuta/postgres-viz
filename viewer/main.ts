@@ -6,7 +6,7 @@ import {
   type SnapshotObject,
 } from "./snapshot";
 import { SnapshotIndex } from "./snapshot-index";
-import { objectLabel, referenceLabel } from "./reference-label";
+import { identifier, objectLabel, referenceLabel } from "./reference-label";
 import { foldCase } from "./case-fold";
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(value: unknown): void });
@@ -47,6 +47,9 @@ let index: SnapshotIndex;
 let objects = new Map<string, SnapshotObject>();
 let columns = new Map<string, Snapshot["columns"][number]>();
 let columnsByObject = new Map<string, Snapshot["columns"]>();
+const columnNames = new Set<string>();
+let catalogMatches: ReturnType<typeof searchCatalog> | undefined;
+let explorerView: ReturnType<typeof mountExplorer> | undefined;
 let groups = new Map<string, SnapshotObject[]>();
 let pairs: Pair[] = [];
 const hiddenKinds = new Set<SnapshotObject["kind"]>();
@@ -192,6 +195,7 @@ function options(
   select.value = value;
   select.dataset.workspaceControl = JSON.stringify(["select", label]);
   select.onchange = () => activateWorkspaceControl(select, true, () => change(select.value), true);
+  return select;
 }
 function label(id: string): string {
   return referenceLabel(id, objects, columns);
@@ -246,7 +250,7 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   index = nextIndex;
   hostedRevision = nextHostedRevision;
   objects = new Map(next.objects.map((o) => [o.id, o]));
-  columns = new Map(next.columns.map((c) => [c.id, c]));
+  columns = new Map();
   function sameEndpoint(id: string): boolean {
     const oldColumn = previousColumns.get(id);
     if (oldColumn) {
@@ -270,9 +274,15 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     );
   }
   columnsByObject = new Map();
+  columnNames.clear();
+  catalogMatches = undefined;
+  explorerView = undefined;
   for (const c of next.columns) {
-    if (!columnsByObject.has(c.objectId)) columnsByObject.set(c.objectId, []);
-    columnsByObject.get(c.objectId)!.push(c);
+    columns.set(c.id, c);
+    columnNames.add(c.name);
+    const group = columnsByObject.get(c.objectId);
+    if (group) group.push(c);
+    else columnsByObject.set(c.objectId, [c]);
   }
   for (const group of columnsByObject.values()) group.sort((a, b) => a.position - b.position);
   groups = new Map();
@@ -448,7 +458,8 @@ function draw(preservePane = false) {
     else b.removeAttribute("aria-current");
   }
   evidenceHighlights?.delete(evidenceHighlightName);
-  workspace.replaceChildren();
+  if (!objects.size || pane !== ".catalog") explorerView = undefined;
+  if (!explorerView) workspace.replaceChildren();
   disclosures = new Map();
   $<HTMLDetailsElement>("#visibility").hidden = !objects.size || tab === tabs[5];
   if (!objects.size) {
@@ -456,7 +467,12 @@ function draw(preservePane = false) {
     return;
   }
   if (tab === tabs[0]) overview();
-  else if (tab === tabs[5] || tab === tabs[6]) explorer();
+  else if (pane === ".catalog") {
+    if (explorerView) explorerView.update();
+    else explorerView = mountExplorer();
+    explorer(explorerView.main);
+    if (!preservePane) explorerView.catalog.scrollTo(0, 0);
+  }
   else maps();
   if (offsets) workspace.querySelector(pane)?.scrollTo(...offsets);
 }
@@ -638,6 +654,7 @@ function activateWorkspaceControl(
   const key = control.dataset.workspaceControl;
   const restore = key !== undefined && restoreFocus && document.activeElement === control;
   const context = tab;
+  if (!restoreFocus && document.activeElement === control) control.blur();
   activate();
   if (restore && tab === context) workspaceControl(key)?.focus({ preventScroll });
 }
@@ -688,26 +705,45 @@ function maps() {
   const shownPairs = pairs.filter(visiblePair);
   const [main, aside] = layout();
   const tools = el(main, "div", undefined, "tools");
-  options(
+  const picker = options(
     tools,
     "Inspect object",
     data.objects.map((o) => [o.id, label(o.id)]),
     objectId,
-    (id) => openEndpoint(id),
+    (id) => inspect(id),
   );
+  let resize = () => {};
+  let highlight = () => {};
+  function inspect(id: string, link?: Pair) {
+    objectId = id;
+    columnId = "";
+    selectedPath = undefined;
+    pair = link;
+    if (picker.value !== id) picker.value = id;
+    highlight();
+    aside.replaceChildren();
+    disclosures.clear();
+    evidenceHighlights?.delete(evidenceHighlightName);
+    mapDetails(aside, inspectPair);
+  }
+  function inspectPair(p: Pair) {
+    inspect(p.source, p);
+  }
+  function scale(value: number) {
+    zoom = value;
+    resize();
+    pan.scrollTo(0, 0);
+  }
   if (tab !== tabs[4]) {
     mapButton(tools, "Zoom out", "zoom-out", () => {
-      zoom = Math.max(0.5, zoom - 0.25);
-      draw();
+      scale(Math.max(0.5, zoom - 0.25));
     });
     mapButton(tools, "Fit", "fit", () => {
       fit = true;
-      zoom = 1;
-      draw();
+      scale(1);
     });
     mapButton(tools, "Zoom in", "zoom-in", () => {
-      zoom = Math.min(4, zoom + 0.25);
-      draw();
+      scale(Math.min(4, zoom + 0.25));
     });
   }
   const legend = el(main, "div", undefined, "key");
@@ -719,6 +755,22 @@ function maps() {
   if (!ordered.length) el(pan, "p", "No visible objects.", "muted");
   else if (tab === tabs[4]) {
     const board = el(pan, "div", undefined, "board");
+    const outgoing = new Map<string, Pair[]>();
+    for (const p of shownPairs) {
+      const links = outgoing.get(p.source);
+      if (links) links.push(p);
+      else outgoing.set(p.source, [p]);
+    }
+    highlight = () => {
+      for (const active of board.querySelectorAll('[aria-pressed="true"]'))
+        active.setAttribute("aria-pressed", "false");
+      workspaceControl(JSON.stringify(["object", objectId]))?.setAttribute("aria-pressed", "true");
+      if (pair)
+        workspaceControl(JSON.stringify(["pair", pair.source, pair.target]))?.setAttribute(
+          "aria-pressed",
+          "true",
+        );
+    };
     for (const [name, items] of shownGroups) {
       const tile = el(board, "section", undefined, "tile");
       tile.style.setProperty("--swatch", swatch(name));
@@ -729,17 +781,17 @@ function maps() {
           row,
           objectLabel(o, objects, false),
           JSON.stringify(["object", o.id]),
-          () => openEndpoint(o.id),
+          () => inspect(o.id),
           "entry",
           o.id === objectId,
           [o.id],
         );
-        for (const p of shownPairs.filter((p) => p.source === o.id))
+        for (const p of outgoing.get(o.id) ?? [])
           mapButton(
             row,
             "→ " + label(p.target),
             JSON.stringify(["pair", p.source, p.target]),
-            () => openPair(p),
+            () => inspectPair(p),
             "entry",
             p === pair,
             [p.source, p.target],
@@ -784,7 +836,7 @@ function maps() {
       const g = svgButton(
         marks,
         label(o.id),
-        () => openEndpoint(o.id),
+        () => inspect(o.id),
         "",
         JSON.stringify(["object", o.id]),
         [o.id],
@@ -824,13 +876,13 @@ function maps() {
     const touches = (p: Pair) =>
       pair ? p === pair : p.source === objectId || p.target === objectId;
     const directed = new Set(orbit ? shownPairs.map((p) => JSON.stringify([p.source, p.target])) : []);
-    for (const p of shownPairs.sort((a, b) => Number(touches(a)) - Number(touches(b)))) {
+    const links = shownPairs.map((p) => {
       const a = positions.get(p.source)!,
         b = positions.get(p.target)!;
       const g = svgButton(
         wires,
         label(p.source) + " → " + label(p.target),
-        () => openPair(p),
+        () => inspectPair(p),
         touches(p) ? "" : "dim",
         JSON.stringify(["pair", p.source, p.target]),
         [p.source, p.target],
@@ -863,23 +915,72 @@ function maps() {
         svg(g, "path", { d, class: "wire" + (touches(p) ? " selected" : "") });
         svg(g, "path", { d, class: "hit" });
       }
+      return { p, g, active: touches(p) };
+    });
+    let previous = objectId;
+    function mark(id: string, active: boolean) {
+      const circle = workspaceControl(JSON.stringify(["object", id]))?.querySelector("circle");
+      circle?.setAttribute("r", active ? "6" : "4");
+      circle?.setAttribute("stroke", active ? "var(--accent)" : "var(--surface)");
     }
-    if (fit) {
-      const bounds = marks.getBBox();
-      const padding = 8;
-      const left = Math.min(0, bounds.x - padding);
-      const top = Math.min(0, bounds.y - padding);
-      const fittedWidth = Math.max(width, bounds.x + bounds.width + padding) - left;
-      const fittedHeight = Math.max(height, bounds.y + bounds.height + padding) - top;
-      const widthAtMaxHeight = (zoom * fittedWidth) / fittedHeight;
-      root.setAttribute("viewBox", `${left} ${top} ${fittedWidth} ${fittedHeight}`);
-      root.style.width = `min(${zoom * 100}%, calc(var(--pan-max-height) * ${widthAtMaxHeight}))`;
-      root.style.minWidth = "0";
-    } else {
-      root.style.width = zoom * 100 + "%";
-      root.style.minWidth = (orbit ? 640 : width) * zoom + "px";
-    }
+    highlight = () => {
+      if (previous !== objectId && !matrix) {
+        mark(previous, false);
+        mark(objectId, true);
+      }
+      previous = objectId;
+      // Put deselected links back in snapshot order, then raise active links
+      // so crossing paths keep the same hit targets as a fresh render.
+      let next: SVGGElement | null = null;
+      for (let i = links.length - 1; i >= 0; i--) {
+        const link = links[i]!;
+        const { p, g } = link;
+        const active = touches(p);
+        if (link.active !== active) {
+          link.active = active;
+          g.setAttribute("class", active ? "" : "dim");
+          if (matrix)
+            g.querySelector("rect")!.setAttribute(
+              "fill",
+              active ? "var(--accent)" : swatch(objects.get(p.source)!.schema),
+            );
+          else g.querySelector(".wire")!.classList.toggle("selected", active);
+          if (!active) wires.insertBefore(g, next);
+        }
+        if (!active) next = g;
+      }
+      for (const { g, active } of links) if (active) wires.append(g);
+    };
+    highlight();
+    let fitted: { width: number; height: number } | undefined;
+    resize = () => {
+      if (fit && !fitted) {
+        // Measure at the original scale. Text bounds can round differently after zoom.
+        root.removeAttribute("style");
+        const bounds = marks.getBBox();
+        const padding = 8;
+        const left = Math.min(0, bounds.x - padding);
+        const top = Math.min(0, bounds.y - padding);
+        fitted = {
+          width: Math.max(width, bounds.x + bounds.width + padding) - left,
+          height: Math.max(height, bounds.y + bounds.height + padding) - top,
+        };
+        root.setAttribute("viewBox", `${left} ${top} ${fitted.width} ${fitted.height}`);
+      }
+      if (fitted) {
+        const widthAtMaxHeight = (zoom * fitted.width) / fitted.height;
+        root.style.width = `min(${zoom * 100}%, calc(var(--pan-max-height) * ${widthAtMaxHeight}))`;
+        root.style.minWidth = "0";
+      } else {
+        root.style.width = zoom * 100 + "%";
+        root.style.minWidth = (orbit ? 640 : width) * zoom + "px";
+      }
+    };
+    resize();
   }
+  mapDetails(aside, inspectPair);
+}
+function mapDetails(aside: HTMLElement, select: (pair: Pair) => void) {
   el(aside, "small", pair ? "Directed dependency" : "Selected object");
   el(aside, "h2", pair ? label(pair.source) + " → " + label(pair.target) : label(objectId));
   if (pair) for (const rel of pair.relationships) evidence(aside, rel, "pair");
@@ -890,7 +991,7 @@ function maps() {
     const list = el(aside, "div", undefined, "list");
     const links = pairs.filter((p) => p.source === objectId || p.target === objectId);
     for (const p of links)
-      button(list, label(p.source) + " → " + label(p.target), () => openPair(p), "entry");
+      button(list, label(p.source) + " → " + label(p.target), () => select(p), "entry");
     if (!links.length) el(list, "p", "No object links.", "muted");
   }
 }
@@ -915,7 +1016,7 @@ function evidence(
         label(rel.constraintId) +
         (rel.position === undefined ? "" : " · position " + rel.position),
     );
-  const records = data.evidence.filter((e) => e.relationshipId === rel.id);
+  const records = index.evidenceFor(rel);
   function capturedDefinition(owner: string, sql: string, record?: Evidence) {
     const details = el(proof, "details");
     const summary = el(details, "summary", "Captured definition");
@@ -974,7 +1075,7 @@ function evidence(
   if (!records.length) {
     const def =
       rel.kind === "selects" && columns.has(rel.source)
-        ? data.definitions.find((d) => d.ownerId === index.owner(rel.source))
+        ? index.definition(index.owner(rel.source))
         : undefined;
     if (def) capturedDefinition(def.ownerId, def.sql);
     else el(proof, "p", "No SQL occurrence captured.", "muted");
@@ -983,7 +1084,7 @@ function evidence(
   for (const rec of records) {
     el(proof, "small", label(rec.ownerId) + " · " + rec.provenance);
     if (rec.snippet) el(proof, "pre", rec.snippet);
-    const def = data.definitions.find((d) => d.ownerId === rec.ownerId);
+    const def = index.definition(rec.ownerId);
     if (def) capturedDefinition(def.ownerId, def.sql, rec);
     if (host && snapshotRevision !== undefined)
       button(proof, "Open SQL in editor", () =>
@@ -992,7 +1093,41 @@ function evidence(
   }
 }
 
-function explorer() {
+function searchCatalog(term: string) {
+  const visible: SnapshotObject[] = [];
+  const matches = new Map<string, Snapshot["columns"]>();
+  const dot = term.indexOf(".");
+  const prefix = term.slice(0, dot);
+  const singleDot = term.lastIndexOf(".") === dot;
+  const quoted = term.includes('"');
+  // Views often repeat the same column names across many relations.
+  const names = new Set<string>();
+  for (const name of columnNames) {
+    if (dot >= 0 && !name.includes(".")) continue;
+    if (foldCase(name).includes(term) || (quoted && foldCase(identifier(name)).includes(term))) {
+      names.add(name);
+    }
+  }
+  for (const object of data.objects) {
+    const owner = foldCase(label(object.id));
+    const columns = columnsByObject.get(object.id) ?? [];
+    // A match spanning the separator must start in the owner or at the dot.
+    const across = dot >= 0 && (singleDot ? owner.endsWith(prefix) : owner.includes(prefix));
+    const whole = owner.includes(term);
+    if (!whole && !across && !names.size) continue;
+    const hits = whole
+      ? columns
+      : columns.filter(({ name }) =>
+          names.has(name) || (across && (owner + "." + foldCase(identifier(name))).includes(term)),
+        );
+    if (!whole && !hits.length) continue;
+    visible.push(object);
+    matches.set(object.id, hits);
+  }
+  return { term, visible, matches };
+}
+
+function mountExplorer() {
   const [side, main] = layout("explorer");
   el(side, "h2", "Objects and columns");
   const search = el(side, "input");
@@ -1001,15 +1136,11 @@ function explorer() {
   search.setAttribute("aria-label", search.placeholder);
   search.value = filter;
   const catalog = el(side, "div", undefined, "catalog");
-  const matchesLabel = (id: string, term: string) => !term || foldCase(label(id)).includes(term);
-  const matchesColumn = (column: Snapshot["columns"][number], term: string) =>
-    matchesLabel(column.id, term) || foldCase(column.name).includes(term);
-  const matchesObject = (id: string, term: string) =>
-    matchesLabel(id, term) || columnsByObject.get(id)?.some((column) => matchesColumn(column, term));
   function selectResult(event: MouseEvent, id: string) {
     const pointer = event.detail > 0;
     const previous = event.currentTarget as HTMLButtonElement;
     const restoreFocus = !pointer && document.activeElement === previous;
+    if (pointer) previous.blur();
     const expands = !filter && id !== objectId && !columns.has(id);
     const scrollLeft = catalog.scrollLeft;
     const offset = pointer
@@ -1031,13 +1162,27 @@ function explorer() {
       );
     }
   }
+  function appendColumns(row: HTMLElement, cols: Snapshot["columns"]) {
+    for (const c of cols) {
+      const cb = button(
+        row,
+        c.name,
+        (event) => selectResult(event, c.id),
+        "entry catalog-column",
+        columnId === c.id,
+      );
+      bindWorkspaceControl(cb, JSON.stringify(["catalog", c.id]), [c.id]);
+      el(cb, "small", c.type);
+    }
+  }
   function list() {
     catalog.replaceChildren();
     const term = foldCase(filter);
-    const visible = data.objects.filter((o) => matchesObject(o.id, term));
-    catalogSections(catalog, visible, (group, o) => {
-      const cols = columnsByObject.get(o.id) ?? [];
-      const matches = matchesLabel(o.id, term);
+    if (!term) catalogMatches = undefined;
+    else if (catalogMatches?.term !== term) catalogMatches = searchCatalog(term);
+    const results = catalogMatches;
+    catalogSections(catalog, results?.visible ?? data.objects, (group, o) => {
+      const cols = (results?.matches ?? columnsByObject).get(o.id) ?? [];
       const row = el(group, "div", undefined, "list");
       const object = button(
         row,
@@ -1047,19 +1192,7 @@ function explorer() {
         objectId === o.id && !columnId,
       );
       bindWorkspaceControl(object, JSON.stringify(["catalog", o.id]), [o.id]);
-      if (objectId === o.id || term)
-        for (const c of cols) {
-          if (!matches && !matchesColumn(c, term)) continue;
-          const cb = button(
-            row,
-            c.name,
-            (event) => selectResult(event, c.id),
-            "entry catalog-column",
-            columnId === c.id,
-          );
-          bindWorkspaceControl(cb, JSON.stringify(["catalog", c.id]), [c.id]);
-          el(cb, "small", c.type);
-        }
+      if (objectId === o.id || term) appendColumns(row, cols);
     });
     if (!catalog.childElementCount) el(catalog, "p", "No matching objects or columns.", "muted");
   }
@@ -1068,6 +1201,31 @@ function explorer() {
     filter = search.value;
     list();
   };
+  let expanded = objectId;
+  let selected = columnId || objectId;
+  const entry = (id: string) => workspaceControl(JSON.stringify(["catalog", id]));
+  function update() {
+    main.replaceChildren();
+    const next = columnId || objectId;
+    if (search.value !== filter) {
+      search.value = filter;
+      list();
+    } else if (next !== selected) {
+      entry(selected)?.setAttribute("aria-pressed", "false");
+      if (!filter && expanded !== objectId) {
+        const previous = entry(expanded)!;
+        previous.parentElement!.replaceChildren(previous);
+        appendColumns(entry(objectId)!.parentElement!, columnsByObject.get(objectId) ?? []);
+      }
+      entry(next)?.setAttribute("aria-pressed", "true");
+    }
+    expanded = objectId;
+    selected = next;
+  }
+  return { main, catalog, update };
+}
+
+function explorer(main: HTMLElement) {
   const root = columnId || objectId;
   const visual = tab === tabs[6];
   const selectionHidden = visual && !visibleEndpoint(root);
@@ -1078,12 +1236,13 @@ function explorer() {
   heading.tabIndex = -1;
   bindWorkspaceControl(heading, JSON.stringify(["explorer-heading", root]), [root]);
   function exploreHop(id: string) {
-    const term = foldCase(filter);
     const column = columns.get(id);
-    const visible = column
-      ? matchesLabel(column.objectId, term) || matchesColumn(column, term)
-      : matchesObject(id, term);
-    if (!visible) filter = "";
+    if (catalogMatches) {
+      const visible = column
+        ? catalogMatches.matches.get(column.objectId)?.includes(column)
+        : catalogMatches.matches.has(id);
+      if (!visible) filter = "";
+    }
     openEndpoint(id);
     const selected = workspaceControl(JSON.stringify(["catalog", id]))!;
     const nextCatalog = selected.closest(".catalog")!;
@@ -1358,7 +1517,7 @@ function explorer() {
       evidence(main, rel, "hop " + i);
     }
   }
-  const definition = data.definitions.find((d) => d.ownerId === root);
+  const definition = index.definition(root);
   const unresolved = data.diagnostics.unresolved.filter((ref) => ref.ownerId === root);
   if (unresolved.length) {
     const section = el(main, "section", undefined, "routine-diagnostics");
@@ -1381,16 +1540,16 @@ function explorer() {
       signature: [definition.sql],
     });
   }
-  const keyPairs = data.relationships
-    .filter((r) => r.kind === "fk" && r.constraintId === root)
-    .sort((a, b) => a.position! - b.position!);
+  const keyPairs = index.foreignKey(root);
   if (keyPairs.length) {
     el(main, "h3", "Foreign key columns");
     for (const rel of keyPairs) evidence(main, rel, "foreign key");
   }
-  const locals = (columnId ? index.columnReferences(columnId) : data.relationships).filter(
-    (r) => index.owner(r.source) === objectId && index.owner(r.target) === objectId,
-  );
+  const locals = columnId
+    ? index.columnReferences(columnId).filter(
+        (r) => index.owner(r.source) === objectId && index.owner(r.target) === objectId,
+      )
+    : index.localReferences(objectId);
   if (locals.length) {
     const details = el(main, "details");
     const summary = el(details, "summary", "Same-object details (" + locals.length + ")");

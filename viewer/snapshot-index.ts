@@ -1,29 +1,66 @@
-import type { Relationship, Snapshot, SnapshotColumn, SnapshotObject } from "./snapshot";
+import type {
+  Definition,
+  Evidence,
+  Relationship,
+  Snapshot,
+  SnapshotColumn,
+  SnapshotObject,
+} from "./snapshot";
+
+function append<T>(index: Map<string, T[]>, key: string, value: T) {
+  const group = index.get(key);
+  if (group) group.push(value);
+  else index.set(key, [value]);
+}
 
 export class SnapshotIndex {
   private objects = new Set<string>();
   private owners = new Map<string, string>();
   private incoming = new Map<string, Relationship[]>();
   private outgoing = new Map<string, Relationship[]>();
+  private definitions = new Map<string, Definition>();
+  private byOwner = new Map<string, Evidence[]>();
+  private evidence = new Map<string, Evidence[]>();
+  private local = new Map<string, Relationship[]>();
+  private keys = new Map<string, Relationship[]>();
   constructor(private snapshot: Snapshot) {
+    for (const d of snapshot.definitions) this.definitions.set(d.ownerId, d);
+    for (const record of snapshot.evidence) append(this.byOwner, record.ownerId, record);
     for (const o of snapshot.objects) {
       this.objects.add(o.id);
       this.owners.set(o.id, o.parentId ?? o.id);
     }
     for (const c of snapshot.columns) this.owners.set(c.id, c.objectId);
     for (const edge of snapshot.relationships) {
-      for (const [index, id] of [
-        [this.incoming, edge.target],
-        [this.outgoing, edge.source],
-      ] as const) {
-        const group = index.get(id);
-        if (group) group.push(edge);
-        else index.set(id, [edge]);
-      }
+      append(this.incoming, edge.target, edge);
+      append(this.outgoing, edge.source, edge);
+      const owner = this.owner(edge.source);
+      if (this.owner(edge.target) === owner) append(this.local, owner, edge);
+      if (edge.kind === "fk") append(this.keys, edge.constraintId!, edge);
     }
+    for (const edges of this.keys.values()) edges.sort((a, b) => a.position! - b.position!);
   }
   owner(id: string): string {
     return this.owners.get(id) ?? id;
+  }
+  definition(owner: string) {
+    return this.definitions.get(owner);
+  }
+  evidenceFor(edge: Relationship): readonly Evidence[] {
+    // Validation guarantees that the source owns every occurrence. Only split
+    // an owner's records into per-edge lists when its evidence is inspected.
+    const records = this.byOwner.get(edge.source);
+    if (records) {
+      for (const record of records) append(this.evidence, record.relationshipId, record);
+      this.byOwner.delete(edge.source);
+    }
+    return this.evidence.get(edge.id) ?? [];
+  }
+  localReferences(owner: string): readonly Relationship[] {
+    return this.local.get(owner) ?? [];
+  }
+  foreignKey(constraint: string): readonly Relationship[] {
+    return this.keys.get(constraint) ?? [];
   }
   inventory(schema?: string): SnapshotObject[] {
     return this.snapshot.objects.filter((o) => schema === undefined || o.schema === schema);

@@ -196,7 +196,7 @@ export function readSnapshot(value: unknown): Snapshot {
       );
     }
   const columns = new Map<string, string>();
-  const positions = new Set<string>();
+  const positions = new Map<string, Set<number>>();
   for (const c of rows(root, "columns")) {
     const id = string(c, "id");
     unique(id, ids);
@@ -206,9 +206,10 @@ export function readSnapshot(value: unknown): Snapshot {
     string(c, "type");
     string(c, "name");
     check(position(c.position), "invalid column position");
-    const key = JSON.stringify([owner, c.position]);
-    check(!positions.has(key), "duplicate column position " + c.position + " on " + owner);
-    positions.add(key);
+    let seen = positions.get(owner);
+    if (!seen) positions.set(owner, (seen = new Set()));
+    check(!seen.has(c.position), "duplicate column position " + c.position + " on " + owner);
+    seen.add(c.position);
   }
   const endpoints = new Set(ids);
   const relationships = new Map<string, string>();

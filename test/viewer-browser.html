@@ -290,7 +290,12 @@
       ],
     });
     nav(5);
+    const unchangedEntry = doc.querySelector(".catalog button");
     clickText(".catalog button", "total");
+    assert(
+      unchangedEntry === doc.querySelector(".catalog button"),
+      "Selecting a column should retain the mounted catalog",
+    );
     const pathTo = (...labels) =>
       [...doc.querySelectorAll(".path")]
         .map((row) => [...row.querySelectorAll("button")])
@@ -652,6 +657,23 @@
     hostNav.focus();
     publish(renamed);
     assert(hd.activeElement === hostNav, "Refreshing a populated Explorer search should retain navigation focus");
+    const changed = structuredClone(renamed);
+    changed.columns[0].name = 'price."Net"';
+    publish(changed);
+    assert(
+      hd.querySelector(".catalog-column")?.firstChild.textContent === 'price."Net"',
+      "A preserved search must show the replacement snapshot's columns",
+    );
+    for (const term of ['price."Net"', 'orders."price.""net"""', 'lic.orders."price.', '.""net']) {
+      activeSearch().value = term;
+      activeSearch().dispatchEvent(new hw.Event("input"));
+      assert(
+        hd.querySelector(".catalog-column")?.firstChild.textContent === 'price."Net"',
+        "Missing quoted column for " + term,
+      );
+    }
+    publish(renamed);
+    assert(!hd.querySelector(".catalog-column"), "A replaced column must leave search results");
     activeSearch().value = "";
     activeSearch().dispatchEvent(new hw.Event("input"));
     [...hd.querySelectorAll(".catalog button")].find((b) => b.textContent.startsWith("amount")).click();
@@ -1004,8 +1026,10 @@
     scrollMatrixToEnd();
     const zoomButton = (label) =>
       [...hd.querySelectorAll("button")].find((b) => b.textContent === label);
+    const matrixBeforeFit = matrixPanel().querySelector("svg");
     zoomButton("Fit").focus();
     zoomButton("Fit").click();
+    assert(matrixPanel().querySelector("svg") === matrixBeforeFit, "Fit should reuse the matrix");
     assert(hd.activeElement === zoomButton("Fit"), "Keyboard Fit should keep focus");
     const fitted = matrixPanel();
     const dimensions = fitted.querySelector("svg").getBoundingClientRect();

@@ -1,6 +1,6 @@
 import type { Snapshot, SnapshotObject } from "./snapshot";
 
-function identifier(name: string): string {
+export function identifier(name: string): string {
   return /^[a-z_][a-z0-9_$]*$/.test(name) ? name : '"' + name.replaceAll('"', '""') + '"';
 }
 

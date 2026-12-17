@@ -56,6 +56,17 @@ assert.throws(
   /FK.*position/i,
 );
 const index = new SnapshotIndex(fixture);
+const repeated = { ...fixture.evidence[0]!, id: "repeat" };
+const occurrences = new SnapshotIndex({
+  ...fixture,
+  evidence: [...fixture.evidence, repeated],
+});
+const reads = fixture.relationships.find((r) => r.id === "reads")!;
+assert.deepEqual(occurrences.evidenceFor({ ...reads, id: "absent" }), []);
+assert.deepEqual(occurrences.evidenceFor(reads), [fixture.evidence[0], repeated]);
+assert.deepEqual(occurrences.evidenceFor(reads), [fixture.evidence[0], repeated]);
+assert.deepEqual(index.evidenceFor(reads), [fixture.evidence[0]]);
+assert.equal(index.definition("f"), fixture.definitions.find((d) => d.ownerId === "f"));
 const dependency = readSnapshot({
   ...fixture,
   relationships: [
@@ -77,6 +88,9 @@ const policy = readSnapshot({
   ],
 });
 const policyIndex = new SnapshotIndex(policy);
+assert.deepEqual(policyIndex.localReferences("t").map((edge) => edge.id), ["fk", "policy-read"]);
+assert.deepEqual(policyIndex.foreignKey("k").map((edge) => edge.id), ["fk"]);
+assert.deepEqual(policyIndex.foreignKey("policy"), []);
 assert(policyIndex.columnReferences("a").some((edge) => edge.id === "policy-read"));
 assert(policyIndex.neighborhood("f", "incoming", 1).some(([edge]) => edge?.id === "policy-call"));
 assert.deepEqual(
