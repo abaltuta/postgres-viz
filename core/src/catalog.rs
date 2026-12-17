@@ -369,27 +369,10 @@ impl Rows {
 }
 
 fn sort_catalog_rows<V, P: Ord>(rows: &mut [V], key: impl Fn(&V) -> (&str, P)) {
-    if rows.len() < 2 {
-        return;
-    }
-    let mut order: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| (key(row), index))
-        .collect();
-    order.sort_unstable();
-    let mut order: Vec<_> = order.into_iter().map(|(_, index)| index).collect();
-    // Follow each cycle in the permutation and mark its sorted slots.
-    for start in 0..order.len() {
-        let mut current = start;
-        while order[current] != start {
-            let next = order[current];
-            rows.swap(current, next);
-            order[current] = current;
-            current = next;
-        }
-        order[current] = current;
-    }
+    rows.sort_by_cached_key(|row| {
+        let (owner, position) = key(row);
+        (owner.to_owned(), position)
+    });
 }
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
