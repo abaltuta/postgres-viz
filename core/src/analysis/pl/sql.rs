@@ -1,5 +1,38 @@
 use super::{Source, State, Value, array, text};
 
+#[test]
+fn calls_distinguish_column_and_whole_row_overloads() {
+    use super::super::{Parser, analyze, query, tests::fixture};
+    use serde_json::json;
+
+    let body =
+        "BEGIN PERFORM s.pick(e.actor) FROM s.events e; PERFORM s.pick(e) FROM s.events e; END";
+    let mut cap = fixture("plpgsql", body);
+    cap.snapshot["columns"][1]["typeOID"] = json!("23");
+    cap.metadata
+        .push(("type_shape".into(), json!({"relation":"r1","oid":"50001"})));
+    // A competing cast requires resolving the exact input type for each call.
+    cap.metadata.push((
+        "call_type".into(),
+        json!({"schema":"s","name":"pick","oid":"50002","castTarget":true}),
+    ));
+    for (id, oid) in [("scalar", "23"), ("whole", "50001")] {
+        cap.metadata.push((
+            "routine".into(),
+            json!({"id":id,"kind":"f","schema":"s","name":"pick","inputCount":1,"inputTypes":oid,"argTypes":[oid]}),
+        ));
+    }
+    let changes = analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
+    assert!(changes.diagnostics.is_empty());
+    let targets: Vec<_> = changes
+        .edges
+        .iter()
+        .filter(|edge| edge["kind"] == "calls")
+        .map(|edge| text(edge, "target"))
+        .collect();
+    assert_eq!(targets, ["scalar", "whole"]);
+}
+
 struct Binding {
     name: String,
     relation: Option<String>,
@@ -21,7 +54,7 @@ impl State<'_, '_> {
     pub(super) fn procedure(&mut self, f: &Value, source: &Source) -> Option<()> {
         let parts = names(&f["funcname"])?;
         let catalog = self.catalog.calls();
-        let (diags, target) = catalog.parsed_call(self.capture, self.routine, f, true, &[])?;
+        let (diags, target) = catalog.parsed_call(self.capture, self.routine, f, true, None)?;
         self.changes.diagnostics.extend(diags);
         let Some((id, slots)) = target else {
             return self.expr(&f["args"], source, None);
@@ -230,7 +263,8 @@ impl State<'_, '_> {
         if parts.len() > 2 {
             return None;
         }
-        let mut types = Vec::new();
+        let catalog = self.catalog.calls();
+        let mut arg_type = None;
         if argc == 1 {
             let arg = &n["args"][0];
             let actual = arg["NamedArgExpr"].get("arg").unwrap_or(arg);
@@ -269,34 +303,22 @@ impl State<'_, '_> {
                     {
                         return None;
                     }
-                    if let Some(shape) = self
-                        .capture
-                        .inventory("type_shape")
-                        .find(|v| v["relation"] == row)
-                    {
-                        types.push(shape["oid"].as_str()?.to_owned());
-                    }
+                    arg_type = catalog.relation_types.get(row).copied();
                 } else if let [proof] = &self.changes.proofs[before..] {
                     let id = proof["relationshipId"].as_str()?.rsplit('|').next()?;
-                    if let Some((_, oid)) = self
-                        .capture
-                        .column_types()
-                        .find(|(column, _)| *column == id)
-                    {
-                        types.push(oid.to_owned());
-                    }
+                    arg_type = catalog.columns.get(id).copied();
                 }
             }
-            if types.is_empty()
+            if arg_type.is_none()
                 && actual.get("A_Const").is_none()
                 && actual.get("TypeCast").is_none()
-                && self.catalog.calls().has_type(name)
+                && catalog.has_type(name)
             {
                 return None;
             }
         }
-        let catalog = self.catalog.calls();
-        let (diags, target) = catalog.parsed_call(self.capture, self.routine, n, false, &types)?;
+        let (diags, target) =
+            catalog.parsed_call(self.capture, self.routine, n, false, arg_type)?;
         self.changes.diagnostics.extend(diags);
         if let Some((id, _)) = target {
             self.proof(

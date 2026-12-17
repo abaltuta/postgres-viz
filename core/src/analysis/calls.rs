@@ -3,7 +3,7 @@ use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 
 struct Parameter<'a> {
     name: &'a str,
@@ -94,8 +94,8 @@ pub(in crate::analysis) struct Catalog<'a> {
     names: OnceCell<RoutineNames<'a>>,
     types: OnceCell<CallTypes<'a>>,
     pub(super) shapes: HashMap<&'a str, &'a Value>,
-    pub(super) columns: HashMap<&'a str, &'a str>,
-    pub(super) relation_types: HashMap<&'a str, &'a str>,
+    pub(in crate::analysis) columns: HashMap<&'a str, &'a str>,
+    pub(in crate::analysis) relation_types: HashMap<&'a str, &'a str>,
     casts: OnceCell<CastMap<'a>>,
     ancestors: HashSet<(&'a str, &'a str)>,
     implicit: HashSet<(&'a str, &'a str)>,
@@ -107,19 +107,8 @@ type CastMap<'a> = HashMap<(&'a str, &'a str), &'a str>;
 
 #[derive(Default)]
 struct CallTypes<'a> {
-    names: HashMap<Cow<'a, str>, TypeGroup<'a>>,
+    names: HashMap<Cow<'a, str>, Vec<NamedType<'a>>>,
     by_oid: HashMap<Cow<'a, str>, TypeFlags>,
-}
-
-struct TypeGroup<'a> {
-    first: NamedType<'a>,
-    rest: Vec<NamedType<'a>>,
-}
-
-impl<'a> TypeGroup<'a> {
-    fn iter(&self) -> impl Iterator<Item = &NamedType<'a>> {
-        std::iter::once(&self.first).chain(&self.rest)
-    }
 }
 
 struct NamedType<'a> {
@@ -137,15 +126,10 @@ impl<'a> CallTypes<'a> {
     fn insert(&mut self, name: Cow<'a, str>, row: NamedType<'a>, flags: TypeFlags) {
         self.by_oid
             .insert(row.oid.clone().unwrap_or_default(), flags);
-        match self.names.entry(name) {
-            Entry::Occupied(mut entry) => entry.get_mut().rest.push(row),
-            Entry::Vacant(entry) => {
-                entry.insert(TypeGroup {
-                    first: row,
-                    rest: Vec::new(),
-                });
-            }
-        }
+        self.names
+            .entry(name)
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(row);
     }
 }
 
@@ -385,7 +369,7 @@ fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<
                     }
                 }
                 None
-            } else if group.rest.is_empty() {
+            } else if group.len() == 1 {
                 by_schema("pg_catalog")
             } else {
                 None
@@ -839,7 +823,7 @@ impl Catalog<'_> {
         owner: &Value,
         f: &Value,
         procedure: bool,
-        types: &[String],
+        arg_type: Option<&str>,
     ) -> Option<CallResult> {
         let lookup = Lookup {
             calls: self,
@@ -848,12 +832,7 @@ impl Catalog<'_> {
             mode: Mode::Routine,
             existing: None,
         };
-        let rows = typed_candidates(
-            &lookup,
-            f,
-            types.first().map(String::as_str).filter(|s| !s.is_empty()),
-            procedure,
-        );
+        let rows = typed_candidates(&lookup, f, arg_type.filter(|s| !s.is_empty()), procedure);
         let ids = exported_ids(&rows);
         match ids.as_slice() {
             [] => Some((vec![], None)),
