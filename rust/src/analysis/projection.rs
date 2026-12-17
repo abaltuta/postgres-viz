@@ -15,6 +15,29 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 use std::rc::Rc;
 
+#[cfg(test)]
+#[path = "../../bench/projection.rs"]
+mod bench;
+
+#[test]
+fn projection_locations_count_utf16_units_and_clamp_at_line_end() {
+    let sql = "😀a🗺é\n東京\n\nend";
+    let source = Source::new(sql);
+    let mut start = 0;
+    for (row, line) in sql.split('\n').enumerate() {
+        for col in (0..=line.chars().count() + 2).rev() {
+            let prefix = line.chars().take(col).collect::<String>();
+            assert_eq!(
+                source.position(Location::new(row as u64 + 1, col as u64 + 1)),
+                Some(sql[..start + prefix.len()].encode_utf16().count())
+            );
+        }
+        start += line.len() + 1;
+    }
+    assert_eq!(source.position(Location::new(0, 1)), None);
+    assert_eq!(source.position(Location::new(1, 0)), None);
+}
+
 fn text<'a>(v: &'a impl JsonValue, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
@@ -438,7 +461,8 @@ struct Source<'a> {
 struct Line<'a> {
     sql: &'a str,
     offset: usize,
-    ascii: bool,
+    chars: usize,
+    supplementary: Vec<usize>,
     snippet: Option<Rc<str>>,
 }
 
@@ -478,16 +502,25 @@ impl<'a> Source<'a> {
             .split('\n')
             .map(|line| {
                 let start = offset;
-                let ascii = line.is_ascii();
-                offset += if ascii {
-                    line.len()
-                } else {
-                    line.encode_utf16().count()
-                } + 1;
+                // Parser columns count Unicode scalars. Only supplementary
+                // characters add an extra UTF-16 unit to evidence offsets.
+                let mut supplementary = Vec::new();
+                let mut chars = line.len();
+                if !line.is_ascii() {
+                    chars = 0;
+                    for ch in line.chars() {
+                        if ch.len_utf16() == 2 {
+                            supplementary.push(chars);
+                        }
+                        chars += 1;
+                    }
+                }
+                offset += chars + supplementary.len() + 1;
                 Line {
                     sql: line,
                     offset: start,
-                    ascii,
+                    chars,
+                    supplementary,
                     snippet: None,
                 }
             })
@@ -499,18 +532,8 @@ impl<'a> Source<'a> {
             .lines
             .get(usize::try_from(loc.line).ok()?.checked_sub(1)?)?;
         let col = usize::try_from(loc.column).ok()?.checked_sub(1)?;
-        if line.ascii {
-            return Some(line.offset + col.min(line.sql.len()));
-        }
-        Some(
-            line.offset
-                + line
-                    .sql
-                    .chars()
-                    .take(col)
-                    .map(char::len_utf16)
-                    .sum::<usize>(),
-        )
+        let col = col.min(line.chars);
+        Some(line.offset + col + line.supplementary.partition_point(|&i| i < col))
     }
 
     fn snippet(&mut self, loc: Location, snippets: &mut HashSet<Rc<str>>) -> Option<Rc<str>> {

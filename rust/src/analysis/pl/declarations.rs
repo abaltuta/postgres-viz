@@ -34,6 +34,17 @@ pub(super) fn scan(body: &str, spans: &[[usize; 2]]) -> Option<Vec<Declaration>>
             .unwrap_or("")
     };
     let mut out = Vec::new();
+    // Declaration and block tokens are visited in source order.
+    let mut previous = 0;
+    let mut line_number = 1;
+    let mut line_at = |offset: usize| {
+        line_number += body.as_bytes()[previous..offset]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        previous = offset;
+        line_number
+    };
     let mut i = 0;
     while i < spans.len() {
         if !word(i).eq_ignore_ascii_case("declare") {
@@ -52,7 +63,7 @@ pub(super) fn scan(body: &str, spans: &[[usize; 2]]) -> Option<Vec<Declaration>>
                 i += 1;
                 continue;
             }
-            let line = 1 + body[..spans[i][0]].bytes().filter(|b| *b == b'\n').count();
+            let line = line_at(spans[i][0]);
             let name = ident(word(i))?;
             i += 1;
             if word(i).eq_ignore_ascii_case("constant") {
@@ -100,10 +111,7 @@ pub(super) fn scan(body: &str, spans: &[[usize; 2]]) -> Option<Vec<Declaration>>
             });
             i += 1;
         }
-        let line = 1 + body[..spans.get(i)?[0]]
-            .bytes()
-            .filter(|b| *b == b'\n')
-            .count();
+        let line = line_at(spans.get(i)?[0]);
         for d in &mut out[group..] {
             d.block = line;
         }

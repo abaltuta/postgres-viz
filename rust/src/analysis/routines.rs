@@ -1,4 +1,4 @@
-use super::{Changes, parser::Parser, query};
+use super::{Changes, evidence::EvidenceSource, parser::Parser, query};
 use crate::catalog::{Capture, CaptureData};
 use crate::wire::value::JsonValue;
 use serde_json::{Value, json};
@@ -7,6 +7,12 @@ use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+#[cfg(test)]
+#[path = "../../bench/inserts.rs"]
+mod bench;
+#[cfg(test)]
+#[path = "../../bench/declarations.rs"]
+mod declaration_bench;
 #[path = "fallback.rs"]
 mod fallback;
 #[path = "pl/mod.rs"]
@@ -326,25 +332,16 @@ fn simple(
         body
     };
     let delta = if pl { stmt_start } else { 0 };
-    let offset = def.find(source).filter(|i| Some(*i) == def.rfind(source));
+    let evidence = EvidenceSource::new(source, def);
     for target in targets {
         let id = format!("inserts|{owner}|{}", target.id);
         if seen.insert(id.clone()) {
             edges.push(json!({"id":id,"kind":"inserts","source":owner,"target":target.id,"provenance":"parsed"}));
         }
         let at = target.range.start - delta;
-        let left = source[..at].rfind('\n').map_or(0, |i| i + 1);
-        let right = source[at..].find('\n').map_or(source.len(), |i| at + i);
-        let snippet: String = source[left..right]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect();
+        let snippet = evidence.snippet(at);
         let mut proof = json!({"id":format!("e{}",proofs.len()),"ownerId":owner,"relationshipId":id,"provenance":"parsed","snippet":snippet});
-        if let Some(i) = offset {
-            let start = def[..i + at].encode_utf16().count();
+        if let Some(start) = evidence.position(at) {
             proof["start"] = json!(start);
             proof["end"] = json!(start + body[target.range].encode_utf16().count());
         }
@@ -522,7 +519,7 @@ mod tests {
         }
     }
 
-    fn fixture(lang: &str, body: &str) -> Capture {
+    pub(super) fn fixture(lang: &str, body: &str) -> Capture {
         let definition =
             format!("CREATE PROCEDURE s.log_event(bigint) LANGUAGE {lang} AS $body$ {body} $body$");
         Capture {
@@ -540,6 +537,50 @@ mod tests {
                    "relationships":[],"evidence":[]}),
         }
     }
+    #[test]
+    fn shadowed_declarations_preserve_lines_and_block_bindings() {
+        let body = "DECLARE\n a bigint; b text;\nBEGIN\n DECLARE a text;\n BEGIN PERFORM actor FROM s.events; END;\n INSERT INTO s.events(actor) VALUES (a);\nEND";
+        let mut parser = Parser::new();
+        let cap = fixture("plpgsql", body);
+        let changes = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
+        assert_eq!(changes.fallbacks, 0);
+        assert_eq!(changes.edges.len(), 2);
+        assert_eq!(changes.edges[0]["id"], "reads|f2|c2");
+        assert_eq!(changes.edges[1]["id"], "inserts|f2|c2");
+    }
+
+    #[test]
+    fn insert_snippets_and_ranges_follow_each_target_line() {
+        let body = "BEGIN\n INSERT  INTO s.events(\t\"when\",\n  \"名𐐀\",  actor) VALUES (CURRENT_TIMESTAMP, $1, $1);\nEND";
+        let mut cap = fixture("plpgsql", body);
+        cap.snapshot["columns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c3","objectId":"r1","name":"名𐐀"}));
+        let def = cap.metadata[0].1["definition"].as_str().unwrap().to_owned();
+        let units: Vec<_> = def.encode_utf16().collect();
+        let changes = analyze_simple(&cap).unwrap();
+        assert_eq!(changes.proofs.len(), 3);
+        assert_eq!(
+            changes.proofs[0]["snippet"],
+            "INSERT INTO s.events( \"when\","
+        );
+        assert_eq!(
+            changes.proofs[1]["snippet"],
+            "\"名𐐀\", actor) VALUES (CURRENT_TIMESTAMP, $1, $1)"
+        );
+        assert_eq!(changes.proofs[1]["snippet"], changes.proofs[2]["snippet"]);
+        for (proof, expected) in changes.proofs.iter().zip(["\"when\"", "\"名𐐀\"", "actor"]) {
+            let start = proof["start"].as_u64().unwrap() as usize;
+            let end = proof["end"].as_u64().unwrap() as usize;
+            assert_eq!(String::from_utf16(&units[start..end]).unwrap(), expected);
+        }
+        cap.metadata[0].1["definition"] = format!("{def} {def}").into();
+        for proof in analyze_simple(&cap).unwrap().proofs {
+            assert!(proof.get("start").is_none() && proof.get("end").is_none());
+        }
+    }
+
     #[test]
     fn insert_evidence_uses_deparsed_body_and_original_utf16_offsets() {
         let stmt = r#"INSERT INTO s.events("when", actor) VALUES (CURRENT_TIMESTAMP, $1)"#;

@@ -235,6 +235,7 @@ struct State<'a, 'c> {
     uncertain: HashSet<String>,
     conflict: String,
     declarations: HashMap<usize, Vec<declarations::Declaration>>,
+    datums: HashMap<(&'a str, u64), Option<(usize, &'a Value)>>,
     function: &'a Value,
     root: bool,
     trigger_vars: HashSet<String>,
@@ -746,21 +747,10 @@ impl State<'_, '_> {
             let rows = if let Some(var) = &d.alias {
                 self.variables.get(var)?.clone()
             } else {
-                let mut datums = array(&self.function["datums"])
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, entry)| {
-                        let value = entry
-                            .get("PLpgSQL_rec")
-                            .or_else(|| entry.get("PLpgSQL_var"))?;
-                        (value["refname"] == d.name
-                            && value["lineno"].as_u64() == Some(d.line as u64))
-                        .then_some((i, value))
-                    });
-                let (i, value) = datums.next()?;
-                if datums.next().is_some() {
-                    return None;
-                }
+                let (i, value) = self
+                    .datums
+                    .get(&(d.name.as_str(), d.line as u64))
+                    .copied()??;
                 if !value["default_val"].is_null() {
                     self.walk(parser, &value["default_val"], false)?;
                 } else if d.typ == ["record"]
@@ -888,6 +878,7 @@ pub(super) fn analyze<'c>(
         }
         .into(),
         declarations: HashMap::new(),
+        datums: HashMap::with_capacity(decls.len()),
         trigger_vars: HashSet::new(),
         body_spans: spans.as_deref()?,
         commands: None,
@@ -904,7 +895,18 @@ pub(super) fn analyze<'c>(
         }
     }
     let datums = array(&f["datums"]);
-    for d in datums {
+    for (i, d) in datums.iter().enumerate() {
+        if !decls.is_empty()
+            && let Some(value) = d.get("PLpgSQL_rec").or_else(|| d.get("PLpgSQL_var"))
+            && let Some(name) = value["refname"].as_str()
+            && let Some(line) = value["lineno"].as_u64()
+        {
+            // Same-line duplicates are ambiguous only if the block references them.
+            s.datums
+                .entry((name, line))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some((i, value)));
+        }
         for tag in ["PLpgSQL_var", "PLpgSQL_rec"] {
             let v = &d[tag];
             if !v["lineno"].is_null() {
