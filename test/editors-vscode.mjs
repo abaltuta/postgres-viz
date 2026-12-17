@@ -791,6 +791,7 @@ Object.assign(vscode.workspace, {
     return { get: (name) => settings[name] };
   },
 });
+let lastWrite;
 Object.assign(vscode.workspace.fs, {
   async readFile(target) {
     try {
@@ -801,6 +802,7 @@ Object.assign(vscode.workspace.fs, {
     }
   },
   async writeFile(target, bytes) {
+    lastWrite = bytes;
     await writeFile(target.fsPath, bytes);
   },
   async rename(from, to, options) {
@@ -977,7 +979,8 @@ assert.deepEqual(executed, [["vscode.openWith", file, PRISM_EDITOR]]);
 assert.equal(renames.length, 0);
 assert.equal(cancellationDisposed, true);
 const snapshotText = (target) => readFile(target.fsPath, "utf8");
-assert.deepEqual(JSON.parse(await snapshotText(file)), snapshot);
+const capturedBytes = lastWrite;
+assert.equal(await snapshotText(file), JSON.stringify(snapshot) + "\n");
 
 behavior = (child, _destination, { signal }) => {
   signal.addEventListener("abort", () => child.emit("close", null, "SIGTERM"), { once: true });
@@ -995,10 +998,13 @@ assert.match(errors[0], /exit code 1/);
 assert.equal(renames.length, 0);
 assert.deepEqual(JSON.parse(await snapshotText(file)), snapshot);
 
+await writeFile(file.fsPath, "edited after capture");
 output = exportFile;
 await commands.get("postgresViz.exportGraphJson")();
 assert.equal(renames.length, 0);
-assert.deepEqual(JSON.parse(await snapshotText(exportFile)), snapshot);
+assert.equal(lastWrite, capturedBytes, "export reuses the successful capture's bytes");
+assert.equal(await snapshotText(exportFile), JSON.stringify(snapshot) + "\n");
+await writeFile(file.fsPath, capturedBytes);
 
 const refresh = commands.get("postgresViz.refreshGraph");
 const newCapture = { ...snapshot, capturedAt: "2026-01-02T00:00:00Z" };

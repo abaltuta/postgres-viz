@@ -24,7 +24,6 @@ import {
   type ActiveConnection,
   type ConnectionProfile,
 } from "./connection-profiles";
-import type { Snapshot } from "../../viewer/snapshot";
 import { PRISM_EDITOR, PrismEditor } from "./prism-editor";
 
 interface CaptureOrigin {
@@ -50,7 +49,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const connectionKey = randomBytes(32);
   const origins = new Map<string, CaptureOrigin>();
-  let latest: Snapshot | undefined;
+  let latestBytes: Uint8Array | undefined;
   let activeCapture: AbortController | undefined;
   const executable = context.asAbsolutePath(
     process.platform === "win32" ? "dist/postgres-viz.exe" : "dist/postgres-viz",
@@ -218,7 +217,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const settings = (inPlace && originalSettings) || captureSettings(output);
       const settingsKey = JSON.stringify(settings);
 
-      const snapshot = await vscode.window.withProgress(
+      latestBytes = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
           title: "postgres-viz: Capturing PostgreSQL",
@@ -238,26 +237,22 @@ export function activate(context: vscode.ExtensionContext): void {
               controller.signal,
             );
 
-            const digest = await writeSnapshot(
-              output,
-              captured,
-              controller.signal,
-              selected.digest,
-            );
+            controller.signal.throwIfAborted();
+            const bytes = new TextEncoder().encode(JSON.stringify(captured) + "\n");
+            const digest = await writeSnapshot(output, bytes, controller.signal, selected.digest);
 
             origins.set(output.toString(), {
               connectionId,
               settings: settingsKey,
               digest,
             });
-            return captured;
+            return bytes;
           } finally {
             listener.dispose();
           }
         },
       );
 
-      latest = snapshot;
       if (!inPlace) {
         await vscode.commands.executeCommand("vscode.openWith", output, PRISM_EDITOR);
       }
@@ -276,14 +271,14 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   async function exportSnapshot(): Promise<void> {
-    const snapshot = latest;
-    if (!snapshot) {
+    const bytes = latestBytes;
+    if (!bytes) {
       void vscode.window.showInformationMessage("postgres-viz: Capture a database snapshot first.");
       return;
     }
     const output = await chooseOutput();
     if (output) {
-      await writeSnapshot(output.uri, snapshot, undefined, output.digest);
+      await writeSnapshot(output.uri, bytes, undefined, output.digest);
     }
   }
 
@@ -597,13 +592,12 @@ async function replaceCapture(
 
 async function writeSnapshot(
   uri: vscode.Uri,
-  snapshot: Snapshot,
+  bytes: Uint8Array,
   signal?: AbortSignal,
   expectedDigest?: string,
 ): Promise<string> {
   signal?.throwIfAborted();
   const temporary = vscode.Uri.joinPath(uri, "..", `.pgviz-${randomUUID()}.tmp`);
-  const bytes = new TextEncoder().encode(JSON.stringify(snapshot) + "\n");
   const digest = snapshotDigest(bytes);
   try {
     await vscode.workspace.fs.writeFile(temporary, bytes);
