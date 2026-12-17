@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-viz"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "ctrlc",
  "form_urlencoded",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-viz-core"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "caseless",
  "form_urlencoded",
