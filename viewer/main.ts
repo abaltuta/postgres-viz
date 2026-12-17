@@ -351,13 +351,13 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   }
 
   groups = new Map();
-  for (const o of index.inventory()) {
+  for (const o of data.objects) {
     if (!groups.has(o.schema)) {
       groups.set(o.schema, []);
     }
     groups.get(o.schema)!.push(o);
   }
-  pairs = index.objectPairs({ groupNested: false });
+  pairs = index.objectPairs();
 
   if (!preserve) {
     hiddenObjects.clear();
@@ -486,10 +486,6 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   }
 }
 
-function parse(text: string, preserve: boolean, nextHostedRevision?: number) {
-  load(JSON.parse(text), preserve, nextHostedRevision);
-}
-
 function fail(err: unknown) {
   error(err instanceof Error ? err.message : String(err));
 }
@@ -502,7 +498,7 @@ picker.onchange = async () => {
   try {
     const text = await file.text();
     if (ticket === revision) {
-      parse(text, false);
+      load(JSON.parse(text), false);
     }
   } catch (err) {
     if (ticket === revision) {
@@ -523,11 +519,7 @@ if (host) {
       ++revision;
       try {
         const preserve = hostedRevision !== undefined && msg.preserveSelection !== false;
-        if (typeof msg.text === "string") {
-          parse(msg.text, preserve, msg.revision);
-        } else {
-          load(msg.snapshot, preserve, msg.revision);
-        }
+        load(msg.snapshot, preserve, msg.revision);
       } catch (err) {
         fail(err);
       }
@@ -545,7 +537,7 @@ if (host) {
       }
       const text = await response.text();
       if (ticket === revision) {
-        parse(text, false);
+        load(JSON.parse(text), false);
       }
     })
     .catch((err) => {

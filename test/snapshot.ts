@@ -115,7 +115,21 @@ assert.deepEqual(
   [["reads"], ["reads", "calls"]],
 );
 assert.deepEqual(index.neighborhood("b", "incoming", 2), []);
-assert.equal(index.objectPairs().length, 2);
+assert.deepEqual(
+  policyIndex
+    .objectPairs()
+    .map(({ source, target, relationships }) => [
+      source,
+      target,
+      relationships.map((edge) => edge.id),
+    ]),
+  [
+    ["f", "t", ["reads"]],
+    ["v", "f", ["calls"]],
+    ["policy", "t", ["policy-read"]],
+    ["policy", "f", ["policy-call"]],
+  ],
+);
 assert.deepEqual(
   index.columnReferences("previous").map((edge) => edge.constraintId),
   ["k"],

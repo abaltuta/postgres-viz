@@ -1,11 +1,4 @@
-import type {
-  Definition,
-  Evidence,
-  Relationship,
-  Snapshot,
-  SnapshotColumn,
-  SnapshotObject,
-} from "./snapshot";
+import type { Definition, Evidence, Relationship, Snapshot } from "./snapshot";
 
 function append<T>(index: Map<string, T[]>, key: string, value: T) {
   const group = index.get(key);
@@ -86,30 +79,15 @@ export class SnapshotIndex {
     return this.keys.get(constraint) ?? [];
   }
 
-  inventory(schema?: string): SnapshotObject[] {
-    return this.snapshot.objects.filter((o) => schema === undefined || o.schema === schema);
-  }
-
-  findColumn(schema: string, objectName: string, columnName: string): SnapshotColumn | undefined {
-    const object = this.snapshot.objects.find(
-      (o) =>
-        o.schema === schema &&
-        o.name === objectName &&
-        ["table", "view", "matview", "foreign"].includes(o.kind),
-    );
-    return this.snapshot.columns.find((c) => c.objectId === object?.id && c.name === columnName);
-  }
-
-  objectPairs({ groupNested = true } = {}) {
+  objectPairs() {
+    const object = (id: string) => (this.objects.has(id) ? id : this.owner(id));
     const pairs = new Map<
       string,
       { source: string; target: string; relationships: Relationship[] }
     >();
     for (const edge of this.snapshot.relationships) {
-      const source =
-          !groupNested && this.objects.has(edge.source) ? edge.source : this.owner(edge.source),
-        target =
-          !groupNested && this.objects.has(edge.target) ? edge.target : this.owner(edge.target);
+      const source = object(edge.source);
+      const target = object(edge.target);
       if (source === target) {
         continue;
       }

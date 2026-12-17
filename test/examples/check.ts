@@ -14,7 +14,8 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
   }
 
   function column(schema: string, relation: string, name: string) {
-    const result = index.findColumn(schema, relation, name);
+    const owner = object(schema, relation);
+    const result = snapshot.columns.find((c) => c.objectId === owner && c.name === name);
     assert.ok(result, `missing ${schema}.${relation}.${name}`);
     return result.id;
   }
