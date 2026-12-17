@@ -51,7 +51,7 @@ const snapshot = {
   diagnostics: { warnings: [], unresolved: [] },
 };
 const files = new Map([
-  [file.path, JSON.stringify(snapshot)],
+  [file.path, JSON.stringify({ ...snapshot, database: "before ready" })],
   [workspaceSource.path, `-- migration\n${sql}`],
   [
     `${assets.path}/index.html`,
@@ -173,14 +173,16 @@ const panel = {
 };
 const editor = new PrismEditor(assets);
 await editor.resolveCustomEditor(editor.openCustomDocument(file), panel);
-assert.equal(watched.base.path, "/space folder");
-assert.equal(watched.pattern, "*");
+assert.equal(watched, undefined);
 assert.match(panel.webview.html, /Content-Security-Policy/);
 assert.match(panel.webview.html, /webview:\/extension\/dist\/viewer\/main\.js/);
 assert.match(panel.webview.html, /webview:\/extension\/dist\/viewer\/style\.css/);
 assert.deepEqual(sent, []);
 
+files.set(file.path, JSON.stringify(snapshot));
 await listeners.get("message")({ type: "ready" });
+assert.equal(watched.base.path, "/space folder");
+assert.equal(watched.pattern, "*");
 const originalRevision = sent[0].revision;
 assert(Number.isInteger(originalRevision));
 assert.deepEqual(sent, [
@@ -417,6 +419,22 @@ await test("Open SQL navigation stays valid when another panel opens evidence", 
 console.log(
   "VS Code provider loaded the viewer, refreshed snapshots, and opened verified evidence",
 );
+
+await test("Remote snapshots register one watcher across webview reloads", async () => {
+  watched = undefined;
+  const remote = { ...file, scheme: "vscode-remote" };
+  await editor.resolveCustomEditor(editor.openCustomDocument(remote), panel);
+  try {
+    assert.equal(watched, undefined);
+    await listeners.get("message")({ type: "ready" });
+    const first = watched;
+    assert.equal(first.base.path, "/space folder");
+    await listeners.get("message")({ type: "ready" });
+    assert.equal(watched, first);
+  } finally {
+    listeners.get("dispose")();
+  }
+});
 
 await test("Snapshot watchers match the live file across alternate spelling and replacement", async () => {
   const directory = await disk.mkdtemp(posix.join(await disk.realpath(tmpdir()), "pgviz-watcher-"));

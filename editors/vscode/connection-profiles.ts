@@ -64,8 +64,8 @@ export class ConnectionProfileStore {
     return this.secrets.get(this.secretKey(profileId));
   }
 
-  async save(name: string, conn: string, profileId?: string): Promise<ConnectionProfile> {
-    return this.enqueueMutation(() => this.saveNow(name, conn, profileId));
+  async save(name: string, conn: string): Promise<ConnectionProfile> {
+    return this.enqueueMutation(() => this.saveNow(name, conn));
   }
 
   async setActive(profileId: string): Promise<void> {
@@ -166,42 +166,23 @@ export class ConnectionProfileStore {
     return Array.isArray(this.workspaceState.get<Partial<ProfileState>>(STATE_KEY)?.profiles);
   }
 
-  private async saveNow(
-    name: string,
-    conn: string,
-    profileId?: string,
-  ): Promise<ConnectionProfile> {
+  private async saveNow(name: string, conn: string): Promise<ConnectionProfile> {
     const state = this.state();
     const now = Date.now();
-    const existing = profileId ? state.profiles.find((p) => p.id === profileId) : undefined;
-    const profile: ConnectionProfile = existing
-      ? { ...existing, name, updatedAt: now }
-      : {
-          id: randomUUID(),
-          name,
-          createdAt: now,
-          updatedAt: now,
-        };
-    const profiles = existing
-      ? state.profiles.map((p) => (p.id === profile.id ? profile : p))
-      : [...state.profiles, profile];
+    const profile = { id: randomUUID(), name, createdAt: now, updatedAt: now };
+    const profiles = [...state.profiles, profile];
 
     const key = this.secretKey(profile.id);
-    const previousConnection = await this.secrets.get(key);
     await this.secrets.store(key, conn);
     try {
       await this.writeState({ profiles, activeId: profile.id });
     } catch (stateError) {
       try {
-        if (previousConnection === undefined) {
-          await this.secrets.delete(key);
-        } else {
-          await this.secrets.store(key, previousConnection);
-        }
+        await this.secrets.delete(key);
       } catch (rollbackError) {
         throw new AggregateError(
           [stateError, rollbackError],
-          "failed to save connection profile and restore its secret",
+          "failed to save connection profile and remove its new secret",
         );
       }
       throw stateError;

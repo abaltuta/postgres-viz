@@ -86,7 +86,6 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
     webview.options = { enableScripts: true, localResourceRoots: [this.assets] };
     const parent = vscode.Uri.joinPath(uri, "..");
 
-    let ready = false;
     let disposed = false;
     let revision = 0;
     let navigation = 0;
@@ -100,6 +99,8 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
       const requestedRevision = ++revision;
       if (uri.scheme === "file") {
         watchCurrentTarget();
+      } else if (!watches.size) {
+        watches.set(parent.fsPath, watchDirectory(parent));
       }
 
       let next: Snapshot;
@@ -122,7 +123,7 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
     };
 
     const scheduleRefresh = (changed: vscode.Uri, deleted = false): void => {
-      if (!ready || disposed) {
+      if (disposed) {
         return;
       }
       if (changed.toString() !== uri.toString()) {
@@ -192,18 +193,11 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
       }
     }
 
-    if (uri.scheme === "file") {
-      watchCurrentTarget();
-    } else {
-      watches.set(parent.fsPath, watchDirectory(parent));
-    }
-
     const messages = webview.onDidReceiveMessage(async (message: unknown) => {
       if (disposed || !message || typeof message !== "object") {
         return;
       }
       if ("type" in message && message.type === "ready") {
-        ready = true;
         clearTimeout(timer);
         await refresh();
       } else if (

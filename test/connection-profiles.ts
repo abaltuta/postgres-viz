@@ -64,12 +64,6 @@ async function main(): Promise<void> {
     await profiles.setActive(zeta.id);
     assert.equal((await profiles.activeConnection())?.conn, "postgres://u@host/zeta");
 
-    const edited = await profiles.save("beta", "postgres://u@host/beta", zeta.id);
-    assert.equal(edited.id, zeta.id, "editing keeps the profile id");
-    assert.equal(edited.createdAt, zeta.createdAt, "editing keeps createdAt");
-    assert.equal(await profiles.connection(zeta.id), "postgres://u@host/beta");
-    assert.equal(profiles.activeProfile()?.id, zeta.id, "editing keeps the edited profile active");
-
     await profiles.delete(zeta.id);
     assert.equal(
       profiles.activeProfile()?.id,
@@ -130,14 +124,16 @@ async function main(): Promise<void> {
     const saved = await profiles.save("stable", "postgres://u@host/stable");
     state.failNextUpdate = true;
     await assert.rejects(
-      profiles.save("edited", "postgres://u@host/edited", saved.id),
+      profiles.save("another", "postgres://u@host/another"),
       /state update failed/,
     );
     assert.equal(
       await profiles.connection(saved.id),
       "postgres://u@host/stable",
-      "failed profile edit restores the previous secret",
+      "failed profile creation preserves the previous secret",
     );
+    assert.equal(secrets.values.size, 1);
+    assert.deepEqual(profiles.list(), [saved]);
 
     state.failNextUpdate = true;
     await assert.rejects(profiles.delete(saved.id), /state update failed/);
