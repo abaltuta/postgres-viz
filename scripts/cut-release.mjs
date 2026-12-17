@@ -7,11 +7,21 @@ const index = ["major", "minor", "patch"].indexOf(bump);
 if (index < 0 || (option && option !== "--dry-run") || extra.length) {
   throw Error("Usage: pnpm release:cut <patch|minor|major> [--dry-run]");
 }
-const manifests = ["package.json", "editors/vscode/package.json", "editors/zed/extension.toml"];
-const [project, vscode, zed] = manifests.map((path) => readFileSync(path, "utf8"));
+const manifests = [
+  "package.json",
+  "editors/vscode/package.json",
+  "editors/zed/extension.toml",
+  "Cargo.toml",
+];
+const [project, vscode, zed, workspace] = manifests.map((path) => readFileSync(path, "utf8"));
 const pkg = JSON.parse(project);
 const extension = JSON.parse(vscode);
-if (!/^\d+\.\d+\.\d+$/.test(pkg.version) || !/^version = "\d+\.\d+\.\d+"$/m.test(zed)) {
+const versionLine = /^version = "\d+\.\d+\.\d+"$/m;
+if (
+  !/^\d+\.\d+\.\d+$/.test(pkg.version) ||
+  !versionLine.test(zed) ||
+  !versionLine.test(workspace)
+) {
   throw Error("Expected stable major.minor.patch versions in the release manifests");
 }
 const parts = pkg.version.split(".").map(Number);
@@ -35,8 +45,10 @@ if (existing.split(/\s+/)[0] !== git("rev-parse", "HEAD")) {
 pkg.version = extension.version = version;
 writeFileSync(manifests[0], JSON.stringify(pkg, null, 2) + "\n");
 writeFileSync(manifests[1], JSON.stringify(extension, null, 2) + "\n");
-writeFileSync(manifests[2], zed.replace(/^version = ".*"$/m, `version = "${version}"`));
-git("commit", "-m", "Release " + tag, "--", ...manifests);
+writeFileSync(manifests[2], zed.replace(versionLine, `version = "${version}"`));
+writeFileSync(manifests[3], workspace.replace(versionLine, `version = "${version}"`));
+execFileSync("cargo", ["update", "--workspace", "--offline"], { stdio: "inherit" });
+git("commit", "-m", "Release " + tag, "--", ...manifests, "Cargo.lock");
 // An atomic push leaves both remote refs unchanged if either update is rejected.
 git("push", "--atomic", "origin", "HEAD:refs/heads/main", "HEAD:refs/tags/" + tag);
 console.log(`Pushed ${tag}. Review the draft on GitHub when packaging finishes.`);
