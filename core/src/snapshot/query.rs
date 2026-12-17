@@ -1,8 +1,5 @@
-use super::{field, rows, selectors::*};
-use crate::wire::{
-    Record, json_string,
-    value::{JsonValue, Kind},
-};
+use super::{Node, field, rows, selectors::*};
+use crate::wire::{Record, json_string, value::JsonValue};
 use caseless::Caseless;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -197,36 +194,20 @@ pub(super) fn endpoint<'a, V: JsonValue>(
     Ok(object)
 }
 
-struct Report<'a, V> {
-    labels: Labels<'a, V>,
+struct Report<'a> {
+    labels: Labels<'a, Node<'a>>,
     definitions: HashMap<&'a str, &'a str>,
-    evidence: HashMap<&'a str, Vec<&'a V>>,
-    columns: HashMap<&'a str, &'a V>,
+    evidence: HashMap<&'a str, Vec<&'a Node<'a>>>,
+    columns: HashMap<&'a str, &'a Node<'a>>,
 }
 
-pub(super) fn output_row(record: Record, row: &impl JsonValue) -> Value {
-    Value::Object(
-        record
-            .fields_with_values(row)
-            .filter_map(|(key, value)| {
-                let value = match value?.kind() {
-                    Kind::String(text) => Value::String(text.to_owned()),
-                    Kind::Number(number) => Value::Number(number.clone()),
-                    _ => unreachable!("validated reference records contain strings and integers"),
-                };
-                Some((key.to_owned(), value))
-            })
-            .collect(),
-    )
-}
-
-impl<V: JsonValue> Report<'_, V> {
+impl Report<'_> {
     fn label(&self, id: &str) -> String {
         self.labels.endpoint(id, &self.columns)
     }
 
-    fn hop(&self, edge: &V) -> Value {
-        let mut hop = output_row(Record::Relationship, edge);
+    fn hop(&self, edge: &Node<'_>) -> Value {
+        let mut hop = edge.to_value();
         let source = field(edge, "source");
         hop["sourceName"] = Value::String(self.label(source));
         hop["targetName"] = Value::String(self.label(field(edge, "target")));
@@ -234,7 +215,7 @@ impl<V: JsonValue> Report<'_, V> {
         let items = &self.evidence[field(edge, "id")];
         if !items.is_empty() {
             for &e in items {
-                let mut record = output_row(Record::Evidence, e);
+                let mut record = e.to_value();
                 if field(e, "snippet").is_empty()
                     && let Some(&sql) = self.definitions.get(field(e, "ownerId"))
                     && !sql.is_empty()
@@ -289,7 +270,7 @@ fn text_path(out: &mut String, path: &[&Value]) {
 }
 
 pub(super) fn refs(
-    s: &impl JsonValue,
+    s: &Node<'_>,
     worker: &std::path::Path,
     selector: &str,
     column: bool,
@@ -354,7 +335,7 @@ pub(super) fn refs(
             out,
             "{{\"database\":{},\"{subject}\":{},\"paths\":[",
             json_string(field(s, "database")),
-            record.json(&output_row(record, selected))
+            record.json(selected)
         )
         .unwrap();
     }

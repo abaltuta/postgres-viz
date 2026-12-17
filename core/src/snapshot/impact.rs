@@ -1,9 +1,9 @@
 use super::{
-    field, number,
-    query::{Labels, decode_selector, endpoint, output_row},
+    Node, field,
+    query::{Labels, decode_selector, endpoint},
     rows,
 };
-use crate::wire::{Record, json_string, value::JsonValue};
+use crate::wire::{json_string, value::JsonValue};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
@@ -15,8 +15,8 @@ pub struct ImpactOptions<'a> {
     pub object_scope: bool,
 }
 
-pub(super) fn impact<V: JsonValue>(
-    snapshot: &V,
+pub(super) fn impact(
+    snapshot: &Node<'_>,
     worker: &std::path::Path,
     (selector, column): (&str, bool),
     direction: &str,
@@ -63,10 +63,10 @@ pub(super) fn impact<V: JsonValue>(
     let column_lookup = columns.iter().map(|c| (field(c, "id"), c)).collect();
     let label = |id: &str| labels.endpoint(id, &column_lookup);
     let named_endpoint = |id, kind| json!({"id": id, "name": label(id), "kind": kind});
-    let (subject, record, kind) = if column {
-        ("column", Record::Column, "column")
+    let (subject, kind) = if column {
+        ("column", "column")
     } else {
-        ("object", Record::Object, field(selected, "kind"))
+        ("object", field(selected, "kind"))
     };
     let mut seeds = vec![(id, kind)];
     if !column {
@@ -94,16 +94,8 @@ pub(super) fn impact<V: JsonValue>(
     }
     let mut queue: VecDeque<_> = seeds.iter().map(|&(id, _)| (id, 0)).collect();
     let roots: HashSet<_> = seeds.into_iter().map(|(id, _)| id).collect();
-    let named_link = |edge: &V, distance| {
-        let mut link = output_row(Record::Relationship, edge);
-        if field(edge, "constraintId").is_empty() {
-            link.as_object_mut().unwrap().remove("constraintId");
-        }
-        if let Some(position) = number(&edge["position"]).filter(|&n| n != 0) {
-            link["position"] = json!(position);
-        } else {
-            link.as_object_mut().unwrap().remove("position");
-        }
+    let named_link = |edge: &Node<'_>, distance| {
+        let mut link = edge.to_value();
         link["sourceName"] = json!(label(field(edge, "source")));
         link["targetName"] = json!(label(field(edge, "target")));
         link["distance"] = json!(distance);
@@ -234,9 +226,8 @@ pub(super) fn impact<V: JsonValue>(
         report["objectScope"] = json!(true);
         report["scopeExpansions"] = Value::Array(scope_expansions);
     }
-    let mut selected = output_row(record, selected);
+    let mut selected = selected.to_value();
     if column {
-        selected["position"] = json!(number(&selected["position"]).unwrap());
         let owner = field(&selected, "objectId");
         report["ownerName"] = json!(label(owner));
         report["ownerSelector"] = json!(format!("@id:{}", json_string(owner)));

@@ -16,15 +16,7 @@ fn refs(
     depth: usize,
     json: bool,
 ) -> Result<String, String> {
-    query::refs(
-        s,
-        std::path::Path::new(""),
-        selector,
-        column,
-        direction,
-        depth,
-        json,
-    )
+    read_query(&serde_json::to_vec(s).unwrap())?.refs(selector, column, direction, depth, json)
 }
 
 #[test]
@@ -678,7 +670,7 @@ fn empty_impact_reports_snapshot_diagnostics_without_sql() {
 }
 
 #[test]
-fn compact_queries_match_owned_queries_with_full_reference_evidence() {
+fn reports_match_normalized_snapshots_and_preserve_reference_evidence() {
     let input = std::str::from_utf8(COMMERCE)
         .unwrap()
         .replace(
@@ -705,6 +697,24 @@ fn compact_queries_match_owned_queries_with_full_reference_evidence() {
         query.find("Invoice_Total").unwrap(),
         "procedure\tbilling.invoice_total()\n"
     );
+    let subject = "billing.invoice_total()";
+    let refs_json = query.refs(subject, false, "outgoing", 2, true).unwrap();
+    let impact_json = query
+        .impact(subject, false, "outgoing", None, true, Default::default())
+        .unwrap();
+    let references: Value = serde_json::from_str(&refs_json).unwrap();
+    let impact: Value = serde_json::from_str(&impact_json).unwrap();
+    assert_eq!(references["object"], expected["objects"][1]);
+    assert!(impact["object"].get("detail").is_none());
+    let hop = &references["paths"][0][0];
+    assert_eq!(hop["evidence"][0], expected["evidence"][0]);
+    for edge in [hop, &impact["links"][0]] {
+        assert_eq!(edge["id"], "reads");
+        assert!(edge.get("position").is_none());
+        assert!(edge.get("constraintId").is_none());
+    }
+    let normalized = serde_json::to_vec(&expected).unwrap();
+    let normalized = read_query(&normalized).unwrap();
     for (selector, column, direction) in [
         ("billing.invoice_total()", false, "outgoing"),
         (
@@ -718,7 +728,7 @@ fn compact_queries_match_owned_queries_with_full_reference_evidence() {
         for json_output in [false, true] {
             assert_eq!(
                 query.refs(selector, column, direction, 2, json_output),
-                refs(&expected, selector, column, direction, 2, json_output),
+                normalized.refs(selector, column, direction, 2, json_output),
             );
             assert_eq!(
                 query.impact(
@@ -729,10 +739,9 @@ fn compact_queries_match_owned_queries_with_full_reference_evidence() {
                     json_output,
                     Default::default()
                 ),
-                impact::impact(
-                    &expected,
-                    std::path::Path::new(""),
-                    (selector, column),
+                normalized.impact(
+                    selector,
+                    column,
                     direction,
                     None,
                     json_output,

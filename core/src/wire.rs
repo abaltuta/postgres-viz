@@ -144,7 +144,7 @@ impl Record {
         w.write_all(b"}")
     }
 
-    pub(crate) fn json(self, row: &Value) -> String {
+    pub(crate) fn json(self, row: &impl JsonValue) -> String {
         let mut out = Vec::new();
         self.write(&mut out, row).expect("in-memory JSON writer");
         String::from_utf8(out).expect("JSON is UTF-8")
