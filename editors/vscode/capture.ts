@@ -21,9 +21,17 @@ export async function captureSnapshot(
   try {
     const output = join(directory, "capture.pgviz.json");
     const args = ["scan", "--out", output];
-    for (const schema of config.schemas) args.push("--schema", schema);
-    for (const schema of config.excludeSchemas) args.push("--exclude-schema", schema);
-    if (!config.includeFks) args.push("--no-fks");
+
+    for (const schema of config.schemas) {
+      args.push("--schema", schema);
+    }
+    for (const schema of config.excludeSchemas) {
+      args.push("--exclude-schema", schema);
+    }
+    if (!config.includeFks) {
+      args.push("--no-fks");
+    }
+
     signal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const child = spawn(executable, args, {
@@ -38,8 +46,9 @@ export async function captureSnapshot(
       });
       // Abort sends SIGTERM. Wait for the process to close before removing its output directory.
       child.once("close", (code, exitSignal) => {
-        if (signal.aborted) reject(signal.reason);
-        else if (failedToStart) {
+        if (signal.aborted) {
+          reject(signal.reason);
+        } else if (failedToStart) {
           reject(
             new Error(
               "Could not start the packaged CLI. Reinstall postgres-viz for this platform.",
@@ -51,9 +60,12 @@ export async function captureSnapshot(
               `Database capture failed (${code === null ? exitSignal : `exit code ${code}`}). Check the connection and capture settings.`,
             ),
           );
-        } else resolve();
+        } else {
+          resolve();
+        }
       });
     });
+
     const data = await readFile(output, { encoding: "utf8", signal });
     signal.throwIfAborted();
     return readSnapshot(JSON.parse(data));

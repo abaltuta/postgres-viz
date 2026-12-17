@@ -20,7 +20,7 @@ function semantic(s) {
     definitions:sorted(s.definitions.map(d=>[name(d.ownerId),d.sql])),
     relationships:sorted([...edges.values()]),
     evidence:sorted(s.evidence.map(e=>[edges.get(e.relationshipId),name(e.ownerId),e.provenance,e.snippet,e.start??null,e.end??null])),
-    warnings:[...s.diagnostics.warnings].sort(),
+    warnings:[...s.diagnostics.warnings].sort((a,b)=>a<b?-1:a>b?1:0),
     unresolved:sorted(s.diagnostics.unresolved.map(d=>[name(d.ownerId),d.reason,d.identifier,d.snippet,(d.candidateIds??[]).map(name).sort()])),
   };
 }

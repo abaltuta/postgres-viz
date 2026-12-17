@@ -53,7 +53,9 @@ export class ConnectionProfileStore {
 
   async activeConnection(): Promise<ActiveConnection | undefined> {
     const profile = this.activeProfile();
-    if (!profile) return undefined;
+    if (!profile) {
+      return undefined;
+    }
     const conn = await this.secrets.get(this.secretKey(profile.id));
     return conn ? { profile, conn } : undefined;
   }
@@ -69,7 +71,9 @@ export class ConnectionProfileStore {
   async setActive(profileId: string): Promise<void> {
     return this.enqueueMutation(async () => {
       const state = this.state();
-      if (!state.profiles.some((p) => p.id === profileId)) return;
+      if (!state.profiles.some((p) => p.id === profileId)) {
+        return;
+      }
       await this.writeState({ ...state, activeId: profileId });
     });
   }
@@ -109,24 +113,35 @@ export class ConnectionProfileStore {
         for (const folder of previousWorkspaceIds) {
           const oldKey = this.secretKey(id, folder);
           const connection = await this.secrets.get(oldKey);
-          if (connection === undefined) continue;
+          if (connection === undefined) {
+            continue;
+          }
           const key = this.secretKey(id);
-          if ((await this.secrets.get(key)) === undefined)
+          if ((await this.secrets.get(key)) === undefined) {
             await this.secrets.store(key, connection);
+          }
           await this.secrets.delete(oldKey);
         }
       }
-      if (!this.legacySecretKey) return;
+      if (!this.legacySecretKey) {
+        return;
+      }
       // A saved empty list means the user has forgotten their profiles.
       const legacy = await this.secrets.get(this.legacySecretKey);
-      if (!legacy) return;
-      if (!this.hasSavedProfiles()) await this.saveNow(defaultName, legacy);
+      if (!legacy) {
+        return;
+      }
+      if (!this.hasSavedProfiles()) {
+        await this.saveNow(defaultName, legacy);
+      }
       await this.secrets.delete(this.legacySecretKey);
     });
   }
 
   async legacyFolders(folderIds: string[]): Promise<string[]> {
-    if (this.hasSavedProfiles()) return [];
+    if (this.hasSavedProfiles()) {
+      return [];
+    }
     const available = await Promise.all(
       folderIds.map(async (id) => ((await this.secrets.get(legacyConnectionKey(id))) ? id : "")),
     );
@@ -135,9 +150,13 @@ export class ConnectionProfileStore {
 
   async copyLegacyConnection(folderId: string): Promise<ActiveConnection | undefined> {
     return this.enqueueMutation(async () => {
-      if (this.hasSavedProfiles()) return this.activeConnection();
+      if (this.hasSavedProfiles()) {
+        return this.activeConnection();
+      }
       const conn = await this.secrets.get(legacyConnectionKey(folderId));
-      if (!conn) return undefined;
+      if (!conn) {
+        return undefined;
+      }
       const profile = await this.saveNow("Default", conn);
       return { profile, conn };
     });
@@ -166,6 +185,7 @@ export class ConnectionProfileStore {
     const profiles = existing
       ? state.profiles.map((p) => (p.id === profile.id ? profile : p))
       : [...state.profiles, profile];
+
     const key = this.secretKey(profile.id);
     const previousConnection = await this.secrets.get(key);
     await this.secrets.store(key, conn);
@@ -173,8 +193,11 @@ export class ConnectionProfileStore {
       await this.writeState({ profiles, activeId: profile.id });
     } catch (stateError) {
       try {
-        if (previousConnection === undefined) await this.secrets.delete(key);
-        else await this.secrets.store(key, previousConnection);
+        if (previousConnection === undefined) {
+          await this.secrets.delete(key);
+        } else {
+          await this.secrets.store(key, previousConnection);
+        }
       } catch (rollbackError) {
         throw new AggregateError(
           [stateError, rollbackError],
@@ -183,6 +206,7 @@ export class ConnectionProfileStore {
       }
       throw stateError;
     }
+
     return profile;
   }
 
@@ -218,7 +242,9 @@ export function legacyConnectionKey(folderId: string): string {
 
 function decodeConnectionComponent(raw: string): string {
   const trimmed = raw.replace(/^ +| +$/g, "");
-  if (/ |%00|%(?![\da-f]{2})/i.test(trimmed)) throw new Error("Invalid URL component");
+  if (/ |%00|%(?![\da-f]{2})/i.test(trimmed)) {
+    throw new Error("Invalid URL component");
+  }
   return trimmed.replace(/(?:%[\da-f]{2})+/gi, (escaped) =>
     Buffer.from(escaped.replaceAll("%", ""), "hex").toString("utf8"),
   );
@@ -226,7 +252,10 @@ function decodeConnectionComponent(raw: string): string {
 
 export function parseConnectionUrl(conn: string) {
   const scheme = /^postgres(?:ql)?:\/\//.exec(conn);
-  if (!scheme || conn.includes("\0")) return;
+  if (!scheme || conn.includes("\0")) {
+    return;
+  }
+
   let url = conn.slice(scheme[0].length);
   try {
     // As in pgx, only a slash ends the search for a userinfo terminator.
@@ -235,20 +264,27 @@ export function parseConnectionUrl(conn: string) {
       const credentials = userInfo[0].slice(0, -1);
       const separator = credentials.indexOf(":");
       decodeConnectionComponent(separator < 0 ? credentials : credentials.slice(0, separator));
-      if (separator >= 0) decodeConnectionComponent(credentials.slice(separator + 1));
+      if (separator >= 0) {
+        decodeConnectionComponent(credentials.slice(separator + 1));
+      }
       url = url.slice(userInfo[0].length);
     }
+
     // Brackets delimit a nonempty host without requiring a valid IPv6 address.
     const endpoint = /(?:\[([^\]]+)\]|((?!\[)[^:/?,]*))(?::([^/?,]*))?(?=$|[,/?])/y;
     const rawHosts: string[] = [];
     const rawPorts: string[] = [];
     for (;;) {
       const parts = endpoint.exec(url);
-      if (!parts) return;
+      if (!parts) {
+        return;
+      }
       const [, bracketedHost, hostname, port = ""] = parts;
       rawHosts.push(bracketedHost ?? hostname ?? "");
       rawPorts.push(port);
-      if (url[endpoint.lastIndex] !== ",") break;
+      if (url[endpoint.lastIndex] !== ",") {
+        break;
+      }
       endpoint.lastIndex++;
     }
     // pgx treats hashes as ordinary component data.
@@ -260,25 +296,38 @@ export function parseConnectionUrl(conn: string) {
     let database = path ? decodeConnectionComponent(path) : undefined;
     // pgx treats "+" literally, permits a trailing "&", and uses the last query value.
     const pairs = query.split("&");
-    if (pairs.at(-1) === "") pairs.pop();
+    if (pairs.at(-1) === "") {
+      pairs.pop();
+    }
     for (const pair of pairs) {
       const separator = pair.indexOf("=");
-      if (separator < 0 || pair.indexOf("=", separator + 1) >= 0) return;
+      if (separator < 0 || pair.indexOf("=", separator + 1) >= 0) {
+        return;
+      }
       const key = decodeConnectionComponent(pair.slice(0, separator));
       const value = decodeConnectionComponent(pair.slice(separator + 1));
-      if (key === "host") hostList = value;
-      else if (key === "port") portList = value;
-      else if (key === "database" || key === "dbname") database = value;
+      if (key === "host") {
+        hostList = value;
+      } else if (key === "port") {
+        portList = value;
+      } else if (key === "database" || key === "dbname") {
+        database = value;
+      }
     }
+
     const hosts = hostList.split(",");
     const ports = portList.split(",");
-    if (ports.length > 1 && ports.length !== hosts.length) return;
+    if (ports.length > 1 && ports.length !== hosts.length) {
+      return;
+    }
     if (
       ports.some(
         (port) => port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535),
       )
-    )
+    ) {
       return;
+    }
+
     return { hosts, database };
   } catch {
     return;
@@ -287,7 +336,9 @@ export function parseConnectionUrl(conn: string) {
 
 export function defaultProfileName(conn: string): string {
   const url = parseConnectionUrl(conn);
-  if (!url) return "Default";
+  if (!url) {
+    return "Default";
+  }
   const hosts = url.hosts.map((host) => (isIPv6(host) ? `[${host}]` : host)).join(",");
   return `${url.database ?? "postgres"}@${hosts || "localhost"}`;
 }
@@ -301,7 +352,9 @@ function timestampOr(value: unknown, fallback: number): number {
 }
 
 function nonEmptyTrimmedString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
+  if (typeof value !== "string") {
+    return undefined;
+  }
   const trimmed = value.trim();
   return trimmed ? trimmed : undefined;
 }
@@ -314,7 +367,9 @@ function normalizeProfiles(values: unknown[]): ConnectionProfile[] {
   const profiles = new Map<string, ConnectionProfile>();
   for (const value of values) {
     const profile = normalizeProfile(value);
-    if (profile && !profiles.has(profile.id)) profiles.set(profile.id, profile);
+    if (profile && !profiles.has(profile.id)) {
+      profiles.set(profile.id, profile);
+    }
   }
   return [...profiles.values()];
 }
@@ -325,7 +380,9 @@ function normalizeProfile(value: unknown): ConnectionProfile | undefined {
   }
   const id = nonEmptyTrimmedString(value.id);
   const name = nonEmptyTrimmedString(value.name);
-  if (!id || !name) return undefined;
+  if (!id || !name) {
+    return undefined;
+  }
   const createdAt = timestampOr(value.createdAt, 0);
   return {
     id,

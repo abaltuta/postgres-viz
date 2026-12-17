@@ -133,6 +133,7 @@ mise exec -- pnpm install --frozen-lockfile
 mise exec -- pnpm build
 mise exec -- pnpm typecheck
 mise exec -- pnpm lint
+mise exec -- pnpm format:check
 mise exec -- pnpm smoke
 ```
 

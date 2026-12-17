@@ -34,14 +34,18 @@ function replaceMapped(text: string, replacements: Iterable<Replacement>): Mappe
   }
   return {
     text: decoded + text.slice(previous),
+
     offsetAt(offset, end) {
       let low = 0;
       let high = spans.length;
       while (low < high) {
         const mid = Math.floor((low + high) / 2);
         const boundary = spans[mid]!.end;
-        if (boundary < offset || (boundary === offset && !end)) low = mid + 1;
-        else high = mid;
+        if (boundary < offset || (boundary === offset && !end)) {
+          low = mid + 1;
+        } else {
+          high = mid;
+        }
       }
       const next = spans[low];
       if (next && offset >= next.start) {
@@ -65,7 +69,9 @@ function* sqlEscapes(body: string, boundaries: number[]) {
   }
 }
 
-function* decodedBytes(parts: [start: number, end: number, value: number][]): Generator<Replacement> {
+function* decodedBytes(
+  parts: [start: number, end: number, value: number][],
+): Generator<Replacement> {
   const encoded = Uint8Array.from(parts, ([, , value]) => value);
   const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(encoded);
   let offset = 0;
@@ -93,13 +99,17 @@ function* escapeReplacements(body: string, boundaries: number[]): Generator<Repl
       continue;
     }
     const unicode = shortUnicode ?? longUnicode;
-    if (escaped === "u" || escaped === "U") throw new Error("Invalid SQL Unicode escape");
+    if (escaped === "u" || escaped === "U") {
+      throw new Error("Invalid SQL Unicode escape");
+    }
     const value = unicode
       ? String.fromCodePoint(Number.parseInt(unicode, 16))
       : (controlEscapes[escaped ?? ""] ?? escaped ?? "'");
     yield [start, end, value];
   }
-  if (bytes.length) yield* decodedBytes(bytes);
+  if (bytes.length) {
+    yield* decodedBytes(bytes);
+  }
 }
 
 function composeMapped(outer: MappedText, inner: MappedText): MappedText {
@@ -127,10 +137,16 @@ function* unicodeReplacements(body: string, escape: string): Generator<Replaceme
   const digits = /\+[0-9a-f]{6}|[0-9a-f]{4}/iy;
   const readPoint = () => {
     const match = digits.exec(body);
-    if (!match) throw new Error("Invalid SQL Unicode escape");
+    if (!match) {
+      throw new Error("Invalid SQL Unicode escape");
+    }
     return Number.parseInt(match[0].replace(/^\+/, ""), 16);
   };
-  for (let start = body.indexOf(escape); start >= 0; start = body.indexOf(escape, digits.lastIndex)) {
+  for (
+    let start = body.indexOf(escape);
+    start >= 0;
+    start = body.indexOf(escape, digits.lastIndex)
+  ) {
     digits.lastIndex = start + 1;
     if (body[digits.lastIndex] === escape) {
       yield [start, ++digits.lastIndex, escape];
@@ -138,9 +154,13 @@ function* unicodeReplacements(body: string, escape: string): Generator<Replaceme
     }
     let point = readPoint();
     if (point >= 0xd800 && point <= 0xdbff) {
-      if (body[digits.lastIndex++] !== escape) throw new Error("Invalid SQL Unicode surrogate");
+      if (body[digits.lastIndex++] !== escape) {
+        throw new Error("Invalid SQL Unicode surrogate");
+      }
       const low = readPoint();
-      if (low < 0xdc00 || low > 0xdfff) throw new Error("Invalid SQL Unicode surrogate");
+      if (low < 0xdc00 || low > 0xdfff) {
+        throw new Error("Invalid SQL Unicode surrogate");
+      }
       point = 0x10000 + ((point - 0xd800) << 10) + low - 0xdc00;
     }
     yield [start, digits.lastIndex, String.fromCodePoint(point)];
@@ -161,6 +181,7 @@ function quotedSql(
       removed += end - start;
       return boundary;
     });
+
     const quote = delimiter.at(-1)!;
     const doubledQuotes = quote === '"' ? /""/g : /''/g;
     const replacements =
@@ -171,6 +192,7 @@ function quotedSql(
             index + 2,
             quote,
           ]);
+
     let decoded = composeMapped(body, replaceMapped(body.text, replacements));
     if (unicodeEscape) {
       decoded = composeMapped(
@@ -178,7 +200,10 @@ function quotedSql(
         replaceMapped(decoded.text, unicodeReplacements(decoded.text, unicodeEscape)),
       );
     }
-    if (decoded.text.includes("\0") || /[\uD800-\uDFFF]/u.test(decoded.text)) return undefined;
+
+    if (decoded.text.includes("\0") || /[\uD800-\uDFFF]/u.test(decoded.text)) {
+      return undefined;
+    }
     return normalizeLines(decoded);
   } catch {
     return undefined;
@@ -195,7 +220,9 @@ function sqlCommentEnd(text: string, start: number): number {
   let nesting = 1;
   while (nesting > 0) {
     const marker = markers.exec(text);
-    if (!marker) return text.length;
+    if (!marker) {
+      return text.length;
+    }
     nesting += marker[0] === "/*" ? 1 : -1;
   }
   return markers.lastIndex;
@@ -208,7 +235,9 @@ function firstSqlToken(text: string, start = 0): number {
     whitespace.lastIndex = offset;
     whitespace.exec(text);
     offset = whitespace.lastIndex;
-    if (!text.startsWith("--", offset) && !text.startsWith("/*", offset)) return offset;
+    if (!text.startsWith("--", offset) && !text.startsWith("/*", offset)) {
+      return offset;
+    }
     offset = sqlCommentEnd(text, offset);
   }
 }
@@ -221,33 +250,51 @@ function psqlCommand(text: string, start: number) {
   const newline = text.indexOf("\n", argsStart);
   const lineEnd = newline < 0 ? text.length : newline;
   let end = argsStart;
-  if (name === "!" || name === "copy") end = lineEnd;
+  if (name === "!" || name === "copy") {
+    end = lineEnd;
+  }
   let quote = "";
   while (end < lineEnd) {
     const ch = text[end]!;
     if (quote) {
-      if (ch === "\\" && quote === "'") end++;
-      else if (ch === quote) quote = "";
-    } else if (ch === "\\") break;
-    else if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+      if (ch === "\\" && quote === "'") {
+        end++;
+      } else if (ch === quote) {
+        quote = "";
+      }
+    } else if (ch === "\\") {
+      break;
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+    }
     end++;
   }
   const args = text.slice(argsStart, end).replace(/^[ \t\r\f\v]+|[ \t\r\f\v]+$/g, "");
-  if (text.startsWith("\\\\", end)) end += 2;
+  if (text.startsWith("\\\\", end)) {
+    end += 2;
+  }
   return { name, args, end };
 }
 
 function literalCondition(args: string): Activity {
   const word = /^(?:([a-z0-9]+)|'([a-z0-9]+)')$/i.exec(args);
   const value = (word?.[1] ?? word?.[2])?.toLowerCase();
-  if (!value || value === "o") return "uncertain";
-  if (["true", "1", "on", "yes"].some((option) => option.startsWith(value))) return "live";
-  if (["false", "0", "off", "no"].some((option) => option.startsWith(value))) return "inactive";
+  if (!value || value === "o") {
+    return "uncertain";
+  }
+  if (["true", "1", "on", "yes"].some((option) => option.startsWith(value))) {
+    return "live";
+  }
+  if (["false", "0", "off", "no"].some((option) => option.startsWith(value))) {
+    return "inactive";
+  }
   return "uncertain";
 }
 
 function both(left: Activity, right: Activity): Activity {
-  if (left === "inactive" || right === "inactive") return "inactive";
+  if (left === "inactive" || right === "inactive") {
+    return "inactive";
+  }
   return left === "uncertain" || right === "uncertain" ? "uncertain" : "live";
 }
 
@@ -256,9 +303,15 @@ const sqlToken =
   /--|\/\*|[Uu]&['"]|[Ee]'|'|"|\$(?:[a-zA-Z_\u0080-\u{10ffff}][a-zA-Z_0-9\u0080-\u{10ffff}]*)?\$|[a-zA-Z_\u0080-\u{10ffff}][a-zA-Z_0-9$\u0080-\u{10ffff}]*|\S/u;
 
 function sqlQuote(delimiter: string): string | undefined {
-  if (delimiter.endsWith("'")) return "'";
-  if (delimiter.endsWith('"')) return '"';
-  if (delimiter.length > 1 && delimiter.startsWith("$")) return "$";
+  if (delimiter.endsWith("'")) {
+    return "'";
+  }
+  if (delimiter.endsWith('"')) {
+    return '"';
+  }
+  if (delimiter.length > 1 && delimiter.startsWith("$")) {
+    return "$";
+  }
   return undefined;
 }
 
@@ -306,7 +359,9 @@ function literalBody(
   { bodyStart, bodyEnd, gaps }: ReturnType<typeof sqlLiteral>,
   unicodeEscape?: string,
 ): MappedText | undefined {
-  if (bodyEnd < 0 || (/^[Uu]&/.test(delimiter) && !unicodeEscape)) return undefined;
+  if (bodyEnd < 0 || (/^[Uu]&/.test(delimiter) && !unicodeEscape)) {
+    return undefined;
+  }
   const raw = {
     text: text.slice(bodyStart, bodyEnd),
     offsetAt: (offset: number) => bodyStart + offset,
@@ -317,19 +372,21 @@ function literalBody(
 function unicodeEscapeClause(text: string, end: number) {
   const token = new RegExp(sqlToken.source, "uy");
   token.lastIndex = firstSqlToken(text, end);
-  if (token.exec(text)?.[0].toLowerCase() !== "uescape") return { end, escape: "\\" };
+  if (token.exec(text)?.[0].toLowerCase() !== "uescape") {
+    return { end, escape: "\\" };
+  }
 
   token.lastIndex = firstSqlToken(text, token.lastIndex);
   const modifier = token.exec(text);
   const quote = modifier && sqlQuote(modifier[0]);
-  if (!modifier || !quote || quote === '"' || /^[Uu]&/.test(modifier[0])) return { end };
+  if (!modifier || !quote || quote === '"' || /^[Uu]&/.test(modifier[0])) {
+    return { end };
+  }
   const literal = sqlLiteral(text, modifier.index, modifier[0], quote);
   const value = literalBody(text, modifier[0], quote, literal)?.text;
   // PostgreSQL requires the escape character to occupy one byte.
   const escape =
-    value && Buffer.byteLength(value) === 1 && !/[a-f0-9+'"\s]/i.test(value)
-      ? value
-      : undefined;
+    value && Buffer.byteLength(value) === 1 && !/[a-f0-9+'"\s]/i.test(value) ? value : undefined;
   return { end: literal.end, escape };
 }
 
@@ -357,7 +414,9 @@ type Conditional = {
 };
 
 function finishBranch(condition: Conditional) {
-  if (condition.selected === "inactive") return;
+  if (condition.selected === "inactive") {
+    return;
+  }
   condition.mayQuit ||= condition.survival !== "live";
   condition.mayContinue ||= condition.survival !== "inactive";
 }
@@ -381,7 +440,9 @@ function* excludedSql(
   const finishStatement = () => {
     const allowed =
       language === "plpgsql" || (routine === "do" ? language === undefined : language === "sql");
-    if (allowed && !expectsLanguage && pending[0]) pending[0][2] = candidate;
+    if (allowed && !expectsLanguage && pending[0]) {
+      pending[0][2] = candidate;
+    }
     const ranges = pending;
     pending = [];
     candidate = undefined;
@@ -401,7 +462,9 @@ function* excludedSql(
   const conditions: Conditional[] = [];
   const readCopyData = (end: number) => {
     const newline = text.indexOf("\n", end);
-    if (newline >= 0) copyDataStart = newline + 1;
+    if (newline >= 0) {
+      copyDataStart = newline + 1;
+    }
   };
   while ((token = tokens.exec(text))) {
     const delimiter = token[0];
@@ -445,7 +508,9 @@ function* excludedSql(
         activity = both(condition.parent, survival);
         conditions.pop();
         const parent = conditions.at(-1);
-        if (parent) parent.survival = both(parent.survival, survival);
+        if (parent) {
+          parent.survival = both(parent.survival, survival);
+        }
       } else if (condition && (name === "if" || name === "elif" || name === "else")) {
         finishBranch(condition);
         const test = name === "else" ? "live" : literalCondition(args);
@@ -467,10 +532,15 @@ function* excludedSql(
         condition.survival = "inactive";
         activity = "inactive";
       }
-      if (activity !== "inactive" && name === "copy" && psqlCopyFromStdin(args)) readCopyData(end);
+      if (activity !== "inactive" && name === "copy" && psqlCopyFromStdin(args)) {
+        readCopyData(end);
+      }
       if (activity !== "inactive" && (name === "r" || sendsSql(name))) {
-        if (name === "r") candidate = undefined;
-        else if (copyFromStdin && depth === 0) readCopyData(end);
+        if (name === "r") {
+          candidate = undefined;
+        } else if (copyFromStdin && depth === 0) {
+          readCopyData(end);
+        }
         yield* finishStatement();
         first = true;
         copy = false;
@@ -499,8 +569,11 @@ function* excludedSql(
           depth === 0 &&
           (routine === "do" || (routine === "routine" && afterArguments && previous === "as"))
         ) {
-          if (pending.length || text[firstSqlToken(text, end)] === ",") candidate = undefined;
-          else candidate = literalBody(text, delimiter, quote, literal, modifier.escape);
+          if (pending.length || text[firstSqlToken(text, end)] === ",") {
+            candidate = undefined;
+          } else {
+            candidate = literalBody(text, delimiter, quote, literal, modifier.escape);
+          }
           pending.push(range);
           range = undefined;
         }
@@ -509,13 +582,17 @@ function* excludedSql(
         previous = "";
       }
     } else {
-      if (activity === "inactive") continue;
+      if (activity === "inactive") {
+        continue;
+      }
       const word = delimiter.toLowerCase();
       visit?.(word, start, first);
       if (first) {
         copy = word === "copy";
         create = word === "create" ? "create" : undefined;
-        if (word === "do") routine = "do";
+        if (word === "do") {
+          routine = "do";
+        }
       } else {
         if (
           (create === "create" || create === "replace") &&
@@ -536,17 +613,29 @@ function* excludedSql(
         ) {
           expectsLanguage = true;
         }
-        if (word === "or" && create === "create") create = "or";
-        else if (word === "replace" && create === "or") create = "replace";
-        else create = undefined;
+        if (word === "or" && create === "create") {
+          create = "or";
+        } else if (word === "replace" && create === "or") {
+          create = "replace";
+        } else {
+          create = undefined;
+        }
       }
-      if (copy && depth === 0 && previous === "from" && word === "stdin") copyFromStdin = true;
-      if (word === "(") depth++;
-      if (word === ")" && --depth === 0 && routine === "routine") afterArguments = true;
+      if (copy && depth === 0 && previous === "from" && word === "stdin") {
+        copyFromStdin = true;
+      }
+      if (word === "(") {
+        depth++;
+      }
+      if (word === ")" && --depth === 0 && routine === "routine") {
+        afterArguments = true;
+      }
       first = word === ";" && depth === 0;
       if (first) {
         yield* finishStatement();
-        if (copyFromStdin && depth === 0) readCopyData(end);
+        if (copyFromStdin && depth === 0) {
+          readCopyData(end);
+        }
         copyFromStdin = false;
         previous = "";
         continue;
@@ -555,8 +644,11 @@ function* excludedSql(
       continue;
     }
     if (range) {
-      if (pending.length) pending.push(range);
-      else yield range;
+      if (pending.length) {
+        pending.push(range);
+      } else {
+        yield range;
+      }
     }
     tokens.lastIndex = end;
   }
@@ -566,7 +658,9 @@ function* excludedSql(
 function declarationTerminated(definition: string, anchor: number): boolean | undefined {
   const token = new RegExp(sqlToken.source, "uy");
   token.lastIndex = anchor;
-  if (token.exec(definition)?.[0].toLowerCase() !== "create") return undefined;
+  if (token.exec(definition)?.[0].toLowerCase() !== "create") {
+    return undefined;
+  }
   let terminated = false;
   const ranges = excludedSql(definition, false, (delimiter) => {
     terminated = delimiter === ";";
@@ -584,7 +678,9 @@ function stripHeredocIndent(body: MappedText): MappedText {
   for (const line of body.text.split("\n")) {
     const width = /^\p{White_Space}*/u.exec(line)![0].length;
     if (width < line.length) {
-      if (!width) return body;
+      if (!width) {
+        return body;
+      }
       starts.push(start);
       minimum = Math.min(minimum, width);
     }
@@ -592,29 +688,44 @@ function stripHeredocIndent(body: MappedText): MappedText {
   }
   return composeMapped(
     body,
-    replaceMapped(body.text, starts.map((start) => [start, start + minimum, ""])),
+    replaceMapped(
+      body.text,
+      starts.map((start) => [start, start + minimum, ""]),
+    ),
   );
 }
 
 function hclBody(body: MappedText, quoted: boolean): MappedText | undefined {
-  if (quoted && body.text.includes("\n")) return undefined;
+  if (quoted && body.text.includes("\n")) {
+    return undefined;
+  }
   const escapes = quoted
     ? /\$\$\{|%%\{|\$\{|%\{|\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)?/gs
     : /\$\$\{|%%\{|\$\{|%\{/g;
   const replacements: Replacement[] = [];
   for (const { 0: raw, index } of body.text.matchAll(escapes)) {
     let value;
-    if (raw === "${" || raw === "%{") return undefined;
+    if (raw === "${" || raw === "%{") {
+      return undefined;
+    }
     if (raw.startsWith("\\")) {
       const code = raw[1];
       if (raw.length > 2) {
         const point = Number.parseInt(raw.slice(2), 16);
-        if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return undefined;
+        if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) {
+          return undefined;
+        }
         value = String.fromCodePoint(point);
-      } else if (code === '"' || code === "\\") value = code;
-      else if (code === "n" || code === "r" || code === "t") value = controlEscapes[code]!;
-      else return undefined;
-    } else value = raw.slice(1);
+      } else if (code === '"' || code === "\\") {
+        value = code;
+      } else if (code === "n" || code === "r" || code === "t") {
+        value = controlEscapes[code]!;
+      } else {
+        return undefined;
+      }
+    } else {
+      value = raw.slice(1);
+    }
     replacements.push([index, index + raw.length, value]);
   }
   return normalizeLines(composeMapped(body, replaceMapped(body.text, replacements)));
@@ -639,7 +750,9 @@ function* excludedHcl(text: string): Generator<ExcludedRange> {
           bodyEnd = end - 1;
           break;
         }
-        if (ch === "\\") end++;
+        if (ch === "\\") {
+          end++;
+        }
       }
     } else if (token[2]) {
       while (end < text.length) {
@@ -687,17 +800,27 @@ function* sourceMatches(
   terminated?: boolean,
 ): Generator<OffsetMap | undefined> {
   let offset = text.indexOf(definition);
-  if (offset < 0 && !(sql ? /\b(?:function|procedure|do)\b/i : /\bas\b/).test(text)) return;
+  if (offset < 0 && !(sql ? /\b(?:function|procedure|do)\b/i : /\bas\b/).test(text)) {
+    return;
+  }
   const starts = terminated === undefined ? undefined : new Set<number>();
   const visit = starts
     ? (delimiter: string, start: number, first: boolean) => {
-        if (delimiter === "create" && (first || !psql)) starts.add(start);
+        if (delimiter === "create" && (first || !psql)) {
+          starts.add(start);
+        }
       }
     : undefined;
   const complete = (match: number) => {
-    if (!starts) return true;
-    if (!starts.has(match + anchor)) return false;
-    if (terminated) return true;
+    if (!starts) {
+      return true;
+    }
+    if (!starts.has(match + anchor)) {
+      return false;
+    }
+    if (terminated) {
+      return true;
+    }
     const end = firstSqlToken(text, match + definition.length);
     return (
       end === text.length ||
@@ -711,12 +834,18 @@ function* sourceMatches(
     while (offset >= 0 && offset + anchor < start) {
       const match = offset;
       if (complete(match)) {
-        if (activity === "live") yield (index) => match + index;
-        if (activity === "uncertain") yield undefined;
+        if (activity === "live") {
+          yield (index) => match + index;
+        }
+        if (activity === "uncertain") {
+          yield undefined;
+        }
       }
       offset = text.indexOf(definition, offset + 1);
     }
-    while (offset >= 0 && offset + anchor < end) offset = text.indexOf(definition, offset + 1);
+    while (offset >= 0 && offset + anchor < end) {
+      offset = text.indexOf(definition, offset + 1);
+    }
     if (body && activity !== "inactive") {
       for (const map of sourceMatches(body.text, definition, true, anchor, false, terminated)) {
         yield map && activity === "live"
@@ -729,8 +858,12 @@ function* sourceMatches(
   while (offset >= 0) {
     const match = offset;
     if (complete(match)) {
-      if (activity === "live") yield (index) => match + index;
-      if (activity === "uncertain") yield undefined;
+      if (activity === "live") {
+        yield (index) => match + index;
+      }
+      if (activity === "uncertain") {
+        yield undefined;
+      }
     }
     offset = text.indexOf(definition, offset + 1);
   }
@@ -754,6 +887,7 @@ async function verifiedSource(
     const sql = uri.path.endsWith(".sql");
     return sourceMatches(text.replace(/\r\n?/g, "\n"), normalized, sql, anchor, sql, terminated);
   };
+
   const config = vscode.workspace.getConfiguration("postgresViz");
   const builtInExclusions = ["**/node_modules/**", "**/.git/**"];
   const files = (pattern: string, key: string) =>
@@ -761,6 +895,7 @@ async function verifiedSource(
       pattern,
       `{${[...builtInExclusions, ...(config.get<string[]>(key) ?? [])].join(",")}}`,
     );
+
   let candidates: vscode.Uri[];
   try {
     const [sql, hcl] = await Promise.all([
@@ -771,6 +906,7 @@ async function verifiedSource(
   } catch {
     return undefined;
   }
+
   let match: vscode.Uri | undefined;
   for (const uri of candidates) {
     try {
@@ -781,28 +917,34 @@ async function verifiedSource(
         open?.getText() ??
         (await vscode.workspace.decode(await vscode.workspace.fs.readFile(uri), { uri }));
       for (const offset of matches(uri, text)) {
-        if (!offset || match) return undefined;
+        if (!offset || match) {
+          return undefined;
+        }
         match = uri;
       }
     } catch {
       // A migration may have moved while searching.
     }
   }
-  if (!match) return undefined;
+
+  if (!match) {
+    return undefined;
+  }
+
   try {
     const document = await vscode.workspace.openTextDocument(match);
     const text = document.getText();
     const offsets = matches(match, text);
     const first = offsets.next();
     const map = first.done ? undefined : first.value;
-    if (!map || !offsets.next().done) return undefined;
+    if (!map || !offsets.next().done) {
+      return undefined;
+    }
+
     return {
       document,
       offsetAt: (index, end) =>
-        originalOffset(
-          text,
-          map(definition.slice(0, index).replaceAll("\r\n", "\n").length, end),
-        ),
+        originalOffset(text, map(definition.slice(0, index).replaceAll("\r\n", "\n").length, end)),
     };
   } catch {
     return undefined;
@@ -814,11 +956,15 @@ export function capturedEvidence(
   evidenceId: string,
 ): { evidence: Evidence; sql: string } | undefined {
   const evidence = snapshot.evidence.find((item) => item.id === evidenceId);
-  if (!evidence) return;
+  if (!evidence) {
+    return;
+  }
   const sql = snapshot.definitions.find(
     (definition) => definition.ownerId === evidence.ownerId,
   )?.sql;
-  if (sql !== undefined) return { evidence, sql };
+  if (sql !== undefined) {
+    return { evidence, sql };
+  }
 }
 
 export async function openEvidence(
@@ -826,7 +972,9 @@ export async function openEvidence(
   canShow: () => boolean,
 ): Promise<void> {
   const source = sql ? await verifiedSource(sql) : undefined;
-  if (!canShow()) return;
+  if (!canShow()) {
+    return;
+  }
   const document =
     source?.document ??
     (await vscode.workspace.openTextDocument({
@@ -840,7 +988,9 @@ export async function openEvidence(
     document.positionAt(source?.offsetAt(index, end) ?? index);
   const selection =
     start >= 0 ? new vscode.Range(positionAt(start), positionAt(end, end > start)) : undefined;
-  if (!canShow()) return;
+  if (!canShow()) {
+    return;
+  }
   await vscode.window.showTextDocument(document, {
     viewColumn: vscode.ViewColumn.Beside,
     preview: true,

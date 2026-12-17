@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, posix } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { compileFunction } from "node:vm";
 import { build } from "esbuild";
 
 const uri = (path) => ({ path, fsPath: path, scheme: "file", toString: () => `file://${path}` });
@@ -85,14 +86,14 @@ const vscode = {
   },
   ViewColumn: { Beside: -2 },
   workspace: {
-    createFileSystemWatcher(pattern) {
+    createFileSystemWatcher: (pattern) => {
       watched = pattern;
       return watcher;
     },
     getConfiguration: () => ({ get: () => undefined }),
     decode: async (bytes) => new TextDecoder().decode(bytes),
     fs: {
-      async readFile({ path }) {
+      readFile: async ({ path }) => {
         if (!files.has(path)) throw new Error("File not found");
         return new TextEncoder().encode(files.get(path));
       },
@@ -106,7 +107,7 @@ const vscode = {
     }),
   },
   window: {
-    async showTextDocument(document, options) {
+    showTextDocument: async (document, options) => {
       shown.push({ document, options });
     },
     async showErrorMessage(message) {
@@ -131,7 +132,8 @@ async function loadEditorModule(entryPoint, mocks) {
   });
   const require = createRequire(import.meta.url);
   const module = { exports: {} };
-  new Function("require", "module", "exports", result.outputFiles[0].text)(
+  const load = compileFunction(result.outputFiles[0].text, ["require", "module", "exports"]);
+  load(
     (name) => mocks[name] ?? require(name),
     module,
     module.exports,
@@ -1308,8 +1310,8 @@ for (const [scenario, title] of [
       const first = { name: "First", uri: workspaceFolder };
       const owner = { name: "Owner", uri: uri("/profile-owner") };
       const profile = { id: "profile", name: "Saved profile", createdAt: 1, updatedAt: 2 };
-      const oldKey = `postgresViz.connectionProfile:${owner.uri}:${profile.id}`;
-      const stableKey = `postgresViz.connectionProfile:${workspace}:${profile.id}`;
+      const oldKey = `postgresViz.connectionProfile:${owner.uri.toString()}:${profile.id}`;
+      const stableKey = `postgresViz.connectionProfile:${workspace.toString()}:${profile.id}`;
       const saved = {
         workspace: vscode.workspace.workspaceFile,
         folders: vscode.workspace.workspaceFolders,
@@ -1542,7 +1544,7 @@ await test("A saved workspace leaves the first folder's legacy connection in its
       assert.equal(quickPickLabels.length, 0, "capture offers the first folder for explicit copy");
       const [copied] = state.get(stateKey).profiles;
       assert.equal(
-        stored.get(`postgresViz.connectionProfile:${workspaceFile}:${copied.id}`),
+        stored.get(`postgresViz.connectionProfile:${workspaceFile.toString()}:${copied.id}`),
         connection,
       );
       assert.equal(stored.get(key), connection, "copying leaves the folder secret available");
@@ -1555,7 +1557,7 @@ await test("A saved workspace leaves the first folder's legacy connection in its
       const standaloneProfiles = state.get(stateKey).profiles;
       assert.equal(standaloneProfiles.length, 1, "the standalone folder migrates its own secret");
       assert.equal(
-        stored.get(`postgresViz.connectionProfile:${workspaceFolder}:${standaloneProfiles[0].id}`),
+        stored.get(`postgresViz.connectionProfile:${workspaceFolder.toString()}:${standaloneProfiles[0].id}`),
         connection,
       );
       assert.equal(stored.has(key), false);

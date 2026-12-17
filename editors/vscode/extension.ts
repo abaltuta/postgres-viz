@@ -47,6 +47,7 @@ export function activate(context: vscode.ExtensionContext): void {
         .map((folder) => folder.uri.toString())
         .filter((folder) => folder !== workspaceId),
   );
+
   const connectionKey = randomBytes(32);
   const origins = new Map<string, CaptureOrigin>();
   let latest: Snapshot | undefined;
@@ -67,14 +68,20 @@ export function activate(context: vscode.ExtensionContext): void {
           ? undefined
           : "Enter a postgres:// or postgresql:// connection URL.",
     });
-    if (!input?.trim()) return;
+    if (!input?.trim()) {
+      return;
+    }
+
     const connection = input.trim();
     const name = await vscode.window.showInputBox({
       title: "postgres-viz: Name connection",
       value: defaultProfileName(connection),
       ignoreFocusOut: true,
     });
-    if (!name?.trim()) return;
+    if (!name?.trim()) {
+      return;
+    }
+
     const profile = await profiles.save(name.trim(), connection);
     return { profile, conn: connection };
   }
@@ -88,19 +95,27 @@ export function activate(context: vscode.ExtensionContext): void {
       description: profile.id === activeId ? "Active" : undefined,
       profile,
     }));
+
     const selected = await vscode.window.showQuickPick<
       vscode.QuickPickItem & { profile?: ConnectionProfile }
     >([addOption, ...connections], { title: "postgres-viz: Connections" });
-    if (!selected) return;
+    if (!selected) {
+      return;
+    }
     if (!selected.profile) {
       await saveProfile();
       return;
     }
+
     const action = await vscode.window.showQuickPick(["Use connection", "Forget connection"], {
       title: selected.profile.name,
     });
-    if (action === "Use connection") await profiles.setActive(selected.profile.id);
-    if (action === "Forget connection") await profiles.delete(selected.profile.id);
+    if (action === "Use connection") {
+      await profiles.setActive(selected.profile.id);
+    }
+    if (action === "Forget connection") {
+      await profiles.delete(selected.profile.id);
+    }
   }
 
   async function captureConnection(): Promise<
@@ -117,6 +132,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       return { conn, profile };
     }
+
     const environment = process.env.DATABASE_URL;
     const workspaceFolders = (vscode.workspace.workspaceFolders ?? []).map(({ name, uri }) => ({
       name,
@@ -126,7 +142,9 @@ export function activate(context: vscode.ExtensionContext): void {
     const legacy = workspaceFile
       ? await profiles.legacyFolders(workspaceFolders.map((folder) => folder.id))
       : [];
-    if (!legacy.length) return environment ? { conn: environment } : saveProfile();
+    if (!legacy.length) {
+      return environment ? { conn: environment } : saveProfile();
+    }
 
     const options: (vscode.QuickPickItem & { folderId?: string; environment?: boolean })[] = [];
     for (const folder of workspaceFolders) {
@@ -138,18 +156,25 @@ export function activate(context: vscode.ExtensionContext): void {
         });
       }
     }
-    if (environment) options.push({ label: "Use DATABASE_URL", environment: true });
+    if (environment) {
+      options.push({ label: "Use DATABASE_URL", environment: true });
+    }
     options.push({ label: "Cancel" });
+
     const selected = await vscode.window.showQuickPick(options, {
       title: "postgres-viz: Choose a database connection",
     });
     if (
       selected?.folderId &&
-      vscode.workspace.workspaceFolders?.some((folder) => folder.uri.toString() === selected.folderId)
+      vscode.workspace.workspaceFolders?.some(
+        (folder) => folder.uri.toString() === selected.folderId,
+      )
     ) {
       return profiles.copyLegacyConnection(selected.folderId);
     }
-    if (selected?.environment && environment) return { conn: environment };
+    if (selected?.environment && environment) {
+      return { conn: environment };
+    }
   }
 
   async function capture(original?: vscode.Uri): Promise<void> {
@@ -159,11 +184,15 @@ export function activate(context: vscode.ExtensionContext): void {
       );
       return;
     }
+
     const controller = new AbortController();
     activeCapture = controller;
     try {
       const connection = await captureConnection();
-      if (!connection?.conn) return;
+      if (!connection?.conn) {
+        return;
+      }
+
       const connectionId = createHmac("sha256", connectionKey)
         .update(JSON.stringify([connection.profile?.id, connection.conn]))
         .digest("hex");
@@ -176,14 +205,19 @@ export function activate(context: vscode.ExtensionContext): void {
         origin.settings === JSON.stringify(originalSettings) &&
         (await matchesSnapshot(original, origin.digest)) &&
         (await supportsInPlaceRefresh(original));
+
       const selected = inPlace ? { uri: original, digest: origin.digest } : await chooseOutput();
-      if (!selected) return;
+      if (!selected) {
+        return;
+      }
       const output = selected.uri;
       if (!inPlace && original && (await sameFile(original, output))) {
         throw new Error("Choose a different file to preserve the open snapshot.");
       }
+
       const settings = (inPlace && originalSettings) || captureSettings(output);
       const settingsKey = JSON.stringify(settings);
+
       const snapshot = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
@@ -192,7 +226,10 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         async (_progress, cancellation) => {
           const listener = cancellation.onCancellationRequested(() => controller.abort());
-          if (cancellation.isCancellationRequested) controller.abort();
+          if (cancellation.isCancellationRequested) {
+            controller.abort();
+          }
+
           try {
             const captured = await captureSnapshot(
               executable,
@@ -200,12 +237,14 @@ export function activate(context: vscode.ExtensionContext): void {
               settings,
               controller.signal,
             );
+
             const digest = await writeSnapshot(
               output,
               captured,
               controller.signal,
               selected.digest,
             );
+
             origins.set(output.toString(), {
               connectionId,
               settings: settingsKey,
@@ -217,15 +256,19 @@ export function activate(context: vscode.ExtensionContext): void {
           }
         },
       );
+
       latest = snapshot;
-      if (!inPlace) await vscode.commands.executeCommand("vscode.openWith", output, PRISM_EDITOR);
+      if (!inPlace) {
+        await vscode.commands.executeCommand("vscode.openWith", output, PRISM_EDITOR);
+      }
     } catch (error) {
       if (
         controller.signal.aborted &&
         (error === controller.signal.reason ||
           (error instanceof Error && error.name === "AbortError"))
-      )
+      ) {
         return;
+      }
       throw error;
     } finally {
       activeCapture = undefined;
@@ -239,7 +282,9 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const output = await chooseOutput();
-    if (output) await writeSnapshot(output.uri, snapshot, undefined, output.digest);
+    if (output) {
+      await writeSnapshot(output.uri, snapshot, undefined, output.digest);
+    }
   }
 
   async function columnImpact(): Promise<void> {
@@ -252,7 +297,9 @@ export function activate(context: vscode.ExtensionContext): void {
         validateInput: (value) => (value.trim() ? undefined : "Enter a column name."),
       })
     )?.trim();
-    if (!column) return;
+    if (!column) {
+      return;
+    }
 
     const [snapshot] =
       (await vscode.window.showOpenDialog({
@@ -260,7 +307,9 @@ export function activate(context: vscode.ExtensionContext): void {
         canSelectMany: false,
         filters: { JSON: ["json"] },
       })) ?? [];
-    if (!snapshot) return;
+    if (!snapshot) {
+      return;
+    }
     if (snapshot.scheme !== "file" || !snapshot.fsPath.endsWith(".pgviz.json")) {
       throw new Error("Choose a local .pgviz.json snapshot.");
     }
@@ -272,7 +321,9 @@ export function activate(context: vscode.ExtensionContext): void {
         cancellable: true,
       },
       async (_progress, cancellation) => {
-        if (cancellation.isCancellationRequested) return;
+        if (cancellation.isCancellationRequested) {
+          return;
+        }
         const controller = new AbortController();
         const listener = cancellation.onCancellationRequested(() => controller.abort());
         try {
@@ -288,9 +339,11 @@ export function activate(context: vscode.ExtensionContext): void {
                 windowsHide: true,
               },
               (error, stdout, stderr) => {
-                if (controller.signal.aborted) resolve(undefined);
-                else if (!error) resolve(stdout);
-                else if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+                if (controller.signal.aborted) {
+                  resolve(undefined);
+                } else if (!error) {
+                  resolve(stdout);
+                } else if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
                   reject(
                     new Error(
                       "The impact report is too large to open in VS Code. Use the CLI with --depth N.",
@@ -317,7 +370,10 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       },
     );
-    if (output === undefined) return;
+
+    if (output === undefined) {
+      return;
+    }
     const document = await vscode.workspace.openTextDocument({
       content: output,
       language: "plaintext",
@@ -333,6 +389,7 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showErrorMessage(`postgres-viz: ${String(error)}`);
       }
     });
+
   context.subscriptions.push(
     { dispose: () => activeCapture?.abort() },
     vscode.window.registerCustomEditorProvider(
@@ -365,8 +422,12 @@ function captureSettings(uri: vscode.Uri): CaptureConfiguration {
 }
 
 async function sameFile(first: vscode.Uri, second: vscode.Uri): Promise<boolean> {
-  if (first.toString() === second.toString()) return true;
-  if (first.scheme !== "file" || second.scheme !== "file") return false;
+  if (first.toString() === second.toString()) {
+    return true;
+  }
+  if (first.scheme !== "file" || second.scheme !== "file") {
+    return false;
+  }
   try {
     const [firstPath, secondPath] = await Promise.all([
       realpath(first.fsPath),
@@ -400,13 +461,17 @@ async function chooseOutput(): Promise<{ uri: vscode.Uri; digest?: string } | un
   if (output && !output.path.endsWith(".pgviz.json")) {
     throw new Error("Choose a file name ending in .pgviz.json.");
   }
-  if (!output) return;
+  if (!output) {
+    return;
+  }
   await rejectSymlinkOutput(output);
   try {
     const bytes = await vscode.workspace.fs.readFile(output);
     return { uri: output, digest: snapshotDigest(bytes) };
   } catch (error) {
-    if ((error as vscode.FileSystemError).code !== "FileNotFound") throw error;
+    if ((error as vscode.FileSystemError).code !== "FileNotFound") {
+      throw error;
+    }
     return { uri: output };
   }
 }
@@ -414,19 +479,27 @@ async function chooseOutput(): Promise<{ uri: vscode.Uri; digest?: string } | un
 const symlinkDestination = "The snapshot destination is a symbolic link. Choose a different file.";
 
 async function isSymlinkOutput(uri: vscode.Uri): Promise<boolean> {
-  if (uri.scheme !== "file") return false;
+  if (uri.scheme !== "file") {
+    return false;
+  }
   const stat = await lstat(uri.fsPath).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
+    if (error.code !== "ENOENT") {
+      throw error;
+    }
   });
   return stat?.isSymbolicLink() ?? false;
 }
 
 async function rejectSymlinkOutput(uri: vscode.Uri): Promise<void> {
-  if (await isSymlinkOutput(uri)) throw new Error(symlinkDestination);
+  if (await isSymlinkOutput(uri)) {
+    throw new Error(symlinkDestination);
+  }
 }
 
 async function supportsInPlaceRefresh(uri: vscode.Uri): Promise<boolean> {
-  if (uri.scheme !== "file" || (await isSymlinkOutput(uri))) return false;
+  if (uri.scheme !== "file" || (await isSymlinkOutput(uri))) {
+    return false;
+  }
   const probe = join(dirname(uri.fsPath), `.pgviz-${randomUUID()}.probe`);
   try {
     await link(uri.fsPath, probe);
@@ -453,8 +526,9 @@ async function moveNew(from: vscode.Uri, to: vscode.Uri): Promise<void> {
       !["EPERM", "ENOTSUP", "ENOSYS", "EOPNOTSUPP"].includes(
         (error as NodeJS.ErrnoException).code ?? "",
       )
-    )
+    ) {
       throw error;
+    }
     await copyFile(from.fsPath, to.fsPath, constants.COPYFILE_EXCL);
   }
   await vscode.workspace.fs.delete(from);
@@ -474,11 +548,15 @@ async function replaceCapture(
   const backup = directory
     ? vscode.Uri.file(join(directory, "original.pgviz.json"))
     : vscode.Uri.joinPath(destination, "..", `.pgviz-${randomUUID()}.backup`);
+
   try {
     if (directory) {
       await rejectSymlinkOutput(destination);
       await rename(destination.fsPath, backup.fsPath);
-    } else await vscode.workspace.fs.rename(destination, backup, { overwrite: false });
+    } else {
+      await vscode.workspace.fs.rename(destination, backup, { overwrite: false });
+    }
+
     let displacedLink: string | undefined;
     try {
       if (directory && (await lstat(backup.fsPath)).isSymbolicLink()) {
@@ -486,7 +564,9 @@ async function replaceCapture(
         displacedLink = await readlink(backup.fsPath);
         throw new Error(symlinkDestination);
       }
-      if (!(await matchesSnapshot(backup, digest))) throw new Error(changedDuringCapture);
+      if (!(await matchesSnapshot(backup, digest))) {
+        throw new Error(changedDuringCapture);
+      }
       signal?.throwIfAborted();
       await moveNew(temporary, destination);
     } catch (error) {
@@ -494,7 +574,9 @@ async function replaceCapture(
         if (displacedLink !== undefined) {
           await symlink(displacedLink, destination.fsPath);
           await unlink(backup.fsPath);
-        } else await moveNew(backup, destination);
+        } else {
+          await moveNew(backup, destination);
+        }
       } catch {
         const path = directory ? backup.fsPath : backup.toString();
         throw new Error(`Could not restore the open snapshot. Its previous file is at ${path}.`, {
@@ -503,10 +585,13 @@ async function replaceCapture(
       }
       throw error;
     }
+
     await vscode.workspace.fs.delete(backup);
   } finally {
     // Never remove a retained backup (including after a failed restore).
-    if (directory) await rmdir(directory).catch(() => {});
+    if (directory) {
+      await rmdir(directory).catch(() => {});
+    }
   }
 }
 
@@ -526,8 +611,11 @@ async function writeSnapshot(
       throw new Error(changedDuringCapture);
     }
     signal?.throwIfAborted();
-    if (expectedDigest) await replaceCapture(temporary, uri, expectedDigest, signal);
-    else await moveNew(temporary, uri);
+    if (expectedDigest) {
+      await replaceCapture(temporary, uri, expectedDigest, signal);
+    } else {
+      await moveNew(temporary, uri);
+    }
   } catch (error) {
     await vscode.workspace.fs.delete(temporary).then(undefined, () => undefined);
     throw error;

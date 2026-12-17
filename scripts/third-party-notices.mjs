@@ -9,7 +9,7 @@ async function noticesIn(dir, label, extra = []) {
     .map((entry) => entry.name);
   return Promise.all(
     [...new Set([...files, ...extra])]
-      .sort()
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       .map(async (file) => `${label} / ${file}\n\n${await readFile(join(dir, file), "utf8")}`),
   );
 }
