@@ -257,6 +257,23 @@ try {
   const selector = escaped.stdout.trimEnd().split("\t")[1];
   assert.equal(selector, "@" + JSON.stringify('billing.invoices."résumé\t""Q1""\n\u0007"'));
   for (const command of ["refs", "impact"]) {
+    const query = (...args) => run(command, "--file", simple, ...args);
+    for (const args of [[], ["--column", ""], ["--object", "ledger.invoices", "--column", ""]]) {
+      assert.ok(
+        query(...args).stderr.includes(
+          `${command} requires --file and exactly one of --column or --object`,
+        ),
+      );
+    }
+    const source = ["--object", "ledger.invoices", "--json"];
+    const defaults = query(...source);
+    assert.equal(defaults.status, 0, defaults.stderr);
+    const depth = command === "refs" ? ["--depth", "2"] : [];
+    assert.equal(query(...source, "--direction", "incoming", ...depth).stdout, defaults.stdout);
+    assert.match(
+      query(...source, "--depth", "bad").stderr,
+      command === "refs" ? /--depth must be 1 or 2/ : /--depth must be a positive integer/,
+    );
     const result = run(command, "--file", unusualFile, "--column", selector, "--json");
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).column.name, unusual.columns[0].name);

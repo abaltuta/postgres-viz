@@ -59,6 +59,7 @@ fn run() -> Result<ExitCode, String> {
     let args = Args::parse(std::env::args().skip(1).collect())?;
     let pos = &args.positional[..];
     let output = args.get("out").filter(|s| !s.is_empty());
+    let read = |file: &str| std::fs::read(file).map_err(|e| path_error("open", file, e));
     let result = match args.command.as_str() {
         "help" => {
             println!("{}", args::USAGE);
@@ -68,7 +69,6 @@ fn run() -> Result<ExitCode, String> {
             let [before, after] = pos else {
                 return Err("diff requires two snapshot files: BEFORE AFTER".into());
             };
-            let read = |file: &str| std::fs::read(file).map_err(|e| path_error("open", file, e));
             let (output, changed) = snapshot::diff(
                 &read(before)?,
                 &read(after)?,
@@ -120,92 +120,85 @@ fn run() -> Result<ExitCode, String> {
             )?;
             present_snapshot(&result, output, args.enabled("no-browser"))
         }
-        command => {
-            let file = match command {
-                "find" if pos.len() == 1 && !pos[0].is_empty() => args.get("file"),
-                "refs" | "impact"
-                    if pos.is_empty()
-                        && (args.get("column").is_some() ^ args.get("object").is_some())
-                        && args
-                            .get("column")
-                            .or(args.get("object"))
-                            .is_some_and(|s| !s.is_empty()) =>
-                {
-                    args.get("file")
-                }
-                "open" | "export-structure" if pos.len() == 1 => Some(pos[0].as_str()),
-                _ => None,
-            }
-            .filter(|f| !f.is_empty())
-            .ok_or_else(|| match command {
-                "find" => "find requires --file and one non-empty search term".into(),
-                "refs" | "impact" => {
-                    format!("{command} requires --file and exactly one of --column or --object")
-                }
-                c => format!("{c} expects one snapshot file"),
-            })?;
-            if command == "export-structure" && output.is_none() {
-                return Err("export-structure requires --out FILE".into());
-            }
-            let bytes = std::fs::read(file).map_err(|e| path_error("open", file, e))?;
-            let worker = std::env::current_exe().map_err(|e| e.to_string())?;
-            let query = || snapshot::read_query(&bytes, &worker);
-            match command {
-                "open" => {
-                    snapshot::validate_for_open(&bytes)?;
-                    web::serve(bytes, !args.enabled("no-browser"))
-                }
-                "export-structure" => {
-                    let data = snapshot::read_structure(&bytes)?;
-                    let dest = output.unwrap();
-                    match same_file::is_same_file(file, dest) {
-                        Ok(true) => {
-                            return Err(
-                                "choose a different output file to preserve the original snapshot"
-                                    .into(),
-                            );
-                        }
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                            return Err(path_error("stat", dest, e));
-                        }
-                        _ => {}
+        command @ ("open" | "export-structure") => {
+            let file = match pos {
+                [file] if !file.is_empty() => file,
+                _ => return Err(format!("{command} expects one snapshot file")),
+            };
+            if command == "open" {
+                let bytes = read(file)?;
+                snapshot::validate_for_open(&bytes)?;
+                web::serve(bytes, !args.enabled("no-browser"))
+            } else {
+                let dest = output.ok_or("export-structure requires --out FILE")?;
+                let bytes = read(file)?;
+                let data = snapshot::read_structure(&bytes)?;
+                match same_file::is_same_file(file, dest) {
+                    Ok(true) => {
+                        return Err(
+                            "choose a different output file to preserve the original snapshot"
+                                .into(),
+                        );
                     }
-                    save_with(dest, |writer| data.write(writer))
-                }
-                "find" => print_output(query()?.find(&pos[0])?),
-                "refs" => print_output(query()?.refs(
-                    args.get("column").or(args.get("object")).unwrap(),
-                    args.get("column").is_some(),
-                    args.get("direction").unwrap_or("incoming"),
-                    args.get("depth").unwrap_or("2").parse().unwrap_or(0),
-                    args.enabled("json"),
-                )?),
-                "impact" => {
-                    if args.values("to-column").len() + args.values("to-object").len() > 1 {
-                        return Err("specify only one --to-column or --to-object".into());
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(path_error("stat", dest, e));
                     }
-                    let target = args
-                        .get("to-column")
-                        .or(args.get("to-object"))
-                        .map(|s| (s, args.get("to-column").is_some()));
-                    if let Some(("", _)) = target {
-                        return Err("impact requires a non-empty destination".into());
-                    }
-                    print_output(query()?.impact(
-                        args.get("column").or(args.get("object")).unwrap(),
-                        args.get("column").is_some(),
-                        args.get("direction").unwrap_or("incoming"),
-                        args.get("depth").map(|depth| depth.parse().unwrap_or(0)),
-                        args.enabled("json"),
-                        snapshot::ImpactOptions {
-                            target,
-                            object_scope: args.enabled("object-scope"),
-                        },
-                    )?)
+                    _ => {}
                 }
-                _ => unreachable!(),
+                save_with(dest, |writer| data.write(writer))
             }
         }
+        "find" => {
+            let (file, term) = match (args.get("file"), pos) {
+                (Some(file), [term]) if !file.is_empty() && !term.is_empty() => (file, term),
+                _ => return Err("find requires --file and one non-empty search term".into()),
+            };
+            let bytes = read(file)?;
+            print_output(snapshot::read_query(&bytes, Path::new(""))?.find(term)?)
+        }
+        command @ ("refs" | "impact") => {
+            let file = args.get("file").unwrap_or_default();
+            let selector = match (args.get("column"), args.get("object")) {
+                (Some(name), None) => Some((name, true)),
+                (None, Some(name)) => Some((name, false)),
+                _ => None,
+            };
+            let (name, column) = selector
+                .filter(|(name, _)| !name.is_empty() && !file.is_empty() && pos.is_empty())
+                .ok_or_else(|| {
+                    format!("{command} requires --file and exactly one of --column or --object")
+                })?;
+            let bytes = read(file)?;
+            let direction = args.get("direction").unwrap_or("incoming");
+            let depth = args.get("depth").map(|value| value.parse().unwrap_or(0));
+            let json = args.enabled("json");
+            if args.values("to-column").len() + args.values("to-object").len() > 1 {
+                return Err("specify only one --to-column or --to-object".into());
+            }
+            let target = args
+                .get("to-column")
+                .map(|s| (s, true))
+                .or_else(|| args.get("to-object").map(|s| (s, false)));
+            if let Some(("", _)) = target {
+                return Err("impact requires a non-empty destination".into());
+            }
+            let worker = if column || matches!(target, Some((_, true))) {
+                std::env::current_exe().map_err(|e| e.to_string())?
+            } else {
+                Default::default()
+            };
+            let query = snapshot::read_query(&bytes, &worker)?;
+            if command == "refs" {
+                print_output(query.refs(name, column, direction, depth.unwrap_or(2), json)?)
+            } else {
+                let options = snapshot::ImpactOptions {
+                    target,
+                    object_scope: args.enabled("object-scope"),
+                };
+                print_output(query.impact(name, column, direction, depth, json, options)?)
+            }
+        }
+        _ => unreachable!(),
     };
     result.map(|()| ExitCode::SUCCESS)
 }
