@@ -14,8 +14,8 @@ const args = [
   "build",
   "--locked",
   "--release",
-  "--manifest-path",
-  "rust/Cargo.toml",
+  "--package",
+  "postgres-viz",
   "--message-format=json-render-diagnostics",
 ];
 if (vendoredTLS) args.push("--features", "vendored-tls");
@@ -32,7 +32,7 @@ const executable = messages
   .find(
     (message) =>
       message.reason === "compiler-artifact" &&
-      message.target.name === "postgres-viz-rs" &&
+      message.target.name === "postgres-viz" &&
       message.executable,
   )?.executable;
 if (!executable) throw Error("Cargo did not report the postgres-viz executable");

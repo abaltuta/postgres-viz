@@ -27,7 +27,7 @@ export async function thirdPartyNotices(cargo, vendoredTLS) {
     "--format-version",
     "1",
     "--manifest-path",
-    "rust/Cargo.toml",
+    "cli/Cargo.toml",
     "--filter-platform",
     host,
   ];

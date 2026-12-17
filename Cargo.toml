@@ -1,0 +1,19 @@
+[workspace]
+members = ["cli", "core"]
+resolver = "3"
+
+[workspace.package]
+version = "0.21.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+form_urlencoded = "1.2.3"
+native-tls = { version = "0.2.18", features = ["alpn"] }
+postgres = "0.19.15"
+postgres-native-tls = "0.5.3"
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+tempfile = "3.27"
+
+[profile.release]
+strip = true

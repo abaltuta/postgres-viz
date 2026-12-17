@@ -1,0 +1,22 @@
+[package]
+name = "postgres-viz"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+vendored-tls = ["postgres-viz-core/vendored-tls"]
+
+[dependencies]
+postgres-viz-core = { path = "../core" }
+ctrlc = { version = "3.5.4", features = ["termination"] }
+httparse = "1.10.1"
+same-file = "1.0.6"
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+form_urlencoded.workspace = true
+native-tls.workspace = true
+postgres.workspace = true
+postgres-native-tls.workspace = true

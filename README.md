@@ -125,6 +125,8 @@ I built postgres-viz for personal use, with AI assistance on roughly 90% of the 
 
 ## Development
 
+The Cargo workspace contains the [CLI](cli/README.md) (`postgres-viz`) and the [core library](core/src/lib.rs) (`postgres-viz-core`). The CLI handles command dispatch, files, the viewer server and the parser worker entry point. The library scans PostgreSQL, resolves dependencies and queries snapshots.
+
 The default build creates the Rust CLI in `dist/`. Install a C toolchain and libclang for the PostgreSQL parser. On Linux, local builds also need OpenSSL development headers.
 
 ```sh

@@ -18,7 +18,7 @@
     "lint": "oxlint viewer editors/vscode scripts test esbuild.mjs",
     "format": "oxfmt --write \"**/*.ts\"",
     "format:check": "oxfmt --check \"**/*.ts\"",
-    "smoke": "node esbuild.mjs --smoke && node scripts/build-cli.mjs && cargo test --locked --manifest-path rust/Cargo.toml && cargo test --locked --manifest-path rust/Cargo.toml catalog::connection::tests::prefer_ -- --ignored && node scripts/test.mjs",
+    "smoke": "node esbuild.mjs --smoke && node scripts/build-cli.mjs && cargo test --locked --workspace && cargo test --locked --workspace catalog::connection::tests::prefer_ -- --ignored && node scripts/test.mjs",
     "test:db": "pnpm build && node scripts/test-db.mjs",
     "test:ui": "node test/viewer-browser.mjs"
   },

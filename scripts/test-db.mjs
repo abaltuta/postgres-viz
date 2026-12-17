@@ -51,7 +51,7 @@ try {
     : resolve("dist", process.platform === "win32" ? "postgres-viz.exe" : "postgres-viz");
   execFileSync(
     "cargo",
-    ["test", "--locked", "--manifest-path", "rust/Cargo.toml", "--test", "live", "--", "--ignored", "--nocapture"],
+    ["test", "--locked", "--package", "postgres-viz", "--test", "live", "--", "--ignored", "--nocapture"],
     {
       stdio: "inherit",
       env: {
