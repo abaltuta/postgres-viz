@@ -5,9 +5,9 @@ use crate::wire::{
     self, Record,
     value::{JsonValue, Kind},
 };
-use borrowed::SnapshotContent;
+use borrowed::{Node, SnapshotContent};
 use selectors::quote;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
@@ -17,8 +17,6 @@ mod borrowed;
 mod diff;
 #[path = "snapshot/impact.rs"]
 mod impact;
-#[path = "snapshot/json.rs"]
-mod json;
 #[path = "snapshot/query.rs"]
 mod query;
 #[path = "snapshot/selectors.rs"]
@@ -207,9 +205,6 @@ pub fn validate(s: &Value) -> Check {
 }
 
 fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
-    if s["format"].as_str().unwrap_or("").is_empty() && !s["graph"].is_null() {
-        return Err("legacy graph-only export lacks SQL evidence; scan again".into());
-    }
     check_row(s, Record::Snapshot).map_err(|e| format!("invalid snapshot: {e}"))?;
     if s["format"].as_str() != Some("postgres-viz") {
         return Err("expected postgres-viz snapshot".into());
@@ -410,83 +405,23 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
     Ok(())
 }
 
-fn retain(row: &mut Value, fields: &[&str]) {
-    row.as_object_mut()
-        .unwrap()
-        .retain(|k, _| fields.contains(&k.as_str()));
-}
-
-fn read_validated(bytes: &[u8]) -> Result<Value, String> {
-    let s = json::decode(bytes).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
-    validate(&s)?;
-    Ok(s)
-}
-
-fn read_compact(bytes: &[u8], content: SnapshotContent) -> Option<borrowed::Node<'_>> {
-    let snapshot = borrowed::decode(bytes, content).ok()?;
-    validate_snapshot(&snapshot).ok()?;
-    Some(snapshot)
+fn read_validated(bytes: &[u8], content: SnapshotContent) -> Result<Node<'_>, String> {
+    let mut snapshot = borrowed::decode(bytes, content)
+        .map_err(|error| format!("invalid snapshot JSON: {error}"))?;
+    validate_snapshot(&snapshot)?;
+    snapshot.normalize_procedures();
+    Ok(snapshot)
 }
 
 pub fn validate_for_open(bytes: &[u8]) -> Result<(), String> {
-    if read_compact(bytes, SnapshotContent::Full).is_some() {
-        return Ok(());
-    }
-    read_validated(bytes).map(|_| ())
+    read_validated(bytes, SnapshotContent::Full).map(|_| ())
 }
 
 pub fn read(bytes: &[u8]) -> Result<Value, String> {
-    let mut s = read_validated(bytes)?;
-    retain(
-        &mut s,
-        &[
-            "format",
-            "version",
-            "database",
-            "databaseIdentity",
-            "capturedAt",
-            "schemas",
-            "objects",
-            "columns",
-            "relationships",
-            "definitions",
-            "evidence",
-            "diagnostics",
-        ],
-    );
-    s["version"] = json!(1);
-    retain(&mut s["schemas"], &["include", "exclude"]);
-    retain(&mut s["diagnostics"], &["warnings", "unresolved"]);
-    for d in s["diagnostics"]["unresolved"].as_array_mut().unwrap() {
-        retain(d, Record::Diagnostic.fields());
-        if d["candidateIds"].as_array().is_some_and(Vec::is_empty) {
-            d.as_object_mut().unwrap().remove("candidateIds");
-        }
-    }
-    for &(collection, record) in COLLECTIONS {
-        for r in s[collection].as_array_mut().unwrap() {
-            retain(r, record.fields());
-            for key in ["position", "start", "end"] {
-                if let Some(n) = number(&r[key]) {
-                    if n == 0 && collection == "relationships" && key == "position" {
-                        r.as_object_mut().unwrap().remove(key);
-                    } else {
-                        r[key] = json!(n);
-                    }
-                }
-            }
-            for key in ["detail", "constraintId"] {
-                if r[key] == "" {
-                    r.as_object_mut().unwrap().remove(key);
-                }
-            }
-        }
-    }
-    normalize_procedures(&mut s);
-    Ok(s)
+    Ok(read_validated(bytes, SnapshotContent::Full)?.to_value())
 }
 
-fn procedure_ids(s: &impl JsonValue) -> HashSet<&str> {
+fn procedure_ids<'a>(s: &'a Node<'_>) -> HashSet<&'a str> {
     rows(s, "definitions")
         .iter()
         .filter(|&d| {
@@ -514,32 +449,11 @@ fn procedure_ids(s: &impl JsonValue) -> HashSet<&str> {
         .collect()
 }
 
-fn normalize_procedures(s: &mut Value) {
-    let mut objects = s["objects"].take();
-    let procedures = procedure_ids(s);
-    if !procedures.is_empty() {
-        for o in objects.as_array_mut().unwrap() {
-            if o["kind"] == "function" && procedures.contains(field(o, "id")) {
-                o["kind"] = json!("procedure");
-            }
-        }
-    }
-    s["objects"] = objects;
-}
-
-pub struct Query<'a>(SnapshotData<'a>, &'a std::path::Path);
-
-enum SnapshotData<'a> {
-    Borrowed(borrowed::Node<'a>),
-    Owned(Value),
-}
+pub struct Query<'a>(Node<'a>, &'a std::path::Path);
 
 impl Query<'_> {
     pub fn find(&self, term: &str) -> Result<String, String> {
-        match &self.0 {
-            SnapshotData::Borrowed(snapshot) => query::find(snapshot, term),
-            SnapshotData::Owned(snapshot) => query::find(snapshot, term),
-        }
+        query::find(&self.0, term)
     }
 
     pub fn refs(
@@ -550,26 +464,15 @@ impl Query<'_> {
         depth: usize,
         json_output: bool,
     ) -> Result<String, Vec<u8>> {
-        match &self.0 {
-            SnapshotData::Borrowed(snapshot) => query::refs(
-                snapshot,
-                self.1,
-                selector,
-                column,
-                direction,
-                depth,
-                json_output,
-            ),
-            SnapshotData::Owned(snapshot) => query::refs(
-                snapshot,
-                self.1,
-                selector,
-                column,
-                direction,
-                depth,
-                json_output,
-            ),
-        }
+        query::refs(
+            &self.0,
+            self.1,
+            selector,
+            column,
+            direction,
+            depth,
+            json_output,
+        )
     }
 
     pub fn impact(
@@ -581,81 +484,32 @@ impl Query<'_> {
         json_output: bool,
         options: ImpactOptions<'_>,
     ) -> Result<String, Vec<u8>> {
-        match &self.0 {
-            SnapshotData::Borrowed(s) => impact::impact(
-                s,
-                self.1,
-                (selector, column),
-                direction,
-                depth,
-                json_output,
-                options,
-            ),
-            SnapshotData::Owned(s) => impact::impact(
-                s,
-                self.1,
-                (selector, column),
-                direction,
-                depth,
-                json_output,
-                options,
-            ),
-        }
+        impact::impact(
+            &self.0,
+            self.1,
+            (selector, column),
+            direction,
+            depth,
+            json_output,
+            options,
+        )
     }
 }
 
 pub fn read_query<'a>(bytes: &'a [u8], worker: &'a std::path::Path) -> Result<Query<'a>, String> {
-    if let Some(mut snapshot) = read_compact(bytes, SnapshotContent::Full) {
-        snapshot.normalize_procedures();
-        return Ok(Query(SnapshotData::Borrowed(snapshot), worker));
-    }
-    Ok(Query(SnapshotData::Owned(read(bytes)?), worker))
+    Ok(Query(read_validated(bytes, SnapshotContent::Full)?, worker))
 }
 
-pub struct Structure<'a>(SnapshotData<'a>);
+pub struct Structure<'a>(Node<'a>);
 
 impl Structure<'_> {
     pub fn write(&self, writer: impl Write) -> io::Result<()> {
-        match &self.0 {
-            SnapshotData::Borrowed(snapshot) => wire::write_snapshot(writer, snapshot),
-            SnapshotData::Owned(snapshot) => wire::write_snapshot(writer, snapshot),
-        }
+        wire::write_snapshot(writer, &self.0)
     }
 }
 
 pub fn read_structure(bytes: &[u8]) -> Result<Structure<'_>, String> {
-    if let Some(mut snapshot) = read_compact(bytes, SnapshotContent::Structure) {
-        snapshot.redact();
-        return Ok(Structure(SnapshotData::Borrowed(snapshot)));
-    }
-    let mut s = read_validated(bytes)?;
-    normalize_procedures(&mut s);
-    Ok(Structure(SnapshotData::Owned(structure(s))))
-}
-
-fn structure(mut s: Value) -> Value {
-    retain(
-        &mut s,
-        &[
-            "format",
-            "version",
-            "capturedAt",
-            "database",
-            "schemas",
-            "objects",
-            "columns",
-            "relationships",
-            "definitions",
-            "evidence",
-            "diagnostics",
-        ],
-    );
-    for o in s["objects"].as_array_mut().unwrap() {
-        o.as_object_mut().unwrap().remove("detail");
-    }
-    s["definitions"] = Value::Array(Vec::new());
-    s["evidence"] = Value::Array(Vec::new());
-    s["diagnostics"]["warnings"] = Value::Array(Vec::new());
-    s["diagnostics"]["unresolved"] = Value::Array(Vec::new());
-    s
+    let mut snapshot = read_validated(bytes, SnapshotContent::Structure)?;
+    snapshot.redact();
+    Ok(Structure(snapshot))
 }

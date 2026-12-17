@@ -50,41 +50,57 @@ fn clipping_checks_postgres_type_nodes_and_unicode_escape_literals() {
 }
 
 #[test]
-fn malformed_json_and_lone_unicode_escapes_match_go_reader() {
-    for (bytes, expected) in [
-        (&b"\xff"[..], "invalid snapshot JSON: expected UTF-8"),
-        (
-            b"[]",
-            "invalid snapshot JSON: json: cannot unmarshal array into Go value of type map[string]interface {}",
-        ),
-        (b"{}x", "invalid snapshot JSON: trailing data"),
-        (b"{", "invalid snapshot JSON: unexpected EOF"),
-        (b"", "invalid snapshot JSON: EOF"),
-        (
-            br#"{"x":0.}"#,
-            "invalid snapshot JSON: invalid character '}' after decimal point in numeric literal",
-        ),
-        (
-            br#"{"x":[1,]}"#,
-            "invalid snapshot JSON: invalid character ']' looking for beginning of value",
-        ),
+fn all_readers_reject_invalid_json_extensions() {
+    let base = std::str::from_utf8(COMMERCE).unwrap();
+    for extension in [
+        r#""\ud800""#.to_owned(),
+        r#""\udfff""#.to_owned(),
+        "1e999".to_owned(),
+        format!("{}0{}", "[".repeat(400), "]".repeat(400)),
     ] {
-        assert_eq!(read(bytes).unwrap_err(), expected);
+        let input = format!(r#"{{"extension":{extension},{}"#, &base[1..]);
+        let bytes = input.as_bytes();
+        let error = read(bytes).unwrap_err();
+        assert!(error.starts_with("invalid snapshot JSON:"));
+        assert_eq!(validate_for_open(bytes).unwrap_err(), error);
+        assert_eq!(read_query(bytes).err().unwrap(), error);
+        assert_eq!(read_structure(bytes).err().unwrap(), error);
+        assert_eq!(
+            diff(COMMERCE, bytes, false, false, false).unwrap_err(),
+            "invalid after snapshot"
+        );
+    }
+}
+
+#[test]
+fn malformed_json_is_rejected_and_valid_unicode_extensions_are_ignored() {
+    for bytes in [
+        b"\xff".as_slice(),
+        b"{}x",
+        b"{",
+        b"",
+        br#"{"x":0.}"#,
+        br#"{"x":[1,]}"#,
+    ] {
+        assert!(
+            read(bytes)
+                .unwrap_err()
+                .starts_with("invalid snapshot JSON:")
+        );
     }
     let base = std::str::from_utf8(COMMERCE).unwrap();
-    let escaped = base.replace("\"commerce\"", r#""a\ud800b\udfff💡""#);
-    assert_eq!(read(escaped.as_bytes()).unwrap()["database"], "a�b�💡");
-    let deep = format!(
-        r#"{{"ignored":{}0{},{}"#,
-        "[".repeat(400),
-        "]".repeat(400),
-        &base[1..]
+    let input = base.replace(
+        r#""commerce""#,
+        r#""\ud83d\udca1東京","ignored":{"ok":[true,42]}"#,
     );
-    assert_eq!(read(deep.as_bytes()).unwrap(), read(COMMERCE).unwrap());
+    let mut expected = read(COMMERCE).unwrap();
+    expected["database"] = json!("💡東京");
+    assert_eq!(read(input.as_bytes()).unwrap(), expected);
 }
 
 #[test]
 fn open_validation_matches_the_owned_reader() {
+    assert!(validate_for_open(br#"{"graph":{}}"#).is_err());
     let escaped = std::str::from_utf8(COMMERCE)
         .unwrap()
         .replace("\"commerce\"", r#""a\ud800b""#);
@@ -110,10 +126,7 @@ fn open_validation_matches_the_owned_reader() {
     );
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     assert!(borrowed::decode(&bytes, SnapshotContent::Full).is_err());
-    assert_eq!(
-        validate_for_open(&bytes),
-        Err("invalid snapshot: relationships: item 0: expected an object".into())
-    );
+    assert!(validate_for_open(&bytes).is_err());
 }
 
 #[test]
@@ -624,8 +637,12 @@ fn empty_impact_reports_snapshot_diagnostics_without_sql() {
         assert!(!output.contains("private"));
     }
 
-    let bytes = serde_json::to_vec(&structure(snapshot)).unwrap();
-    let json = read_query(&bytes)
+    let mut redacted = Vec::new();
+    read_structure(&bytes)
+        .unwrap()
+        .write(&mut redacted)
+        .unwrap();
+    let json = read_query(&redacted)
         .unwrap()
         .impact(selector, true, "incoming", None, true, Default::default())
         .unwrap();
@@ -656,54 +673,46 @@ fn compact_queries_match_owned_queries_with_full_reference_evidence() {
             r#""id":"reads","position":-0.0,"constraintId":"""#,
         );
     let bytes = input.as_bytes();
-    let owned = read(bytes).unwrap();
-    let compact = read_query(bytes).unwrap();
-    assert!(matches!(compact.0, SnapshotData::Borrowed(_)));
+    let expected = read(bytes).unwrap();
+    let query = read_query(bytes).unwrap();
     assert_eq!(
-        compact.find("Invoice_Total").unwrap(),
+        query.find("Invoice_Total").unwrap(),
         "procedure\tbilling.invoice_total()\n"
     );
-    let fallback_input = input.replace(r#"\ud83d\udca1"#, r#"\ud800"#);
-    let fallback_bytes = fallback_input.as_bytes();
-    let fallback = read_query(fallback_bytes).unwrap();
-    assert!(matches!(fallback.0, SnapshotData::Owned(_)));
-    let fallback_owned = read(fallback_bytes).unwrap();
-    for (query, expected) in [(compact, owned), (fallback, fallback_owned)] {
-        for (selector, column, direction) in [
-            ("billing.invoice_total()", false, "outgoing"),
-            (
-                r#"billing."Invoices".U&"!0061mount" UESCAPE '!'"#,
-                true,
-                "incoming",
-            ),
-            ("billing.\"Invoices\".id", true, "incoming"),
-            (r#"@"\xff""#, false, "incoming"),
-        ] {
-            for json_output in [false, true] {
-                assert_eq!(
-                    query.refs(selector, column, direction, 2, json_output),
-                    refs(&expected, selector, column, direction, 2, json_output),
-                );
-                assert_eq!(
-                    query.impact(
-                        selector,
-                        column,
-                        direction,
-                        None,
-                        json_output,
-                        Default::default()
-                    ),
-                    impact::impact(
-                        &expected,
-                        std::path::Path::new(""),
-                        (selector, column),
-                        direction,
-                        None,
-                        json_output,
-                        Default::default()
-                    ),
-                );
-            }
+    for (selector, column, direction) in [
+        ("billing.invoice_total()", false, "outgoing"),
+        (
+            r#"billing."Invoices".U&"!0061mount" UESCAPE '!'"#,
+            true,
+            "incoming",
+        ),
+        ("billing.\"Invoices\".id", true, "incoming"),
+        (r#"@"\xff""#, false, "incoming"),
+    ] {
+        for json_output in [false, true] {
+            assert_eq!(
+                query.refs(selector, column, direction, 2, json_output),
+                refs(&expected, selector, column, direction, 2, json_output),
+            );
+            assert_eq!(
+                query.impact(
+                    selector,
+                    column,
+                    direction,
+                    None,
+                    json_output,
+                    Default::default()
+                ),
+                impact::impact(
+                    &expected,
+                    std::path::Path::new(""),
+                    (selector, column),
+                    direction,
+                    None,
+                    json_output,
+                    Default::default()
+                ),
+            );
         }
     }
 
@@ -718,19 +727,14 @@ fn redact_and_validate_graph() {
     s["databaseIdentity"] = json!("f".repeat(64));
     s["objects"][0]["detail"] = json!("private");
     s["definitions"][0]["sql"] = json!("CrEaTe Or RePlAcE PrOcEdUrE billing.invoice_total()");
-    normalize_procedures(&mut s);
-    let redacted = structure(s.clone());
+    let input = serde_json::to_vec(&s).unwrap();
+    let mut out = Vec::new();
+    read_structure(&input).unwrap().write(&mut out).unwrap();
+    let redacted = read(&out).unwrap();
     assert!(redacted.get("databaseIdentity").is_none());
     assert!(redacted["objects"][0].get("detail").is_none());
     assert_eq!(redacted["definitions"], json!([]));
     assert_eq!(redacted["objects"][1]["kind"], "procedure");
-    assert!(read(&serde_json::to_vec(&redacted).unwrap()).is_ok());
-    let mut out = Vec::new();
-    s["objects"][1]["kind"] = json!("function");
-    let input = serde_json::to_vec(&s).unwrap();
-    let export = read_structure(&input).unwrap();
-    assert!(matches!(export.0, SnapshotData::Borrowed(_)));
-    export.write(&mut out).unwrap();
     assert_eq!(
         out,
         [crate::wire::marshal_snapshot(&redacted), b"\n".to_vec()].concat()
@@ -773,76 +777,31 @@ fn structure_reader_discards_redacted_strings_after_checking_them() {
     let evidence = &rows(&snapshot, "evidence")[0];
     assert!(object.get("detail").is_none());
     assert_eq!(evidence["snippet"].as_str(), Some(""));
-    assert!(matches!(
-        read_structure(input.as_bytes()).unwrap().0,
-        SnapshotData::Borrowed(_)
-    ));
+    assert!(read_structure(input.as_bytes()).is_ok());
 
     let input = base.replace(original, r#""snippet":42,"snippet":"valid""#);
     assert!(borrowed::decode(input.as_bytes(), SnapshotContent::Structure).is_err());
-    assert!(matches!(
-        read_structure(input.as_bytes()).unwrap().0,
-        SnapshotData::Owned(_)
-    ));
+    assert!(read_structure(input.as_bytes()).is_err());
 }
 
 #[test]
-fn structure_export_preserves_reader_and_wire_compatibility() {
+fn structure_export_checks_discarded_fields_and_extensions() {
     let base = std::str::from_utf8(COMMERCE).unwrap();
-    let non_object_row = base.replace(r#""columns": ["#, r#""columns": [null,"#);
     let mut invalid_utf8 = base.as_bytes().to_vec();
     invalid_utf8.splice(1..1, b"\"ignored\":\"\xff\",".iter().copied());
-    let deep = format!(
-        r#"{{"ignored":{}0{},{}"#,
-        "[".repeat(400),
-        "]".repeat(400),
-        &base[1..]
-    );
+    assert!(read_structure(&invalid_utf8).is_err());
     for input in [
-        base.as_bytes(),
-        base.replace("\"version\": 1", "\"version\": 1.00000000000000009")
-            .as_bytes(),
-        base.replace("\"version\": 1", "\"version\": 9007199254740992")
-            .as_bytes(),
-        base.replace("\"commerce\"", r#""a\ud800b\udfff💡<>&""#)
-            .as_bytes(),
-        format!(r#"{{"data\u0062ase":"overwritten",{}"#, &base[1..]).as_bytes(),
-        format!(
-            r#"{{"objects":false,"\u0067raph":{{}},"ignored":1e999,{}}}"#,
-            &base[1..base.trim_end().len() - 1]
-        )
-        .as_bytes(),
-        deep.as_bytes(),
-        non_object_row.as_bytes(),
-        base.replace(r#""id": "t""#, r#""detail":"old","id":"t","detail":42"#)
-            .as_bytes(),
-        base.replace(r#""id": "t""#, r#""detail":42,"id":"t","detail":"new""#)
-            .as_bytes(),
-        base.replace(r#""snippet": "sum(amount)""#, r#""snippet":"\ud800""#)
-            .as_bytes(),
-        base.replace(r#""snippet": "sum(amount)""#, r#""snippet":"\x00""#)
-            .as_bytes(),
+        base.replace(r#""columns": ["#, r#""columns": [null,"#),
+        base.replace(r#""id": "t""#, r#""detail":"old","id":"t","detail":42"#),
+        base.replace(r#""snippet": "sum(amount)""#, r#""snippet":"\ud800""#),
+        base.replace(r#""snippet": "sum(amount)""#, r#""snippet":"\x00""#),
         base.replace(
             r#""snippet": "sum(amount)""#,
             r#""snippet":"old","snippet":[]"#,
-        )
-        .as_bytes(),
-        &invalid_utf8,
-        b"{}x",
-        br#"{"graph":{}}"#,
+        ),
     ] {
-        let expected = read_validated(input).map(|mut snapshot| {
-            normalize_procedures(&mut snapshot);
-            let mut out = Vec::new();
-            crate::wire::write_snapshot(&mut out, &structure(snapshot)).unwrap();
-            out
-        });
-        let actual = read_structure(input).map(|snapshot| {
-            let mut out = Vec::new();
-            snapshot.write(&mut out).unwrap();
-            out
-        });
-        assert_eq!(actual, expected);
+        assert!(read_structure(input.as_bytes()).is_err());
+        assert!(read(input.as_bytes()).is_err());
     }
 }
 
@@ -867,9 +826,7 @@ fn structure_export_preserves_rows_across_shared_chunks() {
         r#""name":"overwritten","ignored":{"extension":true},"name":"column2230""#,
     );
     let exported = read_structure(input.as_bytes()).unwrap();
-    let SnapshotData::Borrowed(node) = &exported.0 else {
-        panic!("expected a borrowed export");
-    };
+    let node = &exported.0;
     let objects = node["objects"].as_array().unwrap();
     assert!(matches!(
         (&objects[0], &objects[1]),
@@ -879,6 +836,8 @@ fn structure_export_preserves_rows_across_shared_chunks() {
     let mut actual = Vec::new();
     exported.write(&mut actual).unwrap();
     let mut expected = Vec::new();
-    crate::wire::write_snapshot(&mut expected, &structure(snapshot)).unwrap();
+    snapshot["definitions"] = json!([]);
+    snapshot["evidence"] = json!([]);
+    crate::wire::write_snapshot(&mut expected, &snapshot).unwrap();
     assert_eq!(actual, expected);
 }

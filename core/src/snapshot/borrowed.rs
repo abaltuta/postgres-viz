@@ -22,6 +22,24 @@ fn field_index(record: Record, key: &str) -> Option<usize> {
 }
 
 impl<'a> Node<'a> {
+    pub(super) fn to_value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Number(_) => Value::from(super::number(self).unwrap()),
+            Self::String(text) => Value::String(text.to_string()),
+            Self::Array(items) => Value::Array(items.iter().map(Self::to_value).collect()),
+            Self::Object(record, _) | Self::SharedObject(record, ..) => Value::Object(
+                record
+                    .fields_with_values(self)
+                    .filter_map(|(key, value)| {
+                        let value = value?;
+                        (!record.omit(key, value)).then(|| (key.to_owned(), value.to_value()))
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
     fn slot(&mut self, key: &str) -> &mut Option<Self> {
         let Self::Object(record, fields) = self else {
             unreachable!()
@@ -52,7 +70,6 @@ impl<'a> Node<'a> {
     }
 
     pub(super) fn redact(&mut self) {
-        self.normalize_procedures();
         *self.slot("databaseIdentity") = None;
         for field in ["definitions", "evidence"] {
             *self.slot(field) = Some(Self::Array(Vec::new()));

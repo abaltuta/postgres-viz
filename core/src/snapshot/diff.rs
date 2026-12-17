@@ -1,4 +1,6 @@
-use super::{field, number, read, rows, selectors::quote};
+use super::{
+    JsonValue, Node, SnapshotContent, field, number, read_validated, rows, selectors::quote,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -12,7 +14,7 @@ struct ObjectName<'a> {
 }
 
 impl<'a> ObjectName<'a> {
-    fn new(row: &'a Value) -> Self {
+    fn new(row: &'a Node<'_>) -> Self {
         Self {
             schema: field(row, "schema"),
             kind: field(row, "kind"),
@@ -134,7 +136,7 @@ struct Coverage {
 }
 
 impl Coverage {
-    fn new(snapshot: &Value, definitions: usize) -> Self {
+    fn new(snapshot: &Node<'_>, definitions: usize) -> Self {
         let warnings = rows(&snapshot["diagnostics"], "warnings").len();
         let unresolved = rows(&snapshot["diagnostics"], "unresolved").len();
         // Version 1 has no marker to distinguish an empty capture from an export
@@ -175,7 +177,7 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn new(snapshot: &'a Value, side: &str) -> Result<Self, String> {
+    fn new(snapshot: &'a Node<'_>, side: &str) -> Result<Self, String> {
         let objects = rows(snapshot, "objects");
         let names: HashMap<_, _> = objects
             .iter()
@@ -223,7 +225,7 @@ impl<'a> Graph<'a> {
 
         let mut relationships = Vec::new();
         for row in rows(snapshot, "relationships") {
-            let constraint = match row["constraintId"].as_str() {
+            let constraint = match row["constraintId"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => Some(*objects_by_id.get(id).ok_or_else(|| {
                     format!("{side} snapshot has an unknown relationship constraint")
                 })?),
@@ -235,7 +237,7 @@ impl<'a> Graph<'a> {
                 kind: field(row, "kind"),
                 provenance: field(row, "provenance"),
                 constraint,
-                position: number(&row["position"]),
+                position: number(&row["position"]).filter(|&n| n != 0),
             });
         }
 
@@ -261,7 +263,7 @@ impl<'a> Graph<'a> {
     }
 }
 
-fn schema_filter<'a>(snapshot: &'a Value, key: &str) -> Option<BTreeSet<&'a str>> {
+fn schema_filter<'a>(snapshot: &'a Node<'_>, key: &str) -> Option<BTreeSet<&'a str>> {
     snapshot["schemas"][key]
         .as_array()
         .map(|values| values.iter().map(|v| v.as_str().unwrap()).collect())
@@ -295,9 +297,10 @@ pub fn diff(
     json_output: bool,
 ) -> Result<(String, bool), String> {
     let definitions = definitions || require_definitions;
-    let load = |bytes, side| read(bytes).map_err(|_| format!("invalid {side} snapshot"));
-    let before = load(before, "before")?;
-    let after = load(after, "after")?;
+    let before =
+        read_validated(before, SnapshotContent::Full).map_err(|_| "invalid before snapshot")?;
+    let after =
+        read_validated(after, SnapshotContent::Full).map_err(|_| "invalid after snapshot")?;
     if ["include", "exclude"]
         .iter()
         .any(|key| schema_filter(&before, key) != schema_filter(&after, key))
@@ -549,6 +552,17 @@ mod tests {
         assert!(changed);
         assert_eq!(report["changes"][0]["owner"]["name"], "p");
         assert!(!report.to_string().contains("PRIMARY KEY"));
+    }
+
+    #[test]
+    fn compares_normalized_procedures_and_optional_relationship_fields() {
+        let mut before = snapshot();
+        before["definitions"] = json!([{"ownerId":"f1","sql":"CREATE PROCEDURE f(int)"}]);
+        let mut after = before.clone();
+        after["objects"][4]["kind"] = json!("procedure");
+        after["relationships"][0]["position"] = json!(0);
+        after["relationships"][0]["constraintId"] = json!("");
+        assert!(!compare(&before, &after, true).1);
     }
 
     #[test]

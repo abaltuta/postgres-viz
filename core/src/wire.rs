@@ -115,7 +115,7 @@ impl Record {
         })
     }
 
-    fn omit(self, key: &str, v: &impl JsonValue) -> bool {
+    pub(crate) fn omit(self, key: &str, v: &impl JsonValue) -> bool {
         match key {
             "databaseIdentity" | "parentId" | "detail" | "constraintId" | "definition" => {
                 v.as_str().is_none_or(str::is_empty)
