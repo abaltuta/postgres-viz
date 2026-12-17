@@ -395,7 +395,7 @@ UNION ALL SELECT 'rowtype_relation',jsonb_build_object('name',t.typname,'schema'
     AND t.typname IN (SELECT relname FROM rels)
 UNION ALL SELECT category,data FROM analysis_inventory
 UNION ALL SELECT 'view_inventory_deferred','true'::jsonb
-  WHERE NOT (SELECT needed FROM analysis_metadata) AND /*NATIVE_DEFERRED_METADATA*/EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))
+  WHERE NOT (SELECT needed FROM analysis_metadata) AND EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))
 UNION ALL SELECT 'visible_relation', jsonb_build_object('id','r'||oid,'name',relname) FROM rels WHERE pg_table_is_visible(oid)
 UNION ALL SELECT DISTINCT 'set_returning_operator',to_jsonb(o.oprname)
   FROM pg_operator o JOIN pg_proc p ON p.oid=o.oprcode WHERE p.proretset

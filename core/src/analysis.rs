@@ -13,16 +13,8 @@ mod routines;
 
 pub(crate) enum ViewAnalysis {
     Pending,
-    Projected(projection::Records, Option<SimpleRoutines>),
+    Projected(projection::Records),
     NeedsResolver,
-}
-
-pub(crate) struct SimpleRoutines(Changes);
-
-impl ViewAnalysis {
-    pub(crate) fn needs_inventory(&self) -> bool {
-        matches!(self, Self::Projected(_, None) | Self::NeedsResolver)
-    }
 }
 
 #[derive(Default)]
@@ -35,33 +27,23 @@ struct Changes {
 }
 
 pub(crate) fn prepare(capture: &Capture) -> ViewAnalysis {
-    let Some(records) = projection::analyze(capture) else {
-        return ViewAnalysis::NeedsResolver;
-    };
-    ViewAnalysis::Projected(
-        records,
-        routines::analyze_simple(capture).map(SimpleRoutines),
-    )
+    match projection::analyze(capture) {
+        Some(records) => ViewAnalysis::Projected(records),
+        None => ViewAnalysis::NeedsResolver,
+    }
 }
 
-fn native(capture: &Capture, mut views: ViewAnalysis, worker: &std::path::Path) -> Option<Changes> {
+fn native(capture: &Capture, views: ViewAnalysis, worker: &std::path::Path) -> Option<Changes> {
     let mut parser = parser::Parser::with_worker(capture.version, worker);
     let catalog = query::Catalog::new(capture);
     let mut definitions = Changes::default();
     predicates::analyze(&catalog, &mut parser, &mut definitions)?;
-    let prepared = match &mut views {
-        ViewAnalysis::Projected(_, routines) => routines.take(),
-        _ => None,
-    };
-    let mut changes = match prepared {
-        Some(SimpleRoutines(changes)) => changes,
-        None => routines::analyze(&catalog, &mut parser)?,
-    };
+    let mut changes = routines::analyze(&catalog, &mut parser)?;
     definitions.edges.append(&mut changes.edges);
     changes.edges = definitions.edges;
     let projected = match views {
         ViewAnalysis::Pending => projection::analyze(capture),
-        ViewAnalysis::Projected(records, _) => Some(records),
+        ViewAnalysis::Projected(records) => Some(records),
         ViewAnalysis::NeedsResolver => None,
     };
     if let Some((view_edges, view_proofs)) = projected {

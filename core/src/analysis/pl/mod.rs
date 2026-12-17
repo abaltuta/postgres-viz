@@ -157,6 +157,7 @@ fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
 
 #[derive(Default)]
 pub(super) struct Batch<'c> {
+    row_types: OnceCell<declarations::RowTypes<'c>>,
     indexes: Option<Indexes<'c>>,
     added: HashSet<String>,
     indexed_edges: usize,
@@ -222,6 +223,7 @@ impl<'c> Indexes<'c> {
 
 struct State<'a, 'c> {
     capture: &'a Capture,
+    row_types: &'a declarations::RowTypes<'c>,
     catalog: &'a super::query::Catalog<'c>,
     routine: &'a Value,
     changes: &'a mut Changes,
@@ -787,7 +789,8 @@ impl State<'_, '_> {
                     self.walk(parser, &value["cursor_explicit_expr"], false)?;
                     self.variables = vars;
                 }
-                declarations::row_relation(self.capture, self.routine, &d)
+                self.row_types
+                    .resolve(self.routine, &d)
                     .into_iter()
                     .collect()
             };
@@ -840,7 +843,10 @@ pub(super) fn analyze<'c>(
             _ => return None,
         },
     };
-    let tree = match declarations::parse(capture, r, parser, &decls)? {
+    let row_types = batch
+        .row_types
+        .get_or_init(|| declarations::RowTypes::new(capture));
+    let tree = match declarations::parse(capture, row_types, r, parser, &decls)? {
         Ok(tree) => tree,
         Err(()) => return super::fallback::analyze(capture, parser, r, changes),
     };
@@ -860,6 +866,7 @@ pub(super) fn analyze<'c>(
     }
     let mut s = State {
         capture,
+        row_types,
         catalog,
         routine: r,
         changes,

@@ -1,5 +1,6 @@
 //! cargo test --release --locked -p postgres-viz-core declaration_workloads -- --ignored --nocapture
 //! DECLARATION_COUNT controls declarations per block. DECLARATION_BLOCKS repeats the block.
+//! PL_TABLES adds catalog tables and PL_ROUTINES sets the number of procedures.
 //! DECLARATION_OUTPUT saves complete analysis results.
 use super::*;
 use std::{fmt::Write, hint::black_box, time::Instant};
@@ -9,6 +10,8 @@ use std::{fmt::Write, hint::black_box, time::Instant};
 fn declaration_workloads() {
     let count = std::env::var("DECLARATION_COUNT").map_or(1200, |s| s.parse().unwrap());
     let blocks = std::env::var("DECLARATION_BLOCKS").map_or(1, |s| s.parse().unwrap());
+    let tables = std::env::var("PL_TABLES").map_or(0, |s| s.parse::<usize>().unwrap());
+    let routines = std::env::var("PL_ROUTINES").map_or(1, |s| s.parse::<usize>().unwrap());
     for (case, statement) in [
         ("read", "PERFORM actor FROM s.events"),
         ("filter", "PERFORM actor FROM s.events WHERE actor = v1"),
@@ -53,14 +56,38 @@ fn declaration_workloads() {
         if blocks > 1 {
             body = format!("BEGIN\n{}END;", (body + "\n").repeat(blocks));
         }
-        let cap = tests::fixture("plpgsql", &body);
+        let mut cap = tests::fixture("plpgsql", &body);
+        for i in 1..routines {
+            let mut routine = cap.metadata[0].1.clone();
+            routine["id"] = format!("proc{i}").into();
+            routine["definition"] = routine["definition"]
+                .as_str()
+                .unwrap()
+                .replacen("log_event", &format!("log_event_{i}"), 1)
+                .into();
+            cap.metadata.push(("routine".into(), routine));
+        }
+        for i in 0..tables {
+            let id = format!("table{i}");
+            let name = format!("ledger_{i}");
+            cap.snapshot["objects"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":id,"schema":"s","name":name,"kind":"table"}));
+            cap.metadata.push((
+                "rowtype_relation".into(),
+                json!({"name":name,"schema":"s","relation":id}),
+            ));
+            cap.metadata
+                .push(("visible_relation".into(), json!({"name":name,"id":id})));
+        }
         let start = Instant::now();
         let changes = analyze(&query::Catalog::new(black_box(&cap)), &mut Parser::new())
             .unwrap_or_else(|| panic!("{case}"));
         let elapsed = start.elapsed();
         assert_eq!(changes.fallbacks, 0, "{case}");
         assert!(!changes.edges.is_empty(), "{case}");
-        assert!(!changes.proofs.is_empty(), "{case}");
+        assert!(changes.proofs.len() >= routines, "{case}");
         println!("bench {case} {}", elapsed.as_nanos());
         if let Some(dir) = std::env::var_os("DECLARATION_OUTPUT") {
             let mut removed: Vec<_> = changes.removed.into_iter().collect();

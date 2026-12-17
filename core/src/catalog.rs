@@ -145,23 +145,15 @@ fn catalog_query(version: i32, inventory_only: bool) -> String {
         if inventory_only {
             "true"
         } else {
-            // Subsets admitted by the fast view and routine analyzers can skip
-            // the inventory. Keep DISTINCT ON views, small view-only sets, and
-            // set-returning routines with string bodies on a single catalog query.
+            // Small view sets stay on a single query even if projection needs the resolver.
             "EXISTS (SELECT FROM trg WHERE tgqual IS NOT NULL)
              OR EXISTS (SELECT FROM policies)
              OR EXISTS (SELECT FROM idx WHERE pg_catalog.strpos(sql, '.*') > 0)
              OR EXISTS (SELECT FROM cons WHERE contype='x')
              OR EXISTS (SELECT FROM view_sql WHERE ltrim(sql) LIKE 'SELECT DISTINCT ON %')
-             OR EXISTS (SELECT FROM procs WHERE lanname IN ('sql','plpgsql') AND proretset AND NOT has_body)
-             OR (NOT EXISTS (SELECT FROM procs WHERE lanname IN ('sql','plpgsql'))
-                 AND (SELECT count(*) FROM (SELECT 1 FROM rels WHERE relkind IN ('v','m') LIMIT 8) views) BETWEEN 1 AND 7)"
+             OR EXISTS (SELECT FROM procs WHERE lanname IN ('sql','plpgsql'))
+             OR (SELECT count(*) FROM (SELECT 1 FROM rels WHERE relkind IN ('v','m') LIMIT 8) views) BETWEEN 1 AND 7"
         },
-    )
-    .replace(
-        "/*NATIVE_DEFERRED_METADATA*/EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))",
-        "(EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))
-          OR EXISTS (SELECT FROM procs WHERE lanname IN ('sql','plpgsql')))",
     )
     .replace(
         "/*SQL_BODY*/",
@@ -264,7 +256,7 @@ fn capture(
     let mut capture = rows.finish(database, timestamp, identity, &include, &exclude, version);
     let views = if inventory_deferred {
         let prepared = analysis::prepare(&capture);
-        if prepared.needs_inventory() {
+        if matches!(prepared, ViewAnalysis::NeedsResolver) {
             // The full resolver needs the inventory from the same snapshot.
             capture.deferred =
                 read_catalog(&mut tx, &catalog_query(version, true), params)?.deferred;
@@ -694,11 +686,11 @@ mod tests {
         assert!(capture.has_inventory("scalar_builtin_function"));
 
         let (capture, views) = capture_temp_views(8, "SELECT 1 AS n");
-        assert!(matches!(views, ViewAnalysis::Projected(_, _)));
+        assert!(matches!(views, ViewAnalysis::Projected(_)));
         assert!(!capture.has_inventory("scalar_builtin_function"));
 
         let (capture, views) = capture_temp_views(8, "SELECT DISTINCT 1 AS n");
-        assert!(matches!(views, ViewAnalysis::Projected(_, _)));
+        assert!(matches!(views, ViewAnalysis::Projected(_)));
         assert!(!capture.has_inventory("scalar_builtin_function"));
         assert!(!capture.has_inventory("rowtype_relation"));
 
@@ -746,18 +738,19 @@ mod tests {
 
     #[test]
     #[ignore = "requires a disposable PostgreSQL database"]
-    fn routines_load_cold_inventory_only_when_resolution_is_needed() {
+    fn routines_load_inventory_in_the_initial_query() {
         let url = std::env::var("DATABASE_URL").unwrap();
         let settings = connection::settings(&url, |name| std::env::var_os(name)).unwrap();
-        for (return_type, body, needs_inventory, eager) in [
-            ("int", "SELECT $1", false, false),
-            ("int", "SELECT abs($1)", true, false),
-            ("SETOF int", "SELECT $1", true, true),
+        for (language, return_type, body) in [
+            ("sql", "int", "SELECT $1"),
+            ("sql", "int", "SELECT abs($1)"),
+            ("sql", "SETOF int", "SELECT $1"),
+            ("plpgsql", "int", "BEGIN RETURN $1; END"),
         ] {
             let mut db = connection::connect(&settings).unwrap();
             db.batch_execute(&format!(
-                "CREATE TEMP VIEW inventory_test AS SELECT 1 AS n;
-                 CREATE FUNCTION pg_temp.inventory_test(int) RETURNS {return_type} LANGUAGE sql AS '{body}'"
+                "CREATE TEMP TABLE inventory_test (n int);
+                 CREATE FUNCTION pg_temp.inventory_test(int) RETURNS {return_type} LANGUAGE {language} AS '{body}'"
             ))
             .unwrap();
             let row = db
@@ -768,12 +761,9 @@ mod tests {
                 .unwrap();
             let schema: String = row.get(0);
             let (capture, analysis) = capture(db, &[schema], &[], true).unwrap();
-            assert_eq!(matches!(analysis, ViewAnalysis::Pending), eager);
+            assert!(matches!(analysis, ViewAnalysis::Pending));
             assert!(capture.has_inventory("routine"));
-            assert_eq!(
-                capture.has_inventory("scalar_builtin_function"),
-                needs_inventory
-            );
+            assert!(capture.has_inventory("scalar_builtin_function"));
         }
     }
 

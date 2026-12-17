@@ -232,29 +232,6 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
     let capture = catalog.capture;
     let mut pl_batch = pl::Batch::default();
     let mut sql_edges = query::AddedEdges::default();
-    analyze_with(capture, |r, changes, seen| {
-        if r["hasSQLBody"] == true {
-            query::standard(catalog, parser, r, changes, &mut sql_edges)?;
-        } else if r["language"] == "plpgsql" {
-            pl::analyze(catalog, parser, r, changes, &mut pl_batch, seen)?;
-        } else if query::routine(catalog, parser, r, changes, &mut sql_edges).is_none() {
-            if !parser.sql_rejected(r["body"].as_str()?)? {
-                return None;
-            }
-            fallback::analyze(capture, parser, r, changes)?;
-        }
-        Some(())
-    })
-}
-
-pub(super) fn analyze_simple(capture: &Capture) -> Option<Changes> {
-    analyze_with(capture, |_, _, _| None)
-}
-
-fn analyze_with(
-    capture: &Capture,
-    mut complex: impl FnMut(&Value, &mut Changes, &HashSet<String>) -> Option<()>,
-) -> Option<Changes> {
     let mut routines: Vec<_> = capture
         .metadata
         .iter()
@@ -267,7 +244,7 @@ fn analyze_with(
         return Some(Changes::default());
     }
     routines.sort_by_key(|r| r["id"].as_str());
-    let catalog = Catalog::new(&capture.snapshot)?;
+    let simple_catalog = Catalog::new(&capture.snapshot)?;
     let mut changes = Changes::default();
     let mut seen: HashSet<String> = capture.snapshot["relationships"]
         .as_array()?
@@ -276,13 +253,22 @@ fn analyze_with(
         .collect();
     for r in routines {
         if r["hasSQLBody"] == true {
-            if catalog.standard_dependencies.contains(r["id"].as_str()?)
+            if simple_catalog
+                .standard_dependencies
+                .contains(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
-                complex(r, &mut changes, &seen)?;
+                query::standard(catalog, parser, r, &mut changes, &mut sql_edges)?;
             }
-        } else if simple(r, &catalog, &mut changes, &mut seen).is_none() {
-            complex(r, &mut changes, &seen)?;
+        } else if simple(r, &simple_catalog, &mut changes, &mut seen).is_some() {
+            continue;
+        } else if r["language"] == "plpgsql" {
+            pl::analyze(catalog, parser, r, &mut changes, &mut pl_batch, &seen)?;
+        } else if query::routine(catalog, parser, r, &mut changes, &mut sql_edges).is_none() {
+            if !parser.sql_rejected(r["body"].as_str()?)? {
+                return None;
+            }
+            fallback::analyze(capture, parser, r, &mut changes)?;
         }
     }
     Some(changes)
@@ -310,6 +296,10 @@ fn simple(
     let slots = r["inputCount"].as_u64()?;
     let pl = r["language"] == "plpgsql";
     let body = r["body"].as_str()?;
+    // The simple PL grammar requires BEGIN as its first token.
+    if pl && !body.trim_start().get(..5)?.eq_ignore_ascii_case("begin") {
+        return None;
+    }
     let toks = tokens(body)?;
     let stmt = statement(&toks, pl)?;
     if let [op, value] = stmt
@@ -558,24 +548,21 @@ mod tests {
             .push(json!({"id":"c3","objectId":"r1","name":"名𐐀"}));
         let def = cap.metadata[0].1["definition"].as_str().unwrap().to_owned();
         let units: Vec<_> = def.encode_utf16().collect();
-        let changes = analyze_simple(&cap).unwrap();
-        assert_eq!(changes.proofs.len(), 3);
+        let (_, proofs) = analyze(&cap).unwrap();
+        assert_eq!(proofs.len(), 3);
+        assert_eq!(proofs[0]["snippet"], "INSERT INTO s.events( \"when\",");
         assert_eq!(
-            changes.proofs[0]["snippet"],
-            "INSERT INTO s.events( \"when\","
-        );
-        assert_eq!(
-            changes.proofs[1]["snippet"],
+            proofs[1]["snippet"],
             "\"名𐐀\", actor) VALUES (CURRENT_TIMESTAMP, $1, $1)"
         );
-        assert_eq!(changes.proofs[1]["snippet"], changes.proofs[2]["snippet"]);
-        for (proof, expected) in changes.proofs.iter().zip(["\"when\"", "\"名𐐀\"", "actor"]) {
+        assert_eq!(proofs[1]["snippet"], proofs[2]["snippet"]);
+        for (proof, expected) in proofs.iter().zip(["\"when\"", "\"名𐐀\"", "actor"]) {
             let start = proof["start"].as_u64().unwrap() as usize;
             let end = proof["end"].as_u64().unwrap() as usize;
             assert_eq!(String::from_utf16(&units[start..end]).unwrap(), expected);
         }
         cap.metadata[0].1["definition"] = format!("{def} {def}").into();
-        for proof in analyze_simple(&cap).unwrap().proofs {
+        for proof in analyze(&cap).unwrap().1 {
             assert!(proof.get("start").is_none() && proof.get("end").is_none());
         }
     }

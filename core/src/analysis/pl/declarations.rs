@@ -1,4 +1,6 @@
 use super::{Capture, Parser, Value, array, text};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::ops::Range;
 
 pub(super) struct Declaration {
@@ -119,55 +121,139 @@ pub(super) fn scan(body: &str, spans: &[[usize; 2]]) -> Option<Vec<Declaration>>
     Some(out)
 }
 
-pub(super) fn row_relation(c: &Capture, r: &Value, d: &Declaration) -> Option<String> {
-    let name = d.typ.last()?;
-    let mut rows: Vec<_> = c
-        .metadata
-        .iter()
-        .filter(|(k, v)| {
-            k == "rowtype_relation"
-                && v["name"] == *name
-                && (d.typ.len() == 1 || v["schema"] == d.typ[0])
-        })
-        .map(|(_, v)| v)
-        .collect();
-    if d.percent
-        && d.typ.len() == 1
-        && c.metadata
-            .iter()
-            .any(|(k, v)| matches!(k.as_str(), "hidden_relation" | "catalog_relation") && v == name)
-    {
-        return None;
-    }
-    if d.typ.len() == 1 && r["searchPath"].is_array() {
-        let mut path = vec!["pg_catalog"];
-        if array(&r["searchPath"]).iter().any(|v| v == "pg_catalog") {
-            path.clear();
-        }
-        path.extend(array(&r["searchPath"]).iter().filter_map(Value::as_str));
-        for schema in path {
-            if matches!(schema, "$user" | "pg_temp") {
-                return None;
-            }
-            if let Some(v) = rows.iter().find(|row| row["schema"] == schema) {
-                return v["relation"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned);
-            }
-        }
-        return None;
-    }
-    if rows.len() != 1 {
-        return None;
-    }
-    let row = rows.pop()?;
-    let rel = text(row, "relation");
-    (!rel.is_empty()).then(|| rel.to_owned())
+pub(super) struct RowTypes<'c> {
+    capture: &'c Capture,
+    first: OnceCell<(String, Candidates<'c>)>,
+    all: OnceCell<HashMap<&'c str, Candidates<'c>>>,
 }
 
-pub(super) fn parse(
-    c: &Capture,
+#[derive(Default)]
+struct Candidates<'c> {
+    rows: Vec<&'c Value>,
+    shadowed: bool,
+}
+
+impl<'c> RowTypes<'c> {
+    pub(super) fn new(c: &'c Capture) -> Self {
+        Self {
+            capture: c,
+            first: OnceCell::new(),
+            all: OnceCell::new(),
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&'c str, Option<&'c Value>)> {
+        self.capture
+            .metadata
+            .iter()
+            .filter_map(|(kind, row)| match kind.as_str() {
+                "rowtype_relation" => Some((row["name"].as_str()?, Some(row))),
+                "hidden_relation" | "catalog_relation" => Some((row.as_str()?, None)),
+                _ => None,
+            })
+    }
+
+    fn candidates(&self, name: &str) -> Option<&Candidates<'c>> {
+        // A single type needs just one scan, even for thousands of locals.
+        // Build the full index only once a second type is requested.
+        let (first, rows) = self.first.get_or_init(|| {
+            let mut rows = Candidates::default();
+            for (key, row) in self.entries() {
+                if key == name {
+                    rows.add(row);
+                }
+            }
+            (name.to_owned(), rows)
+        });
+        if first == name {
+            return Some(rows);
+        }
+        self.all
+            .get_or_init(|| {
+                let mut index = HashMap::<_, Candidates>::new();
+                for (key, row) in self.entries() {
+                    index.entry(key).or_default().add(row);
+                }
+                index
+            })
+            .get(name)
+    }
+
+    pub(super) fn resolve(&self, r: &Value, d: &Declaration) -> Option<String> {
+        let name = d.typ.last()?.as_str();
+        let candidates = self.candidates(name)?;
+        let mut rows = candidates
+            .rows
+            .iter()
+            .copied()
+            .filter(|v| d.typ.len() == 1 || v["schema"] == d.typ[0]);
+        if d.percent && d.typ.len() == 1 && candidates.shadowed {
+            return None;
+        }
+        if d.typ.len() == 1 && r["searchPath"].is_array() {
+            let mut path = vec!["pg_catalog"];
+            if array(&r["searchPath"]).iter().any(|v| v == "pg_catalog") {
+                path.clear();
+            }
+            path.extend(array(&r["searchPath"]).iter().filter_map(Value::as_str));
+            for schema in path {
+                if matches!(schema, "$user" | "pg_temp") {
+                    return None;
+                }
+                if let Some(v) = rows.clone().find(|row| row["schema"] == schema) {
+                    return v["relation"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+            return None;
+        }
+        let row = rows.next()?;
+        let rel = text(row, "relation");
+        (rows.next().is_none() && !rel.is_empty()).then(|| rel.to_owned())
+    }
+}
+
+impl<'c> Candidates<'c> {
+    fn add(&mut self, row: Option<&'c Value>) {
+        match row {
+            Some(row) => self.rows.push(row),
+            None => self.shadowed = true,
+        }
+    }
+}
+
+#[test]
+fn row_types_respect_schema_visibility_and_ambiguity() {
+    let mut cap = super::super::tests::fixture("plpgsql", "");
+    for (schema, id) in [("s", "r1"), ("other", "r2")] {
+        cap.metadata.push((
+            "rowtype_relation".into(),
+            serde_json::json!({"schema":schema,"name":"events","relation":id}),
+        ));
+    }
+    let body = "DECLARE a events%ROWTYPE; b s.events%ROWTYPE; c bigint; BEGIN NULL; END";
+    let decls = scan(body, &Parser::new().scan(body).unwrap()).unwrap();
+    let mut routine = cap.metadata[0].1.clone();
+    let types = RowTypes::new(&cap);
+    assert_eq!(types.resolve(&routine, &decls[2]), None);
+    assert_eq!(types.resolve(&routine, &decls[0]), None);
+    routine["searchPath"] = serde_json::json!(["other", "s"]);
+    assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r2"));
+    routine["searchPath"] = serde_json::json!(["$user", "s"]);
+    assert_eq!(types.resolve(&routine, &decls[0]), None);
+    cap.metadata
+        .push(("hidden_relation".into(), "events".into()));
+    routine["searchPath"] = serde_json::json!(["s"]);
+    let types = RowTypes::new(&cap);
+    assert_eq!(types.resolve(&routine, &decls[0]), None);
+    assert_eq!(types.resolve(&routine, &decls[1]).as_deref(), Some("r1"));
+}
+
+pub(super) fn parse<'c>(
+    c: &'c Capture,
+    types: &RowTypes<'c>,
     r: &Value,
     parser: &mut Parser,
     decls: &[Declaration],
@@ -230,7 +316,7 @@ pub(super) fn parse(
                     if !suffix.starts_with(&format!("{}.", d.name)) {
                         continue;
                     }
-                    if let Some(id) = row_relation(c, r, d) {
+                    if let Some(id) = types.resolve(r, d) {
                         edits.push((d, id));
                     }
                 }

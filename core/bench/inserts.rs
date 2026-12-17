@@ -90,7 +90,7 @@ fn insert_workloads() {
     ] {
         let input = fixture(case, width);
         let start = Instant::now();
-        let changes = analyze_simple(black_box(&input)).unwrap();
+        let changes = analyze(&query::Catalog::new(black_box(&input)), &mut Parser::new()).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(
             changes.edges.len(),
