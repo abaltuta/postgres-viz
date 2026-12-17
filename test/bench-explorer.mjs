@@ -3,6 +3,7 @@
 // Each fresh browser measures synchronous events through layout in ms, excluding paint.
 // Discard round zero and divide each baseline median by its candidate median.
 // Append "navigate", "maps" or "evidence" for navigation, maps or captured SQL.
+// For "schemas", size counts schemas (at least four), e.g. 80 7 schemas.
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,7 +27,30 @@ function exercise(size, mode) {
     evidence: [],
     diagnostics: { warnings: [], unresolved: [] },
   };
-  for (let i = 0; i < size; i++) {
+  if (mode === "schemas") {
+    snapshot.diagnostics.warnings.push("Incomplete query");
+    for (let i = 0; i < size; i++) {
+      const schema = "tenant_" + i;
+      const count = i === 1 ? 64 : i === 2 ? 1 : 8;
+      for (let j = 0; j < count; j++) {
+        const id = schema + "_" + j;
+        snapshot.objects.push({ id, schema, name: "ledger_" + j, kind: j ? "view" : "table" });
+        if (!j) continue;
+        const read = (target) =>
+          snapshot.relationships.push({
+            id: id + "_" + target,
+            source: id,
+            target: "tenant_" + target + "_0",
+            kind: "reads",
+            provenance: "parsed",
+          });
+        read(i);
+        if (i === 1) read(0);
+        if (i === 0 && j === 1) read(1);
+      }
+    }
+  }
+  for (let i = 0; mode !== "schemas" && i < size; i++) {
     const id = "r" + i;
     const view = i % 12 !== 0;
     snapshot.objects.push({
@@ -99,7 +123,7 @@ function exercise(size, mode) {
   function measure(name, action) {
     const start = performance.now();
     action();
-    void document.body.offsetHeight;
+    Reflect.get(document.body, "offsetHeight"); // Force layout before stopping the timer.
     times[name] = performance.now() - start;
     const html = document.body.innerHTML;
     let hash = 0;
@@ -119,6 +143,42 @@ function exercise(size, mode) {
     ),
   );
   const tab = (n) => document.querySelectorAll("nav button")[n].click();
+  if (mode === "schemas") {
+    function select(name, source, target, entries, keyboard = false) {
+      const from = "tenant_" + source;
+      const to = "tenant_" + target;
+      const control =
+        target === null
+          ? document.querySelectorAll(".cards button")[source]
+          : one(`button[aria-label="${from} depends on ${to}, ${entries} links"]`);
+      if (keyboard) control.focus();
+      measure(name, () => control.click());
+      const selected = document.querySelectorAll('.layout button[aria-pressed="true"]');
+      if (
+        selected.length !== 1 ||
+        (keyboard && selected[0] !== document.activeElement) ||
+        one("aside h2").textContent !== (target === null ? from : from + " → " + to) ||
+        document.querySelectorAll("aside .entry").length !== entries ||
+        one("aside details").open
+      )
+        throw Error(name);
+    }
+    select("largeCatalog", 1, null, 64);
+    select("internalViews", 1, 1, 63);
+    select("crossSchema", 1, 0, 63);
+    select("reverseLink", 0, 1, 1, true);
+    select("noLink", 0, 2, 0);
+    select("singleTable", 2, null, 1, true);
+    select("isolatedDiagonal", 2, 2, 0, true);
+    select("lastCatalog", size - 1, null, 8);
+    select("lastDiagonal", size - 1, size - 1, 7, true);
+    one("aside details").open = true;
+    select("leaveDiagnostics", 0, null, 8);
+    measure("hideViews", () => one('#visibility input[value="view"]').click());
+    select("filteredLinks", 1, 0, 0);
+    select("filteredCatalog", 1, null, 64);
+    return { times, results, browser: navigator.userAgent };
+  }
   if (mode === "maps" || proofs) {
     function verifyEvidence(owner) {
       const sql = snapshot.definitions.find((d) => d.ownerId === "r" + owner).sql;
@@ -289,7 +349,7 @@ function exercise(size, mode) {
 }
 
 const [before, after, size = "1200", rounds = "7", mode = "search"] = process.argv.slice(2);
-assert.ok(["search", "navigate", "maps", "evidence"].includes(mode));
+assert.ok(["search", "navigate", "maps", "evidence", "schemas"].includes(mode));
 const work = mkdtempSync(join(tmpdir(), "explorer-"));
 try {
   const html = join(work, "index.html");
@@ -306,7 +366,7 @@ try {
             `<script>
         window.acquireVsCodeApi = () => ({postMessage(message) { window.lastMessage = message; }});
         window.onload = () => {
-          try { document.body.textContent = JSON.stringify((${exercise})(${Number(size)}, ${JSON.stringify(mode)})); }
+          try { document.body.textContent = JSON.stringify((${exercise.toString()})(${Number(size)}, ${JSON.stringify(mode)})); }
           catch (e) { document.body.textContent = e.stack + document.querySelector("#error")?.textContent; }
         };
         </script></head>`,

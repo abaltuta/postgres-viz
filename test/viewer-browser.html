@@ -78,8 +78,11 @@
     const schemaCard = () => doc.querySelector(".cards .card");
     const flowFailures = [];
     assert(schemaCell()?.textContent === "3", "Schema dependency count before filtering");
+    const matrix = doc.querySelector(".pan table");
     schemaCell().focus();
     schemaCell().click();
+    assert(matrix === doc.querySelector(".pan table") && matrix, "Keep schema matrix mounted on selection");
+    assert(schemaCell().ariaPressed === "true" && schemaCard().ariaPressed === "false", "Select cell only");
     if (doc.activeElement !== schemaCell()) flowFailures.push("Schema dependency cell lost keyboard focus");
     assert(
       doc.querySelectorAll("aside .entry").length === 3,
@@ -87,6 +90,7 @@
     );
     schemaCard().focus();
     schemaCard().click();
+    assert(schemaCell().ariaPressed === "false" && schemaCard().ariaPressed === "true", "Select card only");
     if (doc.activeElement !== schemaCard()) flowFailures.push("Schema card lost keyboard focus");
     functionsToggle().click();
     assert(
@@ -1584,6 +1588,23 @@
     assert(![...doc.querySelectorAll("aside .path")].some((row) => row.textContent.includes("sibling")),
       "Explorer should exclude an unrelated sibling from the path");
     columnPath.querySelector("button:last-child").click();
+    const workspace = doc.querySelector("#workspace");
+    const catalogPane = workspace.querySelector(".explorer > section");
+    const detailPane = workspace.querySelector(".explorer > aside");
+    const hop = detailPane.querySelector(".explore-hop");
+    frame.width = "1100";
+    assert(detailPane.offsetTop === catalogPane.offsetTop, "Wide Explorer should show both panes side by side");
+    workspace.dir = "rtl";
+    const paneStyle = doc.defaultView.getComputedStyle(detailPane);
+    assert(paneStyle.borderInlineStartWidth === "1px" && paneStyle.borderInlineEndWidth === "0px",
+      "Explorer divider should follow the reading direction");
+    workspace.removeAttribute("dir");
+    assert(hop.offsetWidth < hop.parentElement.clientWidth, "Wide hop actions should fit their content");
+    workspace.style.width = "480px";
+    assert(detailPane.offsetTop > catalogPane.offsetTop, "Narrow workspace should stack Explorer panes in a wide window");
+    assert(hop.offsetWidth === hop.parentElement.clientWidth, "Narrow hop actions should fill the row");
+    workspace.style.removeProperty("width");
+    frame.removeAttribute("width");
     const viewDefinitions = [...doc.querySelectorAll("aside .proof details pre")].map((node) => node.textContent);
     assert(viewDefinitions.length === 2 && viewDefinitions[0].includes("SELECT total AS gross") &&
       viewDefinitions[1].includes("SELECT gross AS net"),

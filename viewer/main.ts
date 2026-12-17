@@ -66,76 +66,106 @@ const titles = {
   trigger: "Triggers",
   policy: "Policies",
 } satisfies Record<SnapshotObject["kind"], string>;
+
 function endpointObject(id: string) {
   return objects.get(columns.get(id)?.objectId ?? id)!;
 }
+
 function visibleEndpoint(id: string) {
   const object = endpointObject(id);
   return !hiddenObjects.has(object.id) && !hiddenKinds.has(object.kind);
 }
+
 function crossesOwners(p: Pair) {
   return index.owner(p.source) !== index.owner(p.target);
 }
+
 function visiblePair(p: Pair) {
   return visibleEndpoint(p.source) && visibleEndpoint(p.target);
 }
+
 function linksSchemas(p: Pair, source: string, target: string) {
   return objects.get(p.source)!.schema === source && objects.get(p.target)!.schema === target;
 }
+
 function visibleGroups() {
   const result = new Map<string, SnapshotObject[]>();
   for (const [schema, items] of groups) {
     const visible = items.filter((o) => visibleEndpoint(o.id));
-    if (visible.length) result.set(schema, visible);
+    if (visible.length) {
+      result.set(schema, visible);
+    }
   }
   return result;
 }
+
 function visibilityControls() {
   const controls = $("#visibility .tools");
   controls.replaceChildren();
   const present = new Set(data.objects.map((o) => o.kind));
   const summary = $("#visibility summary");
+
   const reset = button(controls, "Show all", () => {
     hiddenObjects.clear();
     hiddenKinds.clear();
     visibilityControls();
     draw();
   });
+
   function describeVisibility() {
     const count = [...present].filter((kind) => !hiddenKinds.has(kind)).length;
     const filtered = [];
-    if (count !== present.size) filtered.push(`${count} of ${present.size} types`);
-    if (hiddenObjects.size) filtered.push(`${hiddenObjects.size} individually hidden`);
+
+    if (count !== present.size) {
+      filtered.push(`${count} of ${present.size} types`);
+    }
+    if (hiddenObjects.size) {
+      filtered.push(`${hiddenObjects.size} individually hidden`);
+    }
+
     reset.hidden = !filtered.length;
     summary.textContent =
       "Diagram visibility" + (filtered.length ? " (" + filtered.join(", ") + ")" : "");
   }
+
   describeVisibility();
   for (const kind of Object.keys(titles) as (keyof typeof titles)[]) {
-    if (!present.has(kind)) continue;
+    if (!present.has(kind)) {
+      continue;
+    }
+
     const label = el(controls, "label");
     const input = el(label, "input");
     input.type = "checkbox";
     input.value = kind;
     input.checked = !hiddenKinds.has(kind);
     label.append(titles[kind]);
+
     input.onchange = () => {
-      if (input.checked) hiddenKinds.delete(kind);
-      else hiddenKinds.add(kind);
+      if (input.checked) {
+        hiddenKinds.delete(kind);
+      } else {
+        hiddenKinds.add(kind);
+      }
       describeVisibility();
       draw();
     };
   }
+
   controls.append(reset);
 }
+
 function objectVisibility(parent: HTMLElement) {
   const hidden = hiddenObjects.has(objectId);
   const control = button(
     parent,
     hidden ? "Show object in diagrams" : "Hide object from diagrams",
     () => {
-      if (hidden) hiddenObjects.delete(objectId);
-      else hiddenObjects.add(objectId);
+      if (hidden) {
+        hiddenObjects.delete(objectId);
+      } else {
+        hiddenObjects.add(objectId);
+      }
       visibilityControls();
       draw();
     },
@@ -165,11 +195,16 @@ function el<K extends keyof HTMLElementTagNameMap>(
   cls?: string,
 ) {
   const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (cls) node.className = cls;
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  if (cls) {
+    node.className = cls;
+  }
   parent.append(node);
   return node;
 }
+
 function button(
   parent: Element,
   label: string,
@@ -179,9 +214,12 @@ function button(
 ) {
   const node = el(parent, "button", label, cls);
   node.onclick = fn;
-  if (active !== undefined) node.setAttribute("aria-pressed", String(active));
+  if (active !== undefined) {
+    node.setAttribute("aria-pressed", String(active));
+  }
   return node;
 }
+
 function options(
   parent: Element,
   label: string,
@@ -191,18 +229,23 @@ function options(
 ) {
   const wrap = el(parent, "label", label + " ");
   const select = el(wrap, "select");
-  for (const [id, name] of choices) select.add(new Option(name, id));
+  for (const [id, name] of choices) {
+    select.add(new Option(name, id));
+  }
   select.value = value;
   select.dataset.workspaceControl = JSON.stringify(["select", label]);
   select.onchange = () => activateWorkspaceControl(select, true, () => change(select.value), true);
   return select;
 }
+
 function label(id: string): string {
   return referenceLabel(id, objects, columns);
 }
+
 function swatch(name: string) {
   return colors[[...groups.keys()].indexOf(name) % colors.length]!;
 }
+
 function openEndpoint(id: string, next: Tab = tab) {
   const column = columns.get(id);
   objectId = column?.objectId ?? id;
@@ -213,6 +256,7 @@ function openEndpoint(id: string, next: Tab = tab) {
   tab = next;
   draw(preservePane);
 }
+
 function openPair(value: Pair) {
   pair = value;
   objectId = value.source;
@@ -220,18 +264,27 @@ function openPair(value: Pair) {
   selectedPath = undefined;
   draw(true);
 }
+
 function error(message: string) {
   const node = $<HTMLElement>("#error");
   node.textContent = message;
   node.hidden = !message;
 }
+
 function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   const next = readSnapshot(value);
   const nextIndex = new SnapshotIndex(next);
   preserve = preserve && data.database === next.database;
-  const search = preserve ? workspace.querySelector<HTMLInputElement>(explorerSearch + ":focus") : null;
+
+  const search = preserve
+    ? workspace.querySelector<HTMLInputElement>(explorerSearch + ":focus")
+    : null;
   const searchSelection = search
-    ? ([search.selectionStart, search.selectionEnd, search.selectionDirection ?? undefined] as const)
+    ? ([
+        search.selectionStart,
+        search.selectionEnd,
+        search.selectionDirection ?? undefined,
+      ] as const)
     : undefined;
   const focused = preserve ? document.activeElement : null;
   const visibilityCheckbox = '#visibility .tools input[type="checkbox"]';
@@ -243,14 +296,17 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     focused instanceof HTMLElement || focused instanceof SVGElement
       ? focused.dataset.workspaceControl
       : undefined;
+
   const previousDisclosures = disclosures;
   const previousObjects = objects;
   const previousColumns = columns;
+
   data = next;
   index = nextIndex;
   hostedRevision = nextHostedRevision;
   objects = new Map(next.objects.map((o) => [o.id, o]));
   columns = new Map();
+
   function sameEndpoint(id: string): boolean {
     const oldColumn = previousColumns.get(id);
     if (oldColumn) {
@@ -261,6 +317,7 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
         sameEndpoint(current.objectId)
       );
     }
+
     const oldObject = previousObjects.get(id);
     const current = objects.get(id);
     return (
@@ -273,24 +330,35 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
       (!current.parentId || sameEndpoint(current.parentId))
     );
   }
+
   columnsByObject = new Map();
   columnNames.clear();
   catalogMatches = undefined;
   explorerView = undefined;
+
   for (const c of next.columns) {
     columns.set(c.id, c);
     columnNames.add(c.name);
     const group = columnsByObject.get(c.objectId);
-    if (group) group.push(c);
-    else columnsByObject.set(c.objectId, [c]);
+    if (group) {
+      group.push(c);
+    } else {
+      columnsByObject.set(c.objectId, [c]);
+    }
   }
-  for (const group of columnsByObject.values()) group.sort((a, b) => a.position - b.position);
+  for (const group of columnsByObject.values()) {
+    group.sort((a, b) => a.position - b.position);
+  }
+
   groups = new Map();
   for (const o of index.inventory()) {
-    if (!groups.has(o.schema)) groups.set(o.schema, []);
+    if (!groups.has(o.schema)) {
+      groups.set(o.schema, []);
+    }
     groups.get(o.schema)!.push(o);
   }
   pairs = index.objectPairs({ groupNested: false });
+
   if (!preserve) {
     hiddenObjects.clear();
     hiddenKinds.clear();
@@ -302,7 +370,12 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     zoom = 1;
     fit = false;
   }
-  for (const id of hiddenObjects) if (!sameEndpoint(id)) hiddenObjects.delete(id);
+
+  for (const id of hiddenObjects) {
+    if (!sameEndpoint(id)) {
+      hiddenObjects.delete(id);
+    }
+  }
   if (
     !preserve ||
     selectedPath?.hops.some(
@@ -311,17 +384,25 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
         !sameEndpoint(r.target) ||
         (r.constraintId && !sameEndpoint(r.constraintId)),
     )
-  )
+  ) {
     selectedPath = undefined;
+  }
+
   const selectedSchema = schema;
   if (!preserve || !sameEndpoint(objectId)) {
     const previousSchema = previousObjects.get(objectId)?.schema;
     const survivors = preserve ? next.objects.filter((o) => sameEndpoint(o.id)) : [];
-    const selected = survivors.find((o) => o.schema === previousSchema) ?? survivors[0] ?? next.objects[0];
+    const selected =
+      survivors.find((o) => o.schema === previousSchema) ?? survivors[0] ?? next.objects[0];
     objectId = selected?.id ?? "";
   }
-  if (!preserve || !groups.has(schema)) schema = objects.get(objectId)?.schema ?? "";
-  if (!preserve || !sameEndpoint(columnId) || columns.get(columnId)?.objectId !== objectId) columnId = "";
+  if (!preserve || !groups.has(schema)) {
+    schema = objects.get(objectId)?.schema ?? "";
+  }
+  if (!preserve || !sameEndpoint(columnId) || columns.get(columnId)?.objectId !== objectId) {
+    columnId = "";
+  }
+
   if (!preserve) {
     targetSchema = undefined;
   } else if (targetSchema) {
@@ -329,13 +410,16 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     const hasLinks = pairs.some(
       (p) => crossesOwners(p) && visiblePair(p) && linksSchemas(p, selectedSchema, target),
     );
-    if (hasLinks) targetSchema.hadLinks = true;
-    else {
+    if (hasLinks) {
+      targetSchema.hadLinks = true;
+    } else {
       const shownGroups = visibleGroups();
-      if (targetSchema.hadLinks || !shownGroups.has(selectedSchema) || !shownGroups.has(target))
+      if (targetSchema.hadLinks || !shownGroups.has(selectedSchema) || !shownGroups.has(target)) {
         targetSchema = undefined;
+      }
     }
   }
+
   const previousPair = pair;
   pair =
     preserve &&
@@ -344,6 +428,7 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     sameEndpoint(previousPair.target)
       ? pairs.find((p) => p.source === previousPair.source && p.target === previousPair.target)
       : undefined;
+
   error("");
   visibilityControls();
   $("h1").textContent = next.database;
@@ -354,6 +439,7 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     pairs.filter(crossesOwners).length + " external object links",
   ].join(" / ");
   draw(preserve);
+
   if (searchSelection) {
     const replacement = workspace.querySelector<HTMLInputElement>(explorerSearch);
     replacement?.focus({ preventScroll: true });
@@ -362,12 +448,15 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     const visibility = $<HTMLDetailsElement>("#visibility");
     if (visibility.open && !visibility.hidden) {
       document
-        .querySelector<HTMLInputElement>(`${visibilityCheckbox}[value="${CSS.escape(focusedVisibilityKind)}"]`)
+        .querySelector<HTMLInputElement>(
+          `${visibilityCheckbox}[value="${CSS.escape(focusedVisibilityKind)}"]`,
+        )
         ?.focus({ preventScroll: true });
     }
   } else if (focused && focusedKey && (controlEndpoints.get(focused) ?? []).every(sameEndpoint)) {
     workspaceControl(focusedKey)?.focus({ preventScroll: true });
   }
+
   if (preserve) {
     let focus: Disclosure | undefined;
     for (const [key, current] of disclosures) {
@@ -378,35 +467,51 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
         !current.signature.every((value, i) => value === previous.signature[i]) ||
         current.endpoints.length !== previous.endpoints.length ||
         !current.endpoints.every((id, i) => id === previous.endpoints[i] && sameEndpoint(id))
-      )
+      ) {
         continue;
+      }
       current.details.open = previous.details.open;
-      if (focused === previous.summary) focus = current;
+      if (focused === previous.summary) {
+        focus = current;
+      }
     }
+
     if (focus) {
       const container = focus.details.parentElement?.closest("details");
-      if (container) container.open = true;
+      if (container) {
+        container.open = true;
+      }
       focus.summary.focus({ preventScroll: true });
     }
   }
 }
+
 function parse(text: string, preserve: boolean, nextHostedRevision?: number) {
   load(JSON.parse(text), preserve, nextHostedRevision);
 }
+
 function fail(err: unknown) {
   error(err instanceof Error ? err.message : String(err));
 }
 picker.onchange = async () => {
   const file = picker.files?.[0];
-  if (!file) return;
+  if (!file) {
+    return;
+  }
   const ticket = ++revision;
   try {
     const text = await file.text();
-    if (ticket === revision) parse(text, false);
+    if (ticket === revision) {
+      parse(text, false);
+    }
   } catch (err) {
-    if (ticket === revision) fail(err);
+    if (ticket === revision) {
+      fail(err);
+    }
   } finally {
-    if (ticket === revision) picker.value = "";
+    if (ticket === revision) {
+      picker.value = "";
+    }
   }
 };
 $<HTMLSelectElement>("#mode").onchange = (event) => {
@@ -418,68 +523,102 @@ if (host) {
       ++revision;
       try {
         const preserve = hostedRevision !== undefined && msg.preserveSelection !== false;
-        if (typeof msg.text === "string")
+        if (typeof msg.text === "string") {
           parse(msg.text, preserve, msg.revision);
-        else load(msg.snapshot, preserve, msg.revision);
+        } else {
+          load(msg.snapshot, preserve, msg.revision);
+        }
       } catch (err) {
         fail(err);
       }
-    } else if (msg?.type === "error") error(String(msg.message));
+    } else if (msg?.type === "error") {
+      error(String(msg.message));
+    }
   });
   host.postMessage({ type: "ready" });
 } else if (new URLSearchParams(location.search).get("source") === "cli") {
   const ticket = ++revision;
   fetch("./snapshot.json")
     .then(async (response) => {
-      if (!response.ok) throw Error("Snapshot request failed (" + response.status + ")");
+      if (!response.ok) {
+        throw Error("Snapshot request failed (" + response.status + ")");
+      }
       const text = await response.text();
-      if (ticket === revision) parse(text, false);
+      if (ticket === revision) {
+        parse(text, false);
+      }
     })
     .catch((err) => {
-      if (ticket === revision) fail(err);
+      if (ticket === revision) {
+        fail(err);
+      }
     });
 }
 
 function draw(preservePane = false) {
-  const pane =
-    tab === tabs[0] ? "" : tab === tabs[5] || tab === tabs[6] ? ".catalog" : ".pan";
+  const pane = tab === tabs[0] ? "" : tab === tabs[5] || tab === tabs[6] ? ".catalog" : ".pan";
   const previousPane = preservePane && pane ? workspace.querySelector(pane) : null;
   const offsets = previousPane && ([previousPane.scrollLeft, previousPane.scrollTop] as const);
+
   const nav = $("nav");
-  if (!nav.childElementCount)
-    for (const title of tabs)
+  if (!nav.childElementCount) {
+    for (const title of tabs) {
       button(nav, title, () => {
         tab = title;
         selectedPath = undefined;
         draw();
       });
-  for (const b of nav.children) {
-    if (b.textContent === tab) b.setAttribute("aria-current", "page");
-    else b.removeAttribute("aria-current");
+    }
   }
+  for (const b of nav.children) {
+    if (b.textContent === tab) {
+      b.setAttribute("aria-current", "page");
+    } else {
+      b.removeAttribute("aria-current");
+    }
+  }
+
   evidenceHighlights?.delete(evidenceHighlightName);
-  if (!objects.size || pane !== ".catalog") explorerView = undefined;
-  if (!explorerView) workspace.replaceChildren();
+  if (!objects.size || pane !== ".catalog") {
+    explorerView = undefined;
+  }
+  if (!explorerView) {
+    workspace.replaceChildren();
+  }
   disclosures = new Map();
   $<HTMLDetailsElement>("#visibility").hidden = !objects.size || tab === tabs[5];
+
   if (!objects.size) {
     el(workspace, "p", "This snapshot contains no objects.", "muted");
     return;
   }
-  if (tab === tabs[0]) overview();
-  else if (pane === ".catalog") {
-    if (explorerView) explorerView.update();
-    else explorerView = mountExplorer();
+
+  if (tab === tabs[0]) {
+    overview();
+  } else if (pane === ".catalog") {
+    if (explorerView) {
+      explorerView.update();
+    } else {
+      explorerView = mountExplorer();
+    }
     explorer(explorerView.main);
-    if (!preservePane) explorerView.catalog.scrollTo(0, 0);
+    if (!preservePane) {
+      explorerView.catalog.scrollTo(0, 0);
+    }
+  } else {
+    maps();
   }
-  else maps();
-  if (offsets) workspace.querySelector(pane)?.scrollTo(...offsets);
+
+  if (offsets) {
+    workspace.querySelector(pane)?.scrollTo(...offsets);
+  }
 }
+
 function layout(cls = "") {
   const grid = el(workspace, "div", undefined, "layout " + cls);
   return [el(grid, "section"), el(grid, "aside")] as const;
 }
+
 function catalogSections(
   parent: HTMLElement,
   items: SnapshotObject[],
@@ -487,42 +626,62 @@ function catalogSections(
 ) {
   for (const [kind, title] of Object.entries(titles)) {
     const members = items.filter((o) => o.kind === kind);
-    if (!members.length) continue;
+    if (!members.length) {
+      continue;
+    }
     const group = el(parent, "section", undefined, "catalog-section");
     el(group, "h3", title);
-    for (const item of members.sort((a, b) => label(a.id).localeCompare(label(b.id))))
+    for (const item of members.sort((a, b) => label(a.id).localeCompare(label(b.id)))) {
       render(group, item);
+    }
   }
 }
+
 function overview() {
   const shownGroups = visibleGroups();
   const shownPairs = pairs.filter((p) => crossesOwners(p) && visiblePair(p));
   const [main, aside] = layout();
+  let selected: HTMLButtonElement | null;
+
+  function select(control: HTMLButtonElement, name: string, target?: typeof targetSchema) {
+    selected?.setAttribute("aria-pressed", "false");
+    selected = control;
+    control.setAttribute("aria-pressed", "true");
+    schema = name;
+    targetSchema = target;
+    disclosures.clear();
+    aside.replaceChildren();
+    schemaDetails(aside, shownPairs);
+  }
+
   el(main, "h2", "Schemas");
   const cards = el(main, "div", undefined, "cards");
   const kinds = [...new Set(data.objects.map((o) => o.kind))].filter(
     (kind) => !hiddenKinds.has(kind),
   );
   const degree = new Map<string, number>();
-  for (const p of shownPairs)
-    for (const id of [p.source, p.target]) degree.set(id, (degree.get(id) ?? 0) + 1);
-  if (!shownGroups.size) el(main, "p", "No visible objects.", "muted");
+  for (const p of shownPairs) {
+    for (const id of [p.source, p.target]) {
+      degree.set(id, (degree.get(id) ?? 0) + 1);
+    }
+  }
+
+  if (!shownGroups.size) {
+    el(main, "p", "No visible objects.", "muted");
+  }
   for (const [name, items] of shownGroups) {
     const card = mapButton(
       cards,
       "",
       JSON.stringify(["schema", name]),
-      () => {
-        schema = name;
-        targetSchema = undefined;
-        draw();
-      },
+      () => select(card, name),
       "card",
       name === schema && targetSchema === undefined,
     );
     card.style.setProperty("--swatch", swatch(name));
     el(card, "strong", name, "mono");
     el(card, "small", items.length + " objects");
+
     const bar = el(card, "span", undefined, "bar");
     for (const [i, kind] of kinds.entries()) {
       const count = items.filter((o) => o.kind === kind).length;
@@ -533,29 +692,38 @@ function overview() {
         part.title = count + " " + kind;
       }
     }
+
     const hub = items.reduce((a, b) =>
       (degree.get(a.id) ?? 0) >= (degree.get(b.id) ?? 0) ? a : b,
     );
     el(card, "small", hub.name + " · " + (degree.get(hub.id) ?? 0) + " links");
   }
+
   const legend = el(main, "div", undefined, "key");
   kinds.forEach((k, i) =>
     el(legend, "span", k).style.setProperty("--swatch", colors[i % colors.length]!),
   );
+
   el(main, "h2", "Schema dependencies");
   el(main, "p", "Read across a row to see which schemas it depends on.", "muted");
   const table = el(el(main, "div", undefined, "pan"), "table");
   const head = el(table, "tr");
   el(head, "th", "From / to");
-  for (const name of shownGroups.keys()) el(head, "th", name);
+  for (const name of shownGroups.keys()) {
+    el(head, "th", name);
+  }
+
   const counts = new Map<string, Map<string, number>>();
   for (const p of shownPairs) {
     const a = objects.get(p.source)!.schema,
       b = objects.get(p.target)!.schema;
-    if (!counts.has(a)) counts.set(a, new Map());
+    if (!counts.has(a)) {
+      counts.set(a, new Map());
+    }
     const row = counts.get(a)!;
     row.set(b, (row.get(b) ?? 0) + 1);
   }
+
   for (const name of shownGroups.keys()) {
     const row = el(table, "tr");
     el(row, "th", name);
@@ -565,11 +733,7 @@ function overview() {
         el(row, "td"),
         String(count),
         JSON.stringify(["schema-pair", name, target]),
-        () => {
-          schema = name;
-          targetSchema = { name: target, hadLinks: count > 0 };
-          draw();
-        },
+        () => select(b, name, { name: target, hadLinks: count > 0 }),
         undefined,
         name === schema && targetSchema?.name === target,
       );
@@ -578,17 +742,25 @@ function overview() {
         "color-mix(in srgb,var(--accent) " + Math.min(count * 8, 40) + "%,var(--surface))";
     }
   }
+
+  selected = main.querySelector('button[aria-pressed="true"]');
+  schemaDetails(aside, shownPairs);
+}
+
+function schemaDetails(aside: HTMLElement, shownPairs: Pair[]) {
   el(aside, "h2", targetSchema === undefined ? schema : schema + " → " + targetSchema.name);
   const list = el(aside, "div", undefined, "list");
-  if (targetSchema === undefined)
+  if (targetSchema === undefined) {
     catalogSections(list, groups.get(schema) ?? [], (group, o) => {
       button(group, objectLabel(o, objects, false), () => openEndpoint(o.id, tabs[6]), "entry");
     });
-  else {
+  } else {
     const target = targetSchema.name;
     const matches = shownPairs.filter((p) => linksSchemas(p, schema, target));
-    if (matches.length) targetSchema.hadLinks = true;
-    for (const p of matches)
+    if (matches.length) {
+      targetSchema.hadLinks = true;
+    }
+    for (const p of matches) {
       button(
         list,
         label(p.source) + " → " + label(p.target),
@@ -598,15 +770,23 @@ function overview() {
         },
         "entry",
       );
-    if (!matches.length) el(list, "p", "No direct dependencies in this direction.", "muted");
+    }
+    if (!matches.length) {
+      el(list, "p", "No direct dependencies in this direction.", "muted");
+    }
   }
+
   const diagnostics = data.diagnostics;
   if (diagnostics.warnings.length || diagnostics.unresolved.length) {
     const details = el(aside, "details");
     const summary = el(details, "summary", "Analysis diagnostics");
-    for (const msg of diagnostics.warnings) el(details, "p", msg);
-    for (const ref of diagnostics.unresolved)
+    for (const msg of diagnostics.warnings) {
+      el(details, "p", msg);
+    }
+    for (const ref of diagnostics.unresolved) {
       el(details, "p", label(ref.ownerId) + " · " + ref.identifier + " · " + ref.reason);
+    }
+
     disclosures.set(JSON.stringify(["diagnostics", schema, targetSchema?.name]), {
       details,
       summary,
@@ -627,16 +807,22 @@ function svg<K extends keyof SVGElementTagNameMap>(
   text?: string,
 ) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
-  if (text !== undefined) node.textContent = text;
+  for (const [key, value] of Object.entries(attrs)) {
+    node.setAttribute(key, String(value));
+  }
+  if (text !== undefined) {
+    node.textContent = text;
+  }
   parent.append(node);
   return node;
 }
+
 function workspaceControl(key: string) {
   return workspace.querySelector<HTMLElement | SVGElement>(
     `[data-workspace-control="${CSS.escape(key)}"]`,
   );
 }
+
 function bindWorkspaceControl(
   control: HTMLElement | SVGElement,
   key: string,
@@ -645,6 +831,7 @@ function bindWorkspaceControl(
   control.dataset.workspaceControl = key;
   controlEndpoints.set(control, endpoints);
 }
+
 function activateWorkspaceControl(
   control: HTMLElement | SVGElement,
   restoreFocus: boolean,
@@ -654,10 +841,15 @@ function activateWorkspaceControl(
   const key = control.dataset.workspaceControl;
   const restore = key !== undefined && restoreFocus && document.activeElement === control;
   const context = tab;
-  if (!restoreFocus && document.activeElement === control) control.blur();
+  if (!restoreFocus && document.activeElement === control) {
+    control.blur();
+  }
   activate();
-  if (restore && tab === context) workspaceControl(key)?.focus({ preventScroll });
+  if (restore && tab === context) {
+    workspaceControl(key)?.focus({ preventScroll });
+  }
 }
+
 function mapButton(
   parent: Element,
   title: string,
@@ -677,6 +869,7 @@ function mapButton(
   bindWorkspaceControl(control, key, endpoints);
   return control;
 }
+
 function svgButton(
   parent: Element,
   title: string,
@@ -700,10 +893,12 @@ function svgButton(
   });
   return g;
 }
+
 function maps() {
   const shownGroups = visibleGroups();
   const shownPairs = pairs.filter(visiblePair);
   const [main, aside] = layout();
+
   const tools = el(main, "div", undefined, "tools");
   const picker = options(
     tools,
@@ -714,26 +909,33 @@ function maps() {
   );
   let resize = () => {};
   let highlight = () => {};
+
   function inspect(id: string, link?: Pair) {
     objectId = id;
     columnId = "";
     selectedPath = undefined;
     pair = link;
-    if (picker.value !== id) picker.value = id;
+    if (picker.value !== id) {
+      picker.value = id;
+    }
+
     highlight();
     aside.replaceChildren();
     disclosures.clear();
     evidenceHighlights?.delete(evidenceHighlightName);
     mapDetails(aside, inspectPair);
   }
+
   function inspectPair(p: Pair) {
     inspect(p.source, p);
   }
+
   function scale(value: number) {
     zoom = value;
     resize();
     pan.scrollTo(0, 0);
   }
+
   if (tab !== tabs[4]) {
     mapButton(tools, "Zoom out", "zoom-out", () => {
       scale(Math.max(0.5, zoom - 0.25));
@@ -746,31 +948,43 @@ function maps() {
       scale(Math.min(4, zoom + 0.25));
     });
   }
+
   const legend = el(main, "div", undefined, "key");
-  for (const name of shownGroups.keys())
+  for (const name of shownGroups.keys()) {
     el(legend, "span", name).style.setProperty("--swatch", swatch(name));
+  }
+
   const pan = el(main, "div", undefined, "pan");
   const ordered = [...shownGroups.values()].flat();
   const positions = new Map(ordered.map((o, i) => [o.id, i]));
-  if (!ordered.length) el(pan, "p", "No visible objects.", "muted");
-  else if (tab === tabs[4]) {
+
+  if (!ordered.length) {
+    el(pan, "p", "No visible objects.", "muted");
+  } else if (tab === tabs[4]) {
     const board = el(pan, "div", undefined, "board");
     const outgoing = new Map<string, Pair[]>();
     for (const p of shownPairs) {
       const links = outgoing.get(p.source);
-      if (links) links.push(p);
-      else outgoing.set(p.source, [p]);
+      if (links) {
+        links.push(p);
+      } else {
+        outgoing.set(p.source, [p]);
+      }
     }
+
     highlight = () => {
-      for (const active of board.querySelectorAll('[aria-pressed="true"]'))
+      for (const active of board.querySelectorAll('[aria-pressed="true"]')) {
         active.setAttribute("aria-pressed", "false");
+      }
       workspaceControl(JSON.stringify(["object", objectId]))?.setAttribute("aria-pressed", "true");
-      if (pair)
+      if (pair) {
         workspaceControl(JSON.stringify(["pair", pair.source, pair.target]))?.setAttribute(
           "aria-pressed",
           "true",
         );
+      }
     };
+
     for (const [name, items] of shownGroups) {
       const tile = el(board, "section", undefined, "tile");
       tile.style.setProperty("--swatch", swatch(name));
@@ -786,7 +1000,7 @@ function maps() {
           o.id === objectId,
           [o.id],
         );
-        for (const p of outgoing.get(o.id) ?? [])
+        for (const p of outgoing.get(o.id) ?? []) {
           mapButton(
             row,
             "→ " + label(p.target),
@@ -796,6 +1010,7 @@ function maps() {
             p === pair,
             [p.source, p.target],
           );
+        }
       }
     }
   } else {
@@ -814,13 +1029,15 @@ function maps() {
     const size = (width - 200) / n,
       cy = orbit ? height / 2 : 208,
       radius = width * 0.31;
+
     const point = (i: number) => {
       const angle = ((i + 0.5) * 2 * Math.PI) / n - Math.PI / 2;
       return orbit
         ? { x: width / 2 + radius * Math.cos(angle), y: cy + radius * Math.sin(angle), angle }
         : { x: 35 + ((i + 0.5) * (width - 70)) / n, y: cy, angle: 0 };
     };
-    if (matrix)
+
+    if (matrix) {
       svg(wires, "rect", {
         x: 170,
         y: 170,
@@ -829,6 +1046,8 @@ function maps() {
         fill: "var(--surface)",
         stroke: "var(--rule)",
       });
+    }
+
     for (const [i, o] of ordered.entries()) {
       const { x, y, angle } = point(i),
         color = swatch(o.schema),
@@ -873,9 +1092,12 @@ function maps() {
         );
       }
     }
+
     const touches = (p: Pair) =>
       pair ? p === pair : p.source === objectId || p.target === objectId;
-    const directed = new Set(orbit ? shownPairs.map((p) => JSON.stringify([p.source, p.target])) : []);
+    const directed = new Set(
+      orbit ? shownPairs.map((p) => JSON.stringify([p.source, p.target])) : [],
+    );
     const links = shownPairs.map((p) => {
       const a = positions.get(p.source)!,
         b = positions.get(p.target)!;
@@ -887,7 +1109,8 @@ function maps() {
         JSON.stringify(["pair", p.source, p.target]),
         [p.source, p.target],
       );
-      if (matrix)
+
+      if (matrix) {
         svg(g, "rect", {
           x: 170 + b * size + 1,
           y: 170 + a * size + 1,
@@ -896,7 +1119,7 @@ function maps() {
           rx: 2,
           fill: touches(p) ? "var(--accent)" : swatch(objects.get(p.source)!.schema),
         });
-      else {
+      } else {
         const start = point(a),
           end = point(b);
         const bow = Math.min(220, 20 + Math.sqrt(Math.abs(start.x - end.x)) * 7) * (a < b ? -1 : 1);
@@ -911,24 +1134,29 @@ function maps() {
           const center = `${width / 2 - dy * spread} ${cy + dx * spread}`;
           control = center + " " + center;
         }
+
         const d = "M" + start.x + " " + start.y + " C" + control + " " + end.x + " " + end.y;
         svg(g, "path", { d, class: "wire" + (touches(p) ? " selected" : "") });
         svg(g, "path", { d, class: "hit" });
       }
       return { p, g, active: touches(p) };
     });
+
     let previous = objectId;
+
     function mark(id: string, active: boolean) {
       const circle = workspaceControl(JSON.stringify(["object", id]))?.querySelector("circle");
       circle?.setAttribute("r", active ? "6" : "4");
       circle?.setAttribute("stroke", active ? "var(--accent)" : "var(--surface)");
     }
+
     highlight = () => {
       if (previous !== objectId && !matrix) {
         mark(previous, false);
         mark(objectId, true);
       }
       previous = objectId;
+
       // Put deselected links back in snapshot order, then raise active links
       // so crossing paths keep the same hit targets as a fresh render.
       let next: SVGGElement | null = null;
@@ -939,19 +1167,31 @@ function maps() {
         if (link.active !== active) {
           link.active = active;
           g.setAttribute("class", active ? "" : "dim");
-          if (matrix)
+          if (matrix) {
             g.querySelector("rect")!.setAttribute(
               "fill",
               active ? "var(--accent)" : swatch(objects.get(p.source)!.schema),
             );
-          else g.querySelector(".wire")!.classList.toggle("selected", active);
-          if (!active) wires.insertBefore(g, next);
+          } else {
+            g.querySelector(".wire")!.classList.toggle("selected", active);
+          }
+          if (!active) {
+            wires.insertBefore(g, next);
+          }
         }
-        if (!active) next = g;
+        if (!active) {
+          next = g;
+        }
       }
-      for (const { g, active } of links) if (active) wires.append(g);
+
+      for (const { g, active } of links) {
+        if (active) {
+          wires.append(g);
+        }
+      }
     };
     highlight();
+
     let fitted: { width: number; height: number } | undefined;
     resize = () => {
       if (fit && !fitted) {
@@ -978,27 +1218,39 @@ function maps() {
     };
     resize();
   }
+
   mapDetails(aside, inspectPair);
 }
+
 function mapDetails(aside: HTMLElement, select: (pair: Pair) => void) {
   el(aside, "small", pair ? "Directed dependency" : "Selected object");
   el(aside, "h2", pair ? label(pair.source) + " → " + label(pair.target) : label(objectId));
-  if (pair) for (const rel of pair.relationships) evidence(aside, rel, "pair");
-  else {
+  if (pair) {
+    for (const rel of pair.relationships) {
+      evidence(aside, rel, "pair");
+    }
+  } else {
     objectDetail(aside);
     button(aside, "Visual neighborhood", () => openEndpoint(objectId, tabs[6]));
     objectVisibility(aside);
     const list = el(aside, "div", undefined, "list");
     const links = pairs.filter((p) => p.source === objectId || p.target === objectId);
-    for (const p of links)
+    for (const p of links) {
       button(list, label(p.source) + " → " + label(p.target), () => select(p), "entry");
-    if (!links.length) el(list, "p", "No object links.", "muted");
+    }
+    if (!links.length) {
+      el(list, "p", "No object links.", "muted");
+    }
   }
 }
+
 function objectDetail(parent: Element) {
   const detail = objects.get(objectId)?.detail;
-  if (detail) el(parent, "pre", detail, "object-detail");
+  if (detail) {
+    el(parent, "pre", detail, "object-detail");
+  }
 }
+
 function evidence(
   parent: Element,
   rel: Relationship,
@@ -1008,7 +1260,7 @@ function evidence(
   const proof = el(parent, "section", undefined, "proof");
   el(proof, "small", rel.provenance + " · " + rel.kind);
   el(proof, "h3", label(rel.source) + " → " + label(rel.target));
-  if (rel.constraintId)
+  if (rel.constraintId) {
     el(
       proof,
       "p",
@@ -1016,11 +1268,15 @@ function evidence(
         label(rel.constraintId) +
         (rel.position === undefined ? "" : " · position " + rel.position),
     );
+  }
+
   const records = index.evidenceFor(rel);
+
   function capturedDefinition(owner: string, sql: string, record?: Evidence) {
     const details = el(proof, "details");
     const summary = el(details, "summary", "Captured definition");
     details.open = !record?.snippet;
+
     // A relationship can appear in both a selected path and same-object details.
     disclosures.set(JSON.stringify(["definition", context, rel.id, record?.id]), {
       details,
@@ -1043,6 +1299,7 @@ function evidence(
         record?.end,
       ],
     });
+
     const definition = el(details, "pre");
     occurrenceOffsets?.push(record?.start, record?.end);
     if (record?.start !== undefined && record.end !== undefined) {
@@ -1059,6 +1316,7 @@ function evidence(
         const range = document.createRange();
         range.setStart(text, record.start);
         range.setEnd(text, record.end);
+
         let highlight = evidenceHighlights.get(evidenceHighlightName);
         if (!highlight) {
           highlight = new Highlight();
@@ -1070,26 +1328,38 @@ function evidence(
         el(definition, "mark", sql.slice(record.start, record.end));
         definition.append(sql.slice(record.end));
       }
-    } else definition.textContent = sql;
+    } else {
+      definition.textContent = sql;
+    }
   }
+
   if (!records.length) {
     const def =
       rel.kind === "selects" && columns.has(rel.source)
         ? index.definition(index.owner(rel.source))
         : undefined;
-    if (def) capturedDefinition(def.ownerId, def.sql);
-    else el(proof, "p", "No SQL occurrence captured.", "muted");
+    if (def) {
+      capturedDefinition(def.ownerId, def.sql);
+    } else {
+      el(proof, "p", "No SQL occurrence captured.", "muted");
+    }
   }
+
   const snapshotRevision = hostedRevision;
   for (const rec of records) {
     el(proof, "small", label(rec.ownerId) + " · " + rec.provenance);
-    if (rec.snippet) el(proof, "pre", rec.snippet);
+    if (rec.snippet) {
+      el(proof, "pre", rec.snippet);
+    }
     const def = index.definition(rec.ownerId);
-    if (def) capturedDefinition(def.ownerId, def.sql, rec);
-    if (host && snapshotRevision !== undefined)
+    if (def) {
+      capturedDefinition(def.ownerId, def.sql, rec);
+    }
+    if (host && snapshotRevision !== undefined) {
       button(proof, "Open SQL in editor", () =>
         host.postMessage({ type: "openEvidence", evidenceId: rec.id, revision: snapshotRevision }),
       );
+    }
   }
 }
 
@@ -1100,30 +1370,43 @@ function searchCatalog(term: string) {
   const prefix = term.slice(0, dot);
   const singleDot = term.lastIndexOf(".") === dot;
   const quoted = term.includes('"');
+
   // Views often repeat the same column names across many relations.
   const names = new Set<string>();
   for (const name of columnNames) {
-    if (dot >= 0 && !name.includes(".")) continue;
+    if (dot >= 0 && !name.includes(".")) {
+      continue;
+    }
     if (foldCase(name).includes(term) || (quoted && foldCase(identifier(name)).includes(term))) {
       names.add(name);
     }
   }
+
   for (const object of data.objects) {
     const owner = foldCase(label(object.id));
     const columns = columnsByObject.get(object.id) ?? [];
     // A match spanning the separator must start in the owner or at the dot.
     const across = dot >= 0 && (singleDot ? owner.endsWith(prefix) : owner.includes(prefix));
     const whole = owner.includes(term);
-    if (!whole && !across && !names.size) continue;
+    if (!whole && !across && !names.size) {
+      continue;
+    }
+
     const hits = whole
       ? columns
-      : columns.filter(({ name }) =>
-          names.has(name) || (across && (owner + "." + foldCase(identifier(name))).includes(term)),
+      : columns.filter(
+          ({ name }) =>
+            names.has(name) ||
+            (across && (owner + "." + foldCase(identifier(name))).includes(term)),
         );
-    if (!whole && !hits.length) continue;
+    if (!whole && !hits.length) {
+      continue;
+    }
+
     visible.push(object);
     matches.set(object.id, hits);
   }
+
   return { term, visible, matches };
 }
 
@@ -1136,20 +1419,27 @@ function mountExplorer() {
   search.setAttribute("aria-label", search.placeholder);
   search.value = filter;
   const catalog = el(side, "div", undefined, "catalog");
+
   function selectResult(event: MouseEvent, id: string) {
     const pointer = event.detail > 0;
     const previous = event.currentTarget as HTMLButtonElement;
     const restoreFocus = !pointer && document.activeElement === previous;
-    if (pointer) previous.blur();
+    if (pointer) {
+      previous.blur();
+    }
+
     const expands = !filter && id !== objectId && !columns.has(id);
     const scrollLeft = catalog.scrollLeft;
     const offset = pointer
       ? previous.getBoundingClientRect().top - catalog.getBoundingClientRect().top
       : 0;
+
     openEndpoint(id);
     const nextCatalog = workspace.querySelector<HTMLElement>(".catalog");
     const selected = nextCatalog?.querySelector<HTMLButtonElement>('.entry[aria-pressed="true"]');
-    if (restoreFocus) selected?.focus();
+    if (restoreFocus) {
+      selected?.focus();
+    }
     if (pointer && nextCatalog && selected) {
       // Earlier rows can collapse, so anchor the selected result and leave room for its first new column.
       const { top, bottom } = selected.getBoundingClientRect();
@@ -1158,10 +1448,13 @@ function mountExplorer() {
       const visibleOffset = Math.max(0, nextCatalog.clientHeight - (resultBottom - top));
       nextCatalog.scrollTo(
         scrollLeft,
-        top - nextCatalog.getBoundingClientRect().top - Math.min(Math.max(0, offset), visibleOffset),
+        top -
+          nextCatalog.getBoundingClientRect().top -
+          Math.min(Math.max(0, offset), visibleOffset),
       );
     }
   }
+
   function appendColumns(row: HTMLElement, cols: Snapshot["columns"]) {
     for (const c of cols) {
       const cb = button(
@@ -1175,11 +1468,16 @@ function mountExplorer() {
       el(cb, "small", c.type);
     }
   }
+
   function list() {
     catalog.replaceChildren();
     const term = foldCase(filter);
-    if (!term) catalogMatches = undefined;
-    else if (catalogMatches?.term !== term) catalogMatches = searchCatalog(term);
+    if (!term) {
+      catalogMatches = undefined;
+    } else if (catalogMatches?.term !== term) {
+      catalogMatches = searchCatalog(term);
+    }
+
     const results = catalogMatches;
     catalogSections(catalog, results?.visible ?? data.objects, (group, o) => {
       const cols = (results?.matches ?? columnsByObject).get(o.id) ?? [];
@@ -1192,18 +1490,25 @@ function mountExplorer() {
         objectId === o.id && !columnId,
       );
       bindWorkspaceControl(object, JSON.stringify(["catalog", o.id]), [o.id]);
-      if (objectId === o.id || term) appendColumns(row, cols);
+      if (objectId === o.id || term) {
+        appendColumns(row, cols);
+      }
     });
-    if (!catalog.childElementCount) el(catalog, "p", "No matching objects or columns.", "muted");
+    if (!catalog.childElementCount) {
+      el(catalog, "p", "No matching objects or columns.", "muted");
+    }
   }
+
   list();
   search.oninput = () => {
     filter = search.value;
     list();
   };
+
   let expanded = objectId;
   let selected = columnId || objectId;
   const entry = (id: string) => workspaceControl(JSON.stringify(["catalog", id]));
+
   function update() {
     main.replaceChildren();
     const next = columnId || objectId;
@@ -1222,6 +1527,7 @@ function mountExplorer() {
     expanded = objectId;
     selected = next;
   }
+
   return { main, catalog, update };
 }
 
@@ -1231,31 +1537,45 @@ function explorer(main: HTMLElement) {
   const selectionHidden = visual && !visibleEndpoint(root);
   const endpointsVisible = (r: Relationship) =>
     visibleEndpoint(r.source) && visibleEndpoint(r.target);
+
   el(main, "small", columnId ? "Column" : objects.get(objectId)?.kind);
   const heading = el(main, "h2", label(root), "mono");
   heading.tabIndex = -1;
   bindWorkspaceControl(heading, JSON.stringify(["explorer-heading", root]), [root]);
+
   function exploreHop(id: string) {
     const column = columns.get(id);
     if (catalogMatches) {
       const visible = column
         ? catalogMatches.matches.get(column.objectId)?.includes(column)
         : catalogMatches.matches.has(id);
-      if (!visible) filter = "";
+      if (!visible) {
+        filter = "";
+      }
     }
+
     openEndpoint(id);
     const selected = workspaceControl(JSON.stringify(["catalog", id]))!;
     const nextCatalog = selected.closest(".catalog")!;
     const result = selected.getBoundingClientRect();
     const pane = nextCatalog.getBoundingClientRect();
-    if (result.bottom > pane.bottom) nextCatalog.scrollTop = result.top - pane.top;
+    if (result.bottom > pane.bottom) {
+      nextCatalog.scrollTop = result.top - pane.top;
+    }
+
     const nextHeading = workspaceControl(JSON.stringify(["explorer-heading", id]))!;
     nextHeading.focus({ preventScroll: true });
     nextHeading.scrollIntoView({ block: "start", inline: "nearest" });
   }
-  if (!columnId) objectDetail(main);
+
+  if (!columnId) {
+    objectDetail(main);
+  }
+
   const tools = el(main, "div", undefined, "tools");
-  if (visual && !columnId) objectVisibility(tools);
+  if (visual && !columnId) {
+    objectVisibility(tools);
+  }
   options(
     tools,
     "Direction",
@@ -1266,12 +1586,16 @@ function explorer(main: HTMLElement) {
     ],
     visual ? visualDirection : direction,
     (v) => {
-      if (visual) visualDirection = v as typeof visualDirection;
-      else direction = v as typeof direction;
+      if (visual) {
+        visualDirection = v as typeof visualDirection;
+      } else {
+        direction = v as typeof direction;
+      }
       selectedPath = undefined;
       draw(true);
     },
   );
+
   options(
     tools,
     "Depth",
@@ -1286,11 +1610,13 @@ function explorer(main: HTMLElement) {
       draw(true);
     },
   );
+
   const members = [
     objectId,
     ...(columnsByObject.get(objectId) ?? []).map((c) => c.id),
     ...data.objects.filter((o) => o.parentId === objectId).map((o) => o.id),
   ];
+
   function referencePaths(id: string, direction: Direction, limit: 1 | 2) {
     const crossesObjects = (r: Relationship) =>
       endpointObject(r.source).id !== endpointObject(r.target).id;
@@ -1300,6 +1626,7 @@ function explorer(main: HTMLElement) {
         visual ? p.every((r) => crossesObjects(r) && endpointsVisible(r)) : p.some(crossesObjects),
       );
   }
+
   const selectedDirection = visual ? visualDirection : direction;
   const directions: Direction[] =
     selectedDirection === "both" ? ["incoming", "outgoing"] : [selectedDirection];
@@ -1309,6 +1636,7 @@ function explorer(main: HTMLElement) {
         direction,
         paths: (columnId ? [root] : members).flatMap((id) => referencePaths(id, direction, depth)),
       }));
+
   if (selectedPath) {
     const { direction, hops } = selectedPath;
     const matches = (candidate: Relationship[]) =>
@@ -1326,13 +1654,17 @@ function explorer(main: HTMLElement) {
     const current = neighborhoods.find((n) => n.direction === direction)?.paths.find(matches);
     selectedPath = current ? { direction, hops: current.slice(0, hops.length) } : undefined;
   }
+
   const path = selectedPath?.hops ?? [];
   const endpoint = (rel: Relationship, direction: Direction) =>
     direction === "incoming" ? rel.source : rel.target;
   const pathKey = (value: Relationship[]) =>
     value.map((r) => [r.id, r.source, r.target, r.kind, r.constraintId, r.position]);
   const pathEndpoints = (value: Relationship[]) =>
-    value.flatMap((r) => (r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target]));
+    value.flatMap((r) =>
+      r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target],
+    );
+
   function renderDirection(direction: Direction, paths: Relationship[][]) {
     const selectedHops = selectedPath?.direction === direction ? path : [];
     const same = (a: Relationship[], b: Relationship[]) =>
@@ -1341,6 +1673,7 @@ function explorer(main: HTMLElement) {
       selectedPath = value.length ? { direction, hops: value } : undefined;
       draw(true);
     };
+
     if (visual) {
       const direct = [...new Set(paths.map((p) => p[0]).filter((r): r is Relationship => !!r))];
       const next = paths.filter((p) => p.length === 2);
@@ -1349,18 +1682,22 @@ function explorer(main: HTMLElement) {
             .filter((id) => id !== columnId)
             .flatMap((id) => referencePaths(id, direction, 1).map((p) => p[0]!))
         : [];
-      if (visualDirection === "both")
+
+      if (visualDirection === "both") {
         el(main, "h3", direction === "incoming" ? "Referenced by" : "Depends on");
+      }
       if (!paths.length && !context.length) {
         el(main, "p", "No visible " + direction + " reference paths.", "muted");
         return;
       }
+
       const pan = el(main, "div", undefined, "pan");
       const height = Math.max(145, Math.max(direct.length + context.length, next.length) * 48 + 55);
       const scene = svg(pan, "svg", {
         viewBox: "0 0 850 " + height,
         "aria-label": "Directed neighborhood",
       });
+
       const defs = svg(scene, "defs", {}),
         arrow = svg(defs, "marker", {
           id: "nh-arrow-" + direction,
@@ -1374,14 +1711,18 @@ function explorer(main: HTMLElement) {
       svg(arrow, "path", { d: "M0 0 L8 4 L0 8 Z", fill: "var(--wire)" });
       const wires = svg(scene, "g", {}),
         nodes = svg(scene, "g", {});
+
       const captions = [
         "Selection",
         direction === "incoming" ? "Direct references" : "Direct dependencies",
         "Second hop",
       ];
       [10, 295, 580].forEach((x, i) => {
-        if (i <= depth) svg(nodes, "text", { x, y: 18 }, captions[i]);
+        if (i <= depth) {
+          svg(nodes, "text", { x, y: 18 }, captions[i]);
+        }
       });
+
       function node(x: number, y: number, id: string, value: Relationship[], inactive = false) {
         const active = !value.length || value.every((r, i) => selectedHops[i]?.id === r.id);
         const g = svgButton(
@@ -1395,13 +1736,7 @@ function explorer(main: HTMLElement) {
             choose(value);
           },
           inactive || (path.length && !active) ? "dim" : "",
-          JSON.stringify([
-            inactive ? "context" : "node",
-            root,
-            direction,
-            id,
-            ...pathKey(value),
-          ]),
+          JSON.stringify([inactive ? "context" : "node", root, direction, id, ...pathKey(value)]),
           [root, id, ...pathEndpoints(value)],
         );
         svg(g, "rect", {
@@ -1413,6 +1748,7 @@ function explorer(main: HTMLElement) {
           fill: active ? "var(--active)" : "var(--surface)",
           stroke: active ? "var(--wire)" : "var(--rule)",
         });
+
         const name = label(id);
         svg(g, "text", { x: x + 9, y: y - 2 }, name.length > 29 ? name.slice(0, 28) + "…" : name);
         svg(
@@ -1422,6 +1758,7 @@ function explorer(main: HTMLElement) {
           columns.has(id) ? "column" : endpointObject(id).kind,
         );
       }
+
       function wire(x: number, y: number, toY: number, value: Relationship[]) {
         const start = x + 244,
           end = x + 285,
@@ -1443,6 +1780,7 @@ function explorer(main: HTMLElement) {
           end +
           " " +
           toY;
+
         const rel = value[value.length - 1]!;
         const g = svgButton(
           wires,
@@ -1461,6 +1799,7 @@ function explorer(main: HTMLElement) {
         });
         svg(g, "path", { d, class: "hit" });
       }
+
       const rootY = height / 2;
       node(10, rootY, root, []);
       for (const [i, rel] of direct.entries()) {
@@ -1468,8 +1807,10 @@ function explorer(main: HTMLElement) {
         wire(10, rootY, y, [rel]);
         node(295, y, endpoint(rel, direction), [rel]);
       }
-      for (const [i, rel] of context.entries())
+      for (const [i, rel] of context.entries()) {
         node(295, 50 + (i + direct.length) * 48, endpoint(rel, direction), [rel], true);
+      }
+
       for (const [i, p] of next.entries()) {
         const y = 50 + i * 48;
         wire(295, 50 + direct.indexOf(p[0]!) * 48, y, p);
@@ -1479,28 +1820,39 @@ function explorer(main: HTMLElement) {
       for (const p of paths) {
         const row = el(main, "div", undefined, "path");
         p.forEach((rel, i) => {
-          if (i) el(row, "span", direction === "incoming" ? "←" : "→");
+          if (i) {
+            el(row, "span", direction === "incoming" ? "←" : "→");
+          }
           const value = p.slice(0, i + 1);
           const control = button(
             row,
             label(endpoint(rel, direction)),
-            (event) => activateWorkspaceControl(control, event.detail === 0, () => choose(value), true),
+            (event) =>
+              activateWorkspaceControl(control, event.detail === 0, () => choose(value), true),
             "",
             same(selectedHops, value),
           );
-          bindWorkspaceControl(
-            control,
-            JSON.stringify(["path", root, direction, pathKey(p), i]),
-            [root, ...pathEndpoints(p)],
-          );
+          bindWorkspaceControl(control, JSON.stringify(["path", root, direction, pathKey(p), i]), [
+            root,
+            ...pathEndpoints(p),
+          ]);
         });
       }
     }
-    if (!paths.length) el(main, "p", "No " + direction + " reference paths.", "muted");
-    else if (!path.length) el(main, "p", "Select a reference to inspect its evidence.", "muted");
+    if (!paths.length) {
+      el(main, "p", "No " + direction + " reference paths.", "muted");
+    } else if (!path.length) {
+      el(main, "p", "Select a reference to inspect its evidence.", "muted");
+    }
   }
-  if (selectionHidden) el(main, "p", "The selection is hidden in diagrams.", "muted");
-  for (const { direction, paths } of neighborhoods) renderDirection(direction, paths);
+
+  if (selectionHidden) {
+    el(main, "p", "The selection is hidden in diagrams.", "muted");
+  }
+  for (const { direction, paths } of neighborhoods) {
+    renderDirection(direction, paths);
+  }
+
   if (selectedPath) {
     const { direction, hops } = selectedPath;
     el(main, "h3", "Selected path");
@@ -1517,6 +1869,7 @@ function explorer(main: HTMLElement) {
       evidence(main, rel, "hop " + i);
     }
   }
+
   const definition = index.definition(root);
   const unresolved = data.diagnostics.unresolved.filter((ref) => ref.ownerId === root);
   if (unresolved.length) {
@@ -1524,11 +1877,15 @@ function explorer(main: HTMLElement) {
     el(section, "h3", "Unresolved references");
     for (const ref of unresolved) {
       el(section, "p", ref.identifier + " · " + ref.reason);
-      if (ref.snippet) el(section, "pre", ref.snippet);
-      if (ref.candidateIds?.length)
+      if (ref.snippet) {
+        el(section, "pre", ref.snippet);
+      }
+      if (ref.candidateIds?.length) {
         el(section, "small", "Candidates: " + ref.candidateIds.map(label).join(", "));
+      }
     }
   }
+
   if (definition) {
     const details = el(main, "details");
     const summary = el(details, "summary", "Captured SQL");
@@ -1540,21 +1897,27 @@ function explorer(main: HTMLElement) {
       signature: [definition.sql],
     });
   }
+
   const keyPairs = index.foreignKey(root);
   if (keyPairs.length) {
     el(main, "h3", "Foreign key columns");
-    for (const rel of keyPairs) evidence(main, rel, "foreign key");
+    for (const rel of keyPairs) {
+      evidence(main, rel, "foreign key");
+    }
   }
+
   const locals = columnId
-    ? index.columnReferences(columnId).filter(
-        (r) => index.owner(r.source) === objectId && index.owner(r.target) === objectId,
-      )
+    ? index
+        .columnReferences(columnId)
+        .filter((r) => index.owner(r.source) === objectId && index.owner(r.target) === objectId)
     : index.localReferences(objectId);
   if (locals.length) {
     const details = el(main, "details");
     const summary = el(details, "summary", "Same-object details (" + locals.length + ")");
     const occurrenceOffsets: (number | undefined)[] = [];
-    for (const r of locals) evidence(details, r, "same object", occurrenceOffsets);
+    for (const r of locals) {
+      evidence(details, r, "same object", occurrenceOffsets);
+    }
     disclosures.set(JSON.stringify(["same object", root]), {
       details,
       summary,
