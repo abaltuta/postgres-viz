@@ -4,7 +4,27 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 mod declarations;
+#[cfg(test)]
+#[path = "../../../bench/scoped.rs"]
+mod scoped_bench;
 mod sql;
+
+#[test]
+fn scoped_reads_preserve_column_evidence_and_suppress_table_fallback() {
+    let body = "BEGIN WITH src AS (SELECT actor FROM s.events) INSERT INTO s.events(actor) SELECT actor FROM src; END";
+    let cap = super::tests::fixture("plpgsql", body);
+    let changes = super::analyze(&super::query::Catalog::new(&cap), &mut Parser::new()).unwrap();
+    assert_eq!(changes.fallbacks, 0);
+    let mut ids: Vec<_> = changes.edges.iter().map(|edge| text(edge, "id")).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["inserts|f2|c2", "reads|f2|c2"]);
+    assert!(
+        changes
+            .proofs
+            .iter()
+            .any(|p| p["relationshipId"] == "reads|f2|c2")
+    );
+}
 
 fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -544,10 +564,15 @@ impl State<'_, '_> {
             if source.delta != 0 || dynamic {
                 return None;
             }
-            self.scoped_query(parser, &source)?;
-        } else {
-            self.statements(&tree, &source)?;
+            // Assignment rewriting can change the text even with a zero offset.
+            let tree = if input == source.evidence.sql {
+                tree
+            } else {
+                parser.sql(source.evidence.sql)?
+            };
+            return self.scoped_query(parser, &source, &tree);
         }
+        self.statements(&tree, &source)?;
         if dynamic {
             let arg = &tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"][0]["ResTarget"]["val"];
             if let Some(command) = arg["A_Const"]["sval"]["sval"].as_str() {
@@ -575,7 +600,7 @@ impl State<'_, '_> {
         Some(())
     }
 
-    fn scoped_query(&mut self, parser: &mut Parser, src: &Source) -> Option<()> {
+    fn scoped_query(&mut self, parser: &mut Parser, src: &Source, tree: &Value) -> Option<()> {
         let mut r = self.routine.clone();
         r["body"] = src.evidence.sql.into();
         r["plVariables"] = json!(self.variables);
@@ -598,10 +623,11 @@ impl State<'_, '_> {
         r["argNames"] = names.into();
         r["argRelations"] = relations.into();
         let mut result = Changes::default();
-        super::query::routine(
+        super::query::routine_tree(
             self.catalog,
             parser,
             &r,
+            tree,
             &mut result,
             &mut Default::default(),
         )?;
@@ -615,12 +641,8 @@ impl State<'_, '_> {
                 }
                 continue;
             }
-            if let Some(column) = array(&self.capture.snapshot["columns"])
-                .iter()
-                .find(|c| c["id"] == target)
-            {
-                self.precise
-                    .insert((kind.into(), column["objectId"].as_str()?.into()));
+            if let Some(parent) = self.catalog.column_parent(target) {
+                self.precise.insert((kind.into(), parent.into()));
             }
             self.edge(kind, target, edge["provenance"].as_str()?);
         }

@@ -163,6 +163,10 @@ impl<'c> Catalog<'c> {
             .get_or_init(|| references::Relations::new(self.capture))
     }
 
+    pub(super) fn column_parent(&self, id: &str) -> Option<&'c str> {
+        self.indexes().parents.get(id).copied()
+    }
+
     fn indexes(&self) -> &Indexes<'c> {
         self.indexes.get_or_init(|| {
             let mut base: HashMap<_, Rc<Vec<Slot>>> = HashMap::new();
@@ -810,8 +814,19 @@ pub(super) fn routine(
     changes: &mut Changes,
     existing: &mut AddedEdges,
 ) -> Option<()> {
+    let tree = p.sql(field(r, "body"))?;
+    routine_tree(catalog, p, r, &tree, changes, existing)
+}
+
+pub(super) fn routine_tree(
+    catalog: &Catalog,
+    p: &mut Parser,
+    r: &Value,
+    tree: &Value,
+    changes: &mut Changes,
+    existing: &mut AddedEdges,
+) -> Option<()> {
     let src = field(r, "body");
-    let tree = p.sql(src)?;
     let mut a = Resolver::new(catalog, r, Mode::Routine, src, p, changes, existing)?;
     for stmt in list(&tree["stmts"]) {
         a.statement(&stmt["stmt"])?;
