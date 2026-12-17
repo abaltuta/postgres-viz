@@ -13,14 +13,22 @@ for (const tc of readerCases) {
   const parts = tc.path.split(".");
   const key = parts.pop()!;
   let parent = input as unknown as Record<string, unknown>;
-  for (const part of parts) parent = parent[part] as Record<string, unknown>;
-  if ("value" in tc) parent[key] = tc.value;
-  else {
-    if (tc.rename) parent[tc.rename] = parent[key];
+  for (const part of parts) {
+    parent = parent[part] as Record<string, unknown>;
+  }
+  if ("value" in tc) {
+    parent[key] = tc.value;
+  } else {
+    if (tc.rename) {
+      parent[tc.rename] = parent[key];
+    }
     delete parent[key];
   }
-  if (tc.valid) assert.doesNotThrow(() => readSnapshot(input), tc.path);
-  else assert.throws(() => readSnapshot(input), /invalid snapshot/i, tc.path);
+  if (tc.valid) {
+    assert.doesNotThrow(() => readSnapshot(input), tc.path);
+  } else {
+    assert.throws(() => readSnapshot(input), /invalid snapshot/i, tc.path);
+  }
 }
 const oldProcedure = {
   ...fixture,
@@ -66,7 +74,10 @@ assert.deepEqual(occurrences.evidenceFor({ ...reads, id: "absent" }), []);
 assert.deepEqual(occurrences.evidenceFor(reads), [fixture.evidence[0], repeated]);
 assert.deepEqual(occurrences.evidenceFor(reads), [fixture.evidence[0], repeated]);
 assert.deepEqual(index.evidenceFor(reads), [fixture.evidence[0]]);
-assert.equal(index.definition("f"), fixture.definitions.find((d) => d.ownerId === "f"));
+assert.equal(
+  index.definition("f"),
+  fixture.definitions.find((d) => d.ownerId === "f"),
+);
 const dependency = readSnapshot({
   ...fixture,
   relationships: [
@@ -88,8 +99,14 @@ const policy = readSnapshot({
   ],
 });
 const policyIndex = new SnapshotIndex(policy);
-assert.deepEqual(policyIndex.localReferences("t").map((edge) => edge.id), ["fk", "policy-read"]);
-assert.deepEqual(policyIndex.foreignKey("k").map((edge) => edge.id), ["fk"]);
+assert.deepEqual(
+  policyIndex.localReferences("t").map((edge) => edge.id),
+  ["fk", "policy-read"],
+);
+assert.deepEqual(
+  policyIndex.foreignKey("k").map((edge) => edge.id),
+  ["fk"],
+);
 assert.deepEqual(policyIndex.foreignKey("policy"), []);
 assert(policyIndex.columnReferences("a").some((edge) => edge.id === "policy-read"));
 assert(policyIndex.neighborhood("f", "incoming", 1).some(([edge]) => edge?.id === "policy-call"));

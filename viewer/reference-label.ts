@@ -6,15 +6,21 @@ export function identifier(name: string): string {
 
 function routineName(name: string): string {
   // Only the identity argument suffix is SQL-formatted. The raw name can contain parentheses.
-  if (!name.endsWith(")")) return identifier(name);
+  if (!name.endsWith(")")) {
+    return identifier(name);
+  }
   let depth = 1;
   let quoted = false;
   for (let i = name.length - 2; i >= 0; i--) {
-    if (name[i] === '"') quoted = !quoted;
-    else if (!quoted && name[i] === ")") depth++;
-    else if (!quoted && name[i] === "(") {
+    if (name[i] === '"') {
+      quoted = !quoted;
+    } else if (!quoted && name[i] === ")") {
+      depth++;
+    } else if (!quoted && name[i] === "(") {
       depth--;
-      if (depth === 0) return identifier(name.slice(0, i)) + name.slice(i);
+      if (depth === 0) {
+        return identifier(name.slice(0, i)) + name.slice(i);
+      }
     }
   }
   return identifier(name);
@@ -30,7 +36,9 @@ export function objectLabel(
       ? objects.get(obj.parentId)
       : undefined;
   const parts = qualified ? [identifier(parent?.schema ?? obj.schema)] : [];
-  if (parent) parts.push(identifier(parent.name));
+  if (parent) {
+    parts.push(identifier(parent.name));
+  }
   parts.push(
     obj.kind === "function" || obj.kind === "procedure"
       ? routineName(obj.name)
@@ -45,7 +53,9 @@ export function referenceLabel(
   columns: ReadonlyMap<string, Snapshot["columns"][number]>,
 ): string {
   const col = columns.get(id);
-  if (col) return referenceLabel(col.objectId, objects, columns) + "." + identifier(col.name);
+  if (col) {
+    return referenceLabel(col.objectId, objects, columns) + "." + identifier(col.name);
+  }
   const obj = objects.get(id);
   return obj ? objectLabel(obj, objects, true) : id;
 }

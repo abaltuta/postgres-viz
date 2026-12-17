@@ -306,14 +306,22 @@ const individualMappings = [
 ] as const;
 
 const folds = new Map<string, string>();
-for (const [first, last, stride, delta] of ranges)
-  for (let point: number = first; point <= last; point += stride)
+for (const [first, last, stride, delta] of ranges) {
+  for (let point: number = first; point <= last; point += stride) {
     folds.set(String.fromCodePoint(point), String.fromCodePoint(point + delta));
-for (const [point, folded] of individualMappings) folds.set(String.fromCodePoint(point), folded);
+  }
+}
+for (const [point, folded] of individualMappings) {
+  folds.set(String.fromCodePoint(point), folded);
+}
 
 export function foldCase(value: string) {
-  if (!/[\u0080-\uffff]/.test(value)) return value.toLowerCase();
+  if (!/[\u0080-\uffff]/.test(value)) {
+    return value.toLowerCase();
+  }
   let folded = "";
-  for (const character of value) folded += folds.get(character) ?? character;
+  for (const character of value) {
+    folded += folds.get(character) ?? character;
+  }
   return folded;
 }

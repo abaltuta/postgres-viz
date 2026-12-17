@@ -6,16 +6,19 @@ export const examples = ["simple", "commerce", "routines"] as const;
 
 export function checkExample(name: (typeof examples)[number], snapshot: Snapshot) {
   const index = new SnapshotIndex(snapshot);
+
   function object(schema: string, name: string) {
     const matches = snapshot.objects.filter((o) => o.schema === schema && o.name === name);
     assert.equal(matches.length, 1, `expected one ${schema}.${name}`);
     return matches[0]!.id;
   }
+
   function column(schema: string, relation: string, name: string) {
     const result = index.findColumn(schema, relation, name);
     assert.ok(result, `missing ${schema}.${relation}.${name}`);
     return result.id;
   }
+
   if (name === "routines") {
     const procedure = snapshot.objects.find(
       (o) => o.kind === "procedure" && o.name.startsWith("post_deltas("),
@@ -24,6 +27,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
       (o) => o.kind === "function" && o.name.startsWith("account_deltas("),
     );
     assert.ok(procedure && callee, "expected both routine identities");
+
     const paths = index.neighborhood(column("ledger", "entries", "account_id"), "incoming", 2);
     assert.ok(
       paths.some(([read, call]) => read?.source === callee.id && call?.source === procedure.id),
@@ -38,6 +42,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
       ),
       "constant EXECUTE target",
     );
+
     assert.equal(
       index.columnReferences(column("ledger", "pending", "delta")).length,
       0,
@@ -49,6 +54,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
     );
     return;
   }
+
   const simple = name === "simple";
   const schema = simple ? "ledger" : "billing";
   const total = column(schema, "invoices", "total");
@@ -57,6 +63,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
     simple ? "invoice_total(bigint)" : "invoice_total(bigint, bigint)",
   );
   const view = simple ? object(schema, "invoice_summary") : object("reporting", "open_invoices");
+
   const path = index
     .neighborhood(total, "incoming", 2)
     .find(
@@ -68,6 +75,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
     path.map((e) => e.kind),
     ["reads", "calls"],
   );
+
   for (const edge of path) {
     const evidence = snapshot.evidence.find((e) => e.relationshipId === edge.id);
     assert.ok(evidence, "missing SQL evidence for " + edge.id);
@@ -78,15 +86,18 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
     index.columnReferences(column(schema, "invoices", simple ? "private_note" : "Internal.Note")),
     [],
   );
+
   if (simple) {
     assert.equal(snapshot.columns.length, 4);
     assert.equal(snapshot.objects.length, 4);
     assert.deepEqual(snapshot.diagnostics.unresolved, []);
     return;
   }
+
   const tables = snapshot.objects.filter((o) => o.kind === "table");
   assert.equal(new Set(tables.map((o) => o.schema)).size, 10);
   assert.equal(tables.length, 50);
+
   const fk = snapshot.relationships.filter(
     (e) => e.kind === "fk" && e.source === column("billing", "invoices", "order_id"),
   );
@@ -101,6 +112,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
       [column("billing", "invoices", "order_id"), column("sales", "orders", "id")],
     ],
   );
+
   const net = object("billing", "net(numeric)");
   const closeRun = object("reporting", "close_run(IN bigint)");
   assert.ok(
@@ -117,12 +129,14 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
     "procedure",
     "Procedures must retain their PostgreSQL object type",
   );
+
   const indexId = object("billing", "invoice_open_amount");
   const targets = (source: string, kind: string) =>
     snapshot.relationships
       .filter((e) => e.source === source && e.kind === kind)
       .map((e) => e.target)
       .sort();
+
   assert.deepEqual(
     targets(routine, "calls"),
     [net],
@@ -138,6 +152,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
     [total, column("billing", "invoices", "paid")].sort(),
     "index expression and predicate must retain both column dependencies",
   );
+
   const indexCall = snapshot.relationships.find((e) => e.source === indexId && e.target === net)!;
   const indexProof = snapshot.evidence.find((e) => e.relationshipId === indexCall.id);
   assert.equal(indexProof?.ownerId, indexId);
@@ -148,6 +163,7 @@ export function checkExample(name: (typeof examples)[number], snapshot: Snapshot
   assert.deepEqual(targets(object("billing", "credit_added"), "executes"), [
     object("reporting", "record_credit()"),
   ]);
+
   const triggerFunction = object("reporting", "record_credit()");
   assert.ok(
     snapshot.relationships.some(
