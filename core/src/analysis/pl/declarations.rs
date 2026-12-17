@@ -123,7 +123,6 @@ pub(super) fn scan(body: &str, spans: &[[usize; 2]]) -> Option<Vec<Declaration>>
 
 pub(super) struct RowTypes<'c> {
     capture: &'c Capture,
-    first: OnceCell<(String, Candidates<'c>)>,
     all: OnceCell<HashMap<&'c str, Candidates<'c>>>,
 }
 
@@ -137,7 +136,6 @@ impl<'c> RowTypes<'c> {
     pub(super) fn new(c: &'c Capture) -> Self {
         Self {
             capture: c,
-            first: OnceCell::new(),
             all: OnceCell::new(),
         }
     }
@@ -154,20 +152,6 @@ impl<'c> RowTypes<'c> {
     }
 
     fn candidates(&self, name: &str) -> Option<&Candidates<'c>> {
-        // A single type needs just one scan, even for thousands of locals.
-        // Build the full index only once a second type is requested.
-        let (first, rows) = self.first.get_or_init(|| {
-            let mut rows = Candidates::default();
-            for (key, row) in self.entries() {
-                if key == name {
-                    rows.add(row);
-                }
-            }
-            (name.to_owned(), rows)
-        });
-        if first == name {
-            return Some(rows);
-        }
         self.all
             .get_or_init(|| {
                 let mut index = HashMap::<_, Candidates>::new();
@@ -237,7 +221,9 @@ fn row_types_respect_schema_visibility_and_ambiguity() {
     let decls = scan(body, &Parser::new().scan(body).unwrap()).unwrap();
     let mut routine = cap.metadata[0].1.clone();
     let types = RowTypes::new(&cap);
+    assert!(types.all.get().is_none());
     assert_eq!(types.resolve(&routine, &decls[2]), None);
+    assert!(types.all.get().unwrap().contains_key("events"));
     assert_eq!(types.resolve(&routine, &decls[0]), None);
     routine["searchPath"] = serde_json::json!(["other", "s"]);
     assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r2"));
