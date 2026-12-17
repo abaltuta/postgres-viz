@@ -8,7 +8,6 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token};
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
 
 #[cfg(test)]
 #[path = "../../bench/projection.rs"]
@@ -290,40 +289,11 @@ fn table_like_text_outside_final_table_token_is_not_reused() {
     }
 }
 
-enum ColumnGroup<'a> {
-    Contiguous(&'a [Value]),
-    Scattered(Vec<&'a Value>),
-}
-
-impl<'a> ColumnGroup<'a> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Contiguous(columns) => columns.len(),
-            Self::Scattered(columns) => columns.len(),
-        }
-    }
-
-    fn at(&self, index: usize) -> &'a Value {
-        match self {
-            Self::Contiguous(columns) => &columns[index],
-            Self::Scattered(columns) => columns[index],
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &'a Value> {
-        let (contiguous, scattered): (&[Value], &[&Value]) = match self {
-            Self::Contiguous(columns) => (columns, &[]),
-            Self::Scattered(columns) => (&[], columns),
-        };
-        contiguous.iter().chain(scattered.iter().copied())
-    }
-}
-
 struct Catalog<'a> {
     objects: HashMap<&'a str, &'a Value>,
     relations: HashMap<(&'a str, &'a str), &'a str>,
     visible: HashMap<&'a str, &'a str>,
-    columns: HashMap<&'a str, ColumnGroup<'a>>,
+    columns: HashMap<&'a str, Vec<&'a Value>>,
     named_columns: HashMap<&'a str, HashMap<&'a str, &'a Value>>,
     dependencies: HashSet<(&'a str, &'a str)>,
     set_ops: HashSet<&'a str>,
@@ -349,30 +319,11 @@ impl<'a> Catalog<'a> {
                     .insert((text(obj, "schema"), text(obj, "name")), id);
             }
         }
-        let mut columns = s["columns"].as_array()?.as_slice();
-        while let Some((first, rest)) = columns.split_first() {
-            let owner = text(first, "objectId");
-            let end = rest
-                .iter()
-                .position(|column| text(column, "objectId") != owner)
-                .map_or(columns.len(), |index| index + 1);
-            let (run, rest) = columns.split_at(end);
-            match c.columns.entry(owner) {
-                Entry::Vacant(entry) => {
-                    entry.insert(ColumnGroup::Contiguous(run));
-                }
-                Entry::Occupied(mut entry) => {
-                    // Capture sorts by owner, but other inputs can interleave them.
-                    let group = entry.get_mut();
-                    match group {
-                        ColumnGroup::Contiguous(first) => {
-                            *group = ColumnGroup::Scattered(first.iter().chain(run).collect());
-                        }
-                        ColumnGroup::Scattered(columns) => columns.extend(run),
-                    }
-                }
-            }
-            columns = rest;
+        for column in s["columns"].as_array()? {
+            c.columns
+                .entry(text(column, "objectId"))
+                .or_default()
+                .push(column);
         }
         for edge in s["relationships"].as_array()? {
             if text(edge, "kind") == "selects" && text(edge, "provenance") == "catalog" {
@@ -566,7 +517,7 @@ fn bind<'a: 'b, 'b>(
     c.named_columns.entry(rel).or_insert_with(|| {
         columns
             .iter()
-            .map(|col| (text(col, "name"), &col["id"]))
+            .map(|&col| (text(col, "name"), &col["id"]))
             .collect()
     });
     Some(Binding {
@@ -789,7 +740,7 @@ fn view<'a>(
         return None;
     }
     for (i, item) in select.projection.iter().enumerate() {
-        let output = v.catalog.columns[owner].at(i);
+        let output = v.catalog.columns[owner][i];
         if output["position"].as_u64() != Some((i + 1) as u64) {
             return None;
         }
