@@ -1,4 +1,3 @@
-use super::procedure_ids;
 use crate::wire::{
     Record,
     value::{JsonValue, Kind},
@@ -45,28 +44,6 @@ impl<'a> Node<'a> {
             unreachable!()
         };
         &mut fields[field_index(*record, key).unwrap()]
-    }
-
-    pub(super) fn normalize_procedures(&mut self) {
-        let mut objects = self.slot("objects").take().unwrap();
-        let procedures = procedure_ids(self);
-        if !procedures.is_empty() {
-            let Self::Array(rows) = &mut objects else {
-                unreachable!()
-            };
-            for row in rows {
-                if row["kind"].as_str() == Some("function")
-                    && procedures.contains(row["id"].as_str().unwrap())
-                {
-                    if let Self::SharedObject(record, fields, offset) = row {
-                        let end = *offset + record.fields().len();
-                        *row = Self::Object(*record, fields[*offset..end].to_vec());
-                    }
-                    *row.slot("kind") = Some(Self::String(Cow::Borrowed("procedure")));
-                }
-            }
-        }
-        *self.slot("objects") = Some(objects);
     }
 
     pub(super) fn redact(&mut self) {

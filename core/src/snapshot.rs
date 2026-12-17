@@ -414,10 +414,9 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
 }
 
 fn read_validated(bytes: &[u8], content: SnapshotContent) -> Result<Node<'_>, String> {
-    let mut snapshot = borrowed::decode(bytes, content)
+    let snapshot = borrowed::decode(bytes, content)
         .map_err(|error| format!("invalid snapshot JSON: {error}"))?;
     validate_snapshot(&snapshot)?;
-    snapshot.normalize_procedures();
     Ok(snapshot)
 }
 
@@ -427,34 +426,6 @@ pub fn validate_for_open(bytes: &[u8]) -> Result<(), String> {
 
 pub fn read(bytes: &[u8]) -> Result<Value, String> {
     Ok(read_validated(bytes, SnapshotContent::Full)?.to_value())
-}
-
-fn procedure_ids<'a>(s: &'a Node<'_>) -> HashSet<&'a str> {
-    rows(s, "definitions")
-        .iter()
-        .filter(|&d| {
-            let mut words = field(d, "sql").split_ascii_whitespace();
-            let mut next_is =
-                |want: &str| words.next().is_some_and(|x| x.eq_ignore_ascii_case(want));
-            if !next_is("create") {
-                return false;
-            }
-            let next = words.next().unwrap_or("");
-            let keyword = if next.eq_ignore_ascii_case("or")
-                && words
-                    .next()
-                    .is_some_and(|w| w.eq_ignore_ascii_case("replace"))
-            {
-                words.next().unwrap_or("")
-            } else {
-                next
-            };
-            keyword.eq_ignore_ascii_case("procedure")
-                && (words.next().is_some()
-                    || field(d, "sql").ends_with(|c: char| c.is_ascii_whitespace()))
-        })
-        .map(|d| field(d, "ownerId"))
-        .collect()
 }
 
 pub struct Query<'a>(Node<'a>, &'a std::path::Path);

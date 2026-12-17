@@ -20,23 +20,33 @@ fn refs(
 }
 
 #[test]
-fn clipping_checks_postgres_type_nodes_and_unicode_escape_literals() {
-    let mut s = read(COMMERCE).unwrap();
+fn column_lookup_prefers_exact_names_before_clipping_at_utf8_boundaries() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    let prefix = "a".repeat(62);
+    snapshot["columns"][0]["name"] = json!(format!("{prefix}é"));
+    snapshot["columns"][1]["name"] = json!(prefix);
+    for (suffix, expected) in [("é", "a"), ("界", "b")] {
+        let selector = format!(r#"billing."Invoices".{prefix}{suffix}"#);
+        let output = refs(&snapshot, &selector, true, "incoming", 1, true).unwrap();
+        let report: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["column"]["id"], expected);
+    }
+}
+
+#[test]
+fn column_lookup_clips_each_qualified_identifier() {
+    let mut snapshot = read(COMMERCE).unwrap();
     let name = "a".repeat(63);
-    s["columns"][0]["name"] = json!(name);
-    s["columns"][1]["type"] = json!(format!("unsyntax!!!!{}", "x".repeat(64)));
-    s["objects"][1]["name"] = json!(format!("invoice_total(x {}.name%TYPE)", "z".repeat(64)));
-    assert!(
-        refs(
-            &s,
-            &format!("billing.\"Invoices\".{name}z"),
-            true,
-            "incoming",
-            1,
-            true
-        )
-        .is_ok()
-    );
+    snapshot["objects"][0]["schema"] = json!(name);
+    snapshot["objects"][0]["name"] = json!(name);
+    snapshot["columns"][0]["name"] = json!(name);
+    let selector = format!("{name}x.{name}y.{name}z");
+    assert!(refs(&snapshot, &selector, true, "incoming", 1, true).is_ok());
+}
+
+#[test]
+fn column_lookup_decodes_unicode_escape_literals() {
+    let s = read(COMMERCE).unwrap();
     let col = r#"billing."Invoices".U&"!006demo" UESCAPE E'!'"#;
     assert!(refs(&s, col, true, "incoming", 1, true).is_ok());
 }
@@ -253,13 +263,15 @@ fn mismatched_compact_record_keeps_named_fields_and_validation_order() {
 }
 
 #[test]
-fn snapshot_and_refs_follow_go_wire_order_and_escaping() {
+fn snapshot_and_refs_use_json_strings_and_preserve_field_order() {
     let s = json!({"format":"postgres-viz","version":1,"capturedAt":"2025-01-01T00:00:00Z",
-        "database":"<>&\n\u{001c}\u{2028}\u{2029}é","schemas":{"include":null,"exclude":[]},
+        "database":"</script>&\n\u{001c}\u{2028}\u{2029}é","schemas":{"include":null,"exclude":[]},
         "objects":[{"id":"a","kind":"table","name":"orders","schema":"s","detail":""}],
         "columns":[],"relationships":[],"definitions":[],"evidence":[],"diagnostics":{"unresolved":[],"warnings":[]}});
     let expected = concat!(
-        r#"{"format":"postgres-viz","version":1,"capturedAt":"2025-01-01T00:00:00Z","database":"\u003c\u003e\u0026\n\u001c\u2028\u2029é","schemas":{"include":null,"exclude":[]},"objects":[{"id":"a","schema":"s","name":"orders","kind":"table"}],"columns":[],"relationships":[],"definitions":[],"evidence":[],"diagnostics":{"warnings":[],"unresolved":[]}}"#,
+        r#"{"format":"postgres-viz","version":1,"capturedAt":"2025-01-01T00:00:00Z","database":"</script>&\n\u001c"#,
+        "\u{2028}\u{2029}",
+        r#"é","schemas":{"include":null,"exclude":[]},"objects":[{"id":"a","schema":"s","name":"orders","kind":"table"}],"columns":[],"relationships":[],"definitions":[],"evidence":[],"diagnostics":{"warnings":[],"unresolved":[]}}"#,
         "\n"
     );
     let mut buffer = Vec::new();
@@ -272,7 +284,9 @@ fn snapshot_and_refs_follow_go_wire_order_and_escaping() {
     assert_eq!(
         refs(&s, "s.orders", false, "incoming", 2, true).unwrap(),
         concat!(
-            r#"{"database":"\u003c\u003e\u0026\n\u001c\u2028\u2029é","object":{"id":"a","schema":"s","name":"orders","kind":"table"},"paths":[]}"#,
+            r#"{"database":"</script>&\n\u001c"#,
+            "\u{2028}\u{2029}",
+            r#"é","object":{"id":"a","schema":"s","name":"orders","kind":"table"},"paths":[]}"#,
             "\n"
         )
     );
@@ -695,7 +709,7 @@ fn reports_match_normalized_snapshots_and_preserve_reference_evidence() {
     let query = read_query(bytes).unwrap();
     assert_eq!(
         query.find("Invoice_Total").unwrap(),
-        "procedure\tbilling.invoice_total()\n"
+        "function\tbilling.invoice_total()\n"
     );
     let subject = "billing.invoice_total()";
     let refs_json = query.refs(subject, false, "outgoing", 2, true).unwrap();
@@ -761,7 +775,7 @@ fn redact_and_validate_graph() {
     let mut s = read(COMMERCE).unwrap();
     s["databaseIdentity"] = json!("f".repeat(64));
     s["objects"][0]["detail"] = json!("private");
-    s["definitions"][0]["sql"] = json!("CrEaTe Or RePlAcE PrOcEdUrE billing.invoice_total()");
+    s["objects"][1]["kind"] = json!("procedure");
     let input = serde_json::to_vec(&s).unwrap();
     let mut out = Vec::new();
     read_structure(&input).unwrap().write(&mut out).unwrap();

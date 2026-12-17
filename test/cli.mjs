@@ -437,6 +437,7 @@ try {
   const procedure = legacy.objects.find((object) => object.kind === "procedure");
   procedure.kind = "function";
   await writeFile(after, JSON.stringify(legacy));
+  assert.equal(compare(routines, "--check").status, 2);
   const stripped = join(cwd, "legacy-structure.pgviz.json");
   assert.equal(run("export-structure", after, "--out", stripped).status, 0);
   const legacyDiff = compare(stripped, "--check", "--json");

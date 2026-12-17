@@ -158,17 +158,23 @@ pub(super) fn endpoint<'a, V: JsonValue>(
     worker: &std::path::Path,
 ) -> Result<&'a V, String> {
     if column {
-        let [schema, table, column] = column_names(s, selector, worker)?;
-        return rows(s, "columns")
-            .iter()
-            .rev()
-            .find(|&c| {
+        let mut names = column_names(selector, worker)?;
+        let lookup = |[schema, table, column]: &[String; 3]| {
+            rows(s, "columns").iter().rev().find(|&c| {
                 let parent = labels.objects[field(c, "objectId")];
                 field(parent, "schema") == schema
                     && field(parent, "name") == table
                     && field(c, "name") == column
             })
-            .ok_or_else(|| format!("column not found: {selector}"));
+        };
+        let mut found = lookup(&names);
+        if found.is_none() && names.iter().any(|name| name.len() > 63) {
+            for name in &mut names {
+                name.truncate(name.floor_char_boundary(63));
+            }
+            found = lookup(&names);
+        }
+        return found.ok_or_else(|| format!("column not found: {selector}"));
     }
     let missing = || format!("object not found: {selector}");
     if let Some(raw) = selector.strip_prefix("@id:") {

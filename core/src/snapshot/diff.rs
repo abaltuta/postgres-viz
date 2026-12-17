@@ -554,14 +554,15 @@ mod tests {
     }
 
     #[test]
-    fn compares_normalized_procedures_and_optional_relationship_fields() {
+    fn compares_explicit_routine_kinds_and_normalizes_optional_relationship_fields() {
         let mut before = snapshot();
         before["definitions"] = json!([{"ownerId":"f1","sql":"CREATE PROCEDURE f(int)"}]);
         let mut after = before.clone();
-        after["objects"][4]["kind"] = json!("procedure");
         after["relationships"][0]["position"] = json!(0);
         after["relationships"][0]["constraintId"] = json!("");
         assert!(!compare(&before, &after, true).1);
+        after["objects"][4]["kind"] = json!("procedure");
+        assert!(compare(&before, &after, true).1);
     }
 
     #[test]

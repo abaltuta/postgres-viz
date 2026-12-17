@@ -1,6 +1,4 @@
-use super::{field, rows};
 use crate::analysis::parser::Parser;
-use crate::wire::value::JsonValue;
 use std::sync::LazyLock;
 // Preserve Unicode 15 case folding for snapshot searches.
 pub(super) fn assigned(c: char) -> bool {
@@ -138,122 +136,10 @@ fn qualified(input: &str, parser: &mut Parser) -> Option<[String; 3]> {
     tail.is_empty().then_some(names)
 }
 
-// pg_query clips parsed names. Inspect original tokens only at positions the
-// AST identifies as type names, excluding argument names and type modifiers.
-fn long_type_ids(spelling: &str, routine: bool, parser: &mut Parser) -> bool {
-    if spelling.len() <= 63 {
-        return false;
-    }
-    let sql = if routine {
-        format!("CREATE FUNCTION f{spelling} RETURNS integer LANGUAGE sql AS 'SELECT 1'")
-    } else {
-        format!("SELECT CAST(NULL AS {spelling})")
-    };
-    let Some(tree) = parser.sql(&sql) else {
-        return false;
-    };
-    let [stmt] = tree["stmts"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    else {
-        return false;
-    };
-    let stmt = &stmt["stmt"];
-    let mut names = Vec::new();
-    if routine {
-        names.extend(
-            rows(&stmt["CreateFunctionStmt"], "parameters")
-                .iter()
-                .map(|p| &p["FunctionParameter"]["argType"]),
-        );
-    } else {
-        names
-            .push(&stmt["SelectStmt"]["targetList"][0]["ResTarget"]["val"]["TypeCast"]["typeName"]);
-    }
-    let Some(tokens) = parser.scan(&sql) else {
-        return false;
-    };
-    for typ in names {
-        if typ["pct_type"] == true {
-            continue;
-        }
-        let Some(loc) = typ["location"].as_u64() else {
-            continue;
-        };
-        let Ok(mut i) = tokens.binary_search_by_key(&(loc as usize), |t| t[0]) else {
-            continue;
-        };
-        while let Some(&[start, end]) = tokens.get(i) {
-            let raw = &sql[start..end];
-            let after = if raw.starts_with("U&\"") || raw.starts_with("u&\"") {
-                let Some((name, rest)) = unicode_ident(&sql[start..], parser) else {
-                    break;
-                };
-                if name.len() > 63 {
-                    return true;
-                }
-                sql.len() - rest.len()
-            } else {
-                let decoded = if raw.starts_with('"') {
-                    quoted(raw, '"').map(|(name, _)| name)
-                } else {
-                    None
-                };
-                if decoded.as_deref().unwrap_or(raw).len() > 63 {
-                    return true;
-                }
-                end
-            };
-            while i < tokens.len() && tokens[i][0] < after {
-                i += 1;
-            }
-            let Some(&[dot_start, dot_end]) = tokens.get(i) else {
-                break;
-            };
-            if &sql[dot_start..dot_end] != "." || !sql[after..dot_start].chars().all(ws) {
-                break;
-            }
-            i += 1;
-            if let Some(next) = tokens.get(i)
-                && !sql[dot_end..next[0]].chars().all(ws)
-            {
-                break;
-            }
-        }
-    }
-    false
-}
-
 pub(super) fn column_names(
-    s: &impl JsonValue,
     selector: &str,
     worker: &std::path::Path,
 ) -> Result<[String; 3], String> {
-    let mut parser = Parser::with_worker(0, worker);
-    let mut names = qualified(selector, &mut parser)
-        .ok_or("--column expects a SQL-qualified schema.table.column")?;
-    if names.iter().any(|n| n.len() > 63) {
-        let long = field(s, "database").len() > 63
-            || rows(s, "objects").iter().any(|o| {
-                let name = field(o, "name");
-                let (raw, args) = if matches!(field(o, "kind"), "function" | "procedure") {
-                    signature(name)
-                } else {
-                    (name, "")
-                };
-                raw.len() > 63
-                    || field(o, "schema").len() > 63
-                    || long_type_ids(args, true, &mut parser)
-            })
-            || rows(s, "columns").iter().any(|c| {
-                field(c, "name").len() > 63 || long_type_ids(field(c, "type"), false, &mut parser)
-            });
-        if !long {
-            for n in &mut names {
-                n.truncate(n.floor_char_boundary(63));
-            }
-        }
-    }
-    Ok(names)
+    qualified(selector, &mut Parser::with_worker(0, worker))
+        .ok_or_else(|| "--column expects a SQL-qualified schema.table.column".into())
 }

@@ -30,16 +30,12 @@ for (const tc of readerCases) {
     assert.throws(() => readSnapshot(input), /invalid snapshot/i, tc.path);
   }
 }
-const oldProcedure = {
-  ...fixture,
-  definitions: fixture.definitions.map((d) =>
-    d.ownerId === "f"
-      ? { ...d, sql: "CREATE OR REPLACE PROCEDURE billing.adjust() LANGUAGE sql AS $$SELECT 1$$" }
-      : d,
-  ),
-};
-assert.equal(readSnapshot(oldProcedure).objects.find((o) => o.id === "f")?.kind, "procedure");
-assert.equal(oldProcedure.objects.find((o) => o.id === "f")?.kind, "function");
+const routine = structuredClone(fixture);
+routine.definitions.find((d) => d.ownerId === "f")!.sql =
+  "CREATE OR REPLACE PROCEDURE billing.adjust() LANGUAGE sql AS $$SELECT 1$$";
+assert.equal(readSnapshot(routine).objects.find((o) => o.id === "f")?.kind, "function");
+routine.objects.find((o) => o.id === "f")!.kind = "procedure";
+assert.equal(readSnapshot(routine).objects.find((o) => o.id === "f")?.kind, "procedure");
 assert.deepEqual(readSnapshot(JSON.parse(JSON.stringify(fixture))), fixture);
 assert.throws(() => readSnapshot({ ...fixture, version: 2 }), /version.*2/i);
 assert.throws(() => readSnapshot({ graph: { nodes: [], edges: [] } }), /legacy.*evidence/i);

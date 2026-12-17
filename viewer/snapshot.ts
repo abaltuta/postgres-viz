@@ -355,24 +355,5 @@ export function readSnapshot(value: unknown): Snapshot {
     }
   }
 
-  const snapshot = value as Snapshot;
-  // Early v1 captures labeled procedures as functions. PostgreSQL's captured
-  // CREATE statement distinguishes them even when the original DB is offline.
-  const procedures = new Set<string>();
-  for (const [id, sql] of definitions) {
-    if (
-      objects.get(id) === "function" &&
-      /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s/i.test(sql)
-    ) {
-      procedures.add(id);
-    }
-  }
-
-  if (!procedures.size) {
-    return snapshot;
-  }
-  return {
-    ...snapshot,
-    objects: snapshot.objects.map((o) => (procedures.has(o.id) ? { ...o, kind: "procedure" } : o)),
-  };
+  return value as Snapshot;
 }

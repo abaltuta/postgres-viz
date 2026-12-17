@@ -344,14 +344,6 @@ impl Rows {
         Ok(())
     }
 
-    fn reserve(&mut self, category: &str, count: usize) {
-        if category == "edge_count" {
-            self.edges.reserve(count);
-        } else {
-            self.columns.reserve(count);
-        }
-    }
-
     fn sort(&mut self) {
         sort_catalog_rows(&mut self.columns, |row| {
             (field(row, "objectId"), row["position"].as_i64())
@@ -427,11 +419,6 @@ impl Rows {
 
     fn add(&mut self, category: &str, mut value: Value) -> Result<(), String> {
         match category {
-            "edge_count" | "column_count" => {
-                if let Some(n @ 1..=1_048_576) = value.as_u64() {
-                    self.reserve(category, n as usize);
-                }
-            }
             "object" => {
                 let object = value.as_object_mut().ok_or("invalid catalog object")?;
                 for key in ["parentId", "detail"] {
@@ -637,7 +624,11 @@ mod tests {
         crate::snapshot::validate(&capture.snapshot).unwrap();
         let output = crate::wire::marshal_snapshot(&capture.snapshot);
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains(r#""columns":[{"id":"c1_2","objectId":"r1","name":"x\u2028","type":"integer","position":2}]"#));
+        assert!(output.contains(concat!(
+            r#""columns":[{"id":"c1_2","objectId":"r1","name":"x"#,
+            "\u{2028}",
+            r#"","type":"integer","position":2}]"#
+        )));
         assert!(output.contains(r#""relationships":[{"id":"fk:1:0","source":"c1_2","target":"c1_2","kind":"fk","provenance":"catalog","constraintId":"k1","position":1}]"#));
     }
 

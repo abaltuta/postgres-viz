@@ -151,52 +151,8 @@ impl Record {
     }
 }
 
-// encoding/json escapes HTML punctuation and both JavaScript line separators.
-// Copy all intervening bytes together, including UTF-8 text in SQL definitions.
-fn string<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
-    w.write_all(b"\"")?;
-    let b = s.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < b.len() {
-        let mut control = *b"\\u0000";
-        let escaped: &[u8] = match b[i] {
-            b'"' => br#"\""#,
-            b'\\' => br"\\",
-            b'\t' => br"\t",
-            b'\n' => br"\n",
-            b'\r' => br"\r",
-            8 => br"\b",
-            12 => br"\f",
-            b'<' => br"\u003c",
-            b'>' => br"\u003e",
-            b'&' => br"\u0026",
-            n @ 0..=31 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                control[4] = HEX[usize::from(n / 16)];
-                control[5] = HEX[usize::from(n % 16)];
-                &control
-            }
-            0xe2 if b[i..].starts_with(&[0xe2, 0x80, 0xa8]) => br"\u2028",
-            0xe2 if b[i..].starts_with(&[0xe2, 0x80, 0xa9]) => br"\u2029",
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        w.write_all(&b[start..i])?;
-        w.write_all(escaped)?;
-        i += if b[i] == 0xe2 { 3 } else { 1 };
-        start = i;
-    }
-    w.write_all(&b[start..])?;
-    w.write_all(b"\"")
-}
-
 pub(crate) fn json_string(s: &str) -> String {
-    let mut buf = Vec::new();
-    string(&mut buf, s).expect("in-memory JSON writer");
-    String::from_utf8(buf).expect("JSON is UTF-8")
+    serde_json::to_string(s).expect("strings serialize to JSON")
 }
 
 fn value<W: Write>(w: &mut W, v: &impl JsonValue, record: Option<Record>) -> io::Result<()> {
@@ -213,7 +169,7 @@ fn value<W: Write>(w: &mut W, v: &impl JsonValue, record: Option<Record>) -> io:
         }
         Kind::Object => record.expect("validated snapshot record").write(w, v),
         Kind::Null => w.write_all(b"null"),
-        Kind::String(s) => string(w, s),
+        Kind::String(s) => serde_json::to_writer(w, s).map_err(io::Error::from),
         Kind::Number(n) => write!(
             w,
             "{}",

@@ -412,8 +412,6 @@ UNION ALL SELECT DISTINCT 'series_overload_view',jsonb_build_object('id',d.sourc
   FROM expression_links d JOIN pg_proc p ON p.oid=d.func
   JOIN pg_namespace n ON n.oid=p.pronamespace
   WHERE d.classid='pg_rewrite'::regclass AND d.refclassid='pg_proc'::regclass AND d.kind='calls' AND p.proname='generate_series'
-UNION ALL SELECT 'column_count',to_jsonb(count(*)) FROM cols
-UNION ALL SELECT 'edge_count',to_jsonb((SELECT count(*) FROM edges)+(SELECT coalesce(sum(cardinality(conkey)),0) FROM fk))
 UNION ALL SELECT 'constraint_index',jsonb_build_object('id','k'||k.oid,'sql',pg_get_indexdef(i.indexrelid,0,true))
   FROM cons k JOIN pg_index i ON i.indexrelid=k.conindid
   WHERE k.contype='x' AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL)
