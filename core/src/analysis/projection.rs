@@ -4,9 +4,8 @@ use sqlparser::ast::{
     SelectItem, SetExpr, Statement, TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token};
+use sqlparser::tokenizer::Location;
 use std::borrow::Cow;
 
 #[cfg(test)]
@@ -227,7 +226,7 @@ fn normalizes_and_truncates_source_lines_by_character() {
 }
 
 #[test]
-fn repeated_numbered_tables_rebind_through_catalog() {
+fn numbered_tables_have_distinct_lineage_and_evidence() {
     let input = Capture {
         deferred: Default::default(),
         version: 160000,
@@ -260,33 +259,15 @@ fn repeated_numbered_tables_rebind_through_catalog() {
             .as_str()
             .unwrap()
     };
-    let mut parser = ViewParser::default();
-    assert_eq!(parser.parse(sql(0)).unwrap().1, None);
-    assert_eq!(parser.parse(sql(1)).unwrap().1, Some("tbl_10"));
     let (rels, proofs) = analyze(&input).unwrap();
     assert_eq!(rels[0]["id"], "selects|x1|a1");
     assert_eq!(rels[1]["id"], "selects|y1|b1");
     assert_eq!(proofs[0]["start"], 14);
+    assert_eq!(proofs[0]["relationshipId"], "selects|x|a1");
+    assert_eq!(proofs[0]["snippet"], sql(0));
     assert_eq!(proofs[1]["start"], 14);
     assert_eq!(proofs[1]["relationshipId"], "selects|y|b1");
     assert_eq!(proofs[1]["snippet"], sql(1));
-}
-
-#[test]
-fn table_like_text_outside_final_table_token_is_not_reused() {
-    let mut parser = ViewParser::default();
-    for sql in [
-        "SELECT id FROM s.tbl_1 -- tbl_1;",
-        "SELECT id FROM s.tbl_1 -- tbl_2;",
-        "SELECT id FROM s.tbl_1 t_1;",
-        "SELECT id FROM s.tbl_1 t_2;",
-        "SELECT id FROM s.\"tbl_1\";",
-        "SELECT id FROM s.\"tbl_2\";",
-        "SELECT id FROM s.tbl_1 CROSS JOIN s.tbl_3;",
-        "SELECT id FROM s.tbl_1 CROSS JOIN s.tbl_4;",
-    ] {
-        assert_eq!(parser.parse(sql).unwrap().1, None);
-    }
 }
 
 struct Catalog<'a> {
@@ -483,11 +464,7 @@ struct Binding<'a> {
     name: &'a str,
 }
 
-fn bind<'a: 'b, 'b>(
-    c: &mut Catalog<'a>,
-    from: &'b TableFactor,
-    table_name: Option<&str>,
-) -> Option<Binding<'b>> {
+fn bind<'a: 'b, 'b>(c: &mut Catalog<'a>, from: &'b TableFactor) -> Option<Binding<'b>> {
     let TableFactor::Table {
         name,
         alias,
@@ -502,7 +479,7 @@ fn bind<'a: 'b, 'b>(
     let rel = match name.0.as_slice() {
         [schema, table] => *c.relations.get(&(
             schema.as_ident()?.value.as_str(),
-            table_name.unwrap_or(table.as_ident()?.value.as_str()),
+            table.as_ident()?.value.as_str(),
         ))?,
         [table] => *c.visible.get(table.as_ident()?.value.as_str())?,
         _ => return None,
@@ -573,85 +550,20 @@ impl<'a, 'b> View<'a, 'b> {
     }
 }
 
-#[derive(Default)]
-struct ViewParser<'a> {
-    ast: Vec<Statement>,
-    table_prefix: Option<(&'a str, usize)>,
-}
-
-fn numbered_table(sql: &str) -> Option<(&str, &str)> {
-    let body = sql.strip_suffix(';')?;
-    let prefix = body.trim_end_matches(|c: char| c.is_ascii_digit());
-    (prefix.ends_with('_') && prefix != body).then_some((prefix, body))
-}
-
-fn numbered_table_prefix<'a>(sql: &'a str, ast: &[Statement]) -> Option<(&'a str, usize)> {
-    let (prefix, body) = numbered_table(sql)?;
-    let [Statement::Query(q)] = ast else {
-        return None;
-    };
-    let SetExpr::Select(select) = q.body.as_ref() else {
-        return None;
-    };
-    let [from] = select.from.as_slice() else {
-        return None;
-    };
-    let TableFactor::Table {
-        name, alias: None, ..
-    } = &from.relation
-    else {
-        return None;
-    };
-    let [_, table] = name.0.as_slice() else {
-        return None;
-    };
-    let table = table.as_ident()?;
-    let line = body.rsplit('\n').next()?;
-    let end = Location::new(
-        body.split('\n').count() as u64,
-        line.chars().count() as u64 + 1,
-    );
-    if !from.joins.is_empty() || table.quote_style.is_some() || table.span.end != end {
-        return None;
-    }
-    let before_table = body.strip_suffix(&table.value)?;
-    Some((prefix, before_table.len()))
-}
-
-impl<'a> ViewParser<'a> {
-    fn parse(&mut self, sql: &'a str) -> Option<(&[Statement], Option<&'a str>)> {
-        // The reused prefix includes every expression and its original span.
-        // Only the final table identifier changes, and bind resolves it anew.
-        if let Some((cached_prefix, start)) = self.table_prefix
-            && let Some((prefix, body)) = numbered_table(sql)
-            && prefix == cached_prefix
-            && let Some(table) = body.get(start..)
-            && table.len() <= 63
-            && matches!(Token::make_word(table, None), Token::Word(word) if word.keyword == Keyword::NoKeyword)
-        {
-            return Some((&self.ast, Some(table)));
-        }
-        self.ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
-        self.table_prefix = numbered_table_prefix(sql, &self.ast);
-        Some((&self.ast, None))
-    }
-}
-
-fn view<'a>(
+fn view(
     c: &mut Catalog<'_>,
     owner: &str,
-    sql: &'a str,
+    sql: &str,
     edges: &mut Vec<Value>,
     proofs: &mut Vec<Value>,
-    parser: &mut ViewParser<'a>,
 ) -> Option<()> {
     // PostgreSQL deparses views to one SELECT. Very large definitions use the
     // existing parser worker, which enforces a hard deadline.
     if sql.len() > 64 * 1024 {
         return None;
     }
-    let (ast, table_name) = parser.parse(sql)?;
-    let [Statement::Query(q)] = ast else {
+    let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let [Statement::Query(q)] = ast.as_slice() else {
         return None;
     };
     if q.with.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || !q.locks.is_empty() {
@@ -723,9 +635,9 @@ fn view<'a>(
         if !v.tables.is_empty() && !from.joins.is_empty() {
             return None;
         }
-        v.tables.push(bind(v.catalog, &from.relation, table_name)?);
+        v.tables.push(bind(v.catalog, &from.relation)?);
         for join in &from.joins {
-            v.tables.push(bind(v.catalog, &join.relation, None)?);
+            v.tables.push(bind(v.catalog, &join.relation)?);
             match &join.join_operator {
                 JoinOperator::Join(JoinConstraint::On(on))
                 | JoinOperator::Inner(JoinConstraint::On(on)) => {
@@ -776,19 +688,11 @@ pub(crate) fn analyze(input: &Capture) -> Option<Records> {
         return Some((edges, proofs));
     }
     let mut catalog = Catalog::new(input)?;
-    let mut parser = ViewParser::default();
     for def in definitions {
         let owner = text(def, "ownerId");
         let sql = text(def, "sql");
         match text(*catalog.objects.get(owner)?, "kind") {
-            "view" | "matview" => view(
-                &mut catalog,
-                owner,
-                sql,
-                &mut edges,
-                &mut proofs,
-                &mut parser,
-            )?,
+            "view" | "matview" => view(&mut catalog, owner, sql, &mut edges, &mut proofs)?,
             "function" | "procedure" | "index" | "policy" | "trigger" => {}
             _ => return None,
         }
