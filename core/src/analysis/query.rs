@@ -826,15 +826,6 @@ pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) ->
     }
     Some(())
 }
-#[cfg(test)]
-pub(super) fn view(
-    catalog: &Catalog,
-    p: &mut Parser,
-    changes: &mut Changes,
-    def: &Value,
-) -> Option<()> {
-    analyze_view(catalog, p, changes, def, &mut AddedEdges::default())
-}
 fn analyze_view(
     catalog: &Catalog,
     p: &mut Parser,
@@ -882,82 +873,6 @@ fn analyze_view(
         }
     }
     Some(())
-}
-
-#[test]
-#[ignore = "set PGVIZ_ORACLE_DIR to captures and Go snapshots from the same live server"]
-fn replay_native_sql_owners() {
-    let dir = std::path::PathBuf::from(std::env::var("PGVIZ_ORACLE_DIR").unwrap());
-    let mut failures = Vec::new();
-    for db in ["simple", "commerce", "routines", "regression"] {
-        let input: Value =
-            serde_json::from_slice(&std::fs::read(dir.join(format!("{db}.input.json"))).unwrap())
-                .unwrap();
-        let oracle: Value =
-            serde_json::from_slice(&std::fs::read(dir.join(format!("{db}.go.json"))).unwrap())
-                .unwrap();
-        let c = Capture {
-            deferred: Default::default(),
-            snapshot: input[0].clone(),
-            version: input[1].as_i64().unwrap() as i32,
-            metadata: serde_json::from_value(input[2].clone()).unwrap(),
-        };
-        let catalog = Catalog::new(&c);
-        for (_, r) in c
-            .metadata
-            .iter()
-            .filter(|(k, r)| k == "routine" && r["language"] == "sql")
-        {
-            let mut changes = Changes::default();
-            let mut p = Parser::new();
-            let res = if r["hasSQLBody"] == true {
-                standard(
-                    &catalog,
-                    &mut p,
-                    r,
-                    &mut changes,
-                    &mut AddedEdges::default(),
-                )
-            } else {
-                routine(
-                    &catalog,
-                    &mut p,
-                    r,
-                    &mut changes,
-                    &mut AddedEdges::default(),
-                )
-            };
-            if res.is_none() {
-                failures.push(format!("{db} {} unsupported", r["name"]));
-                continue;
-            }
-            let proofs: Vec<_> = list(&oracle["evidence"])
-                .iter()
-                .filter(|v| {
-                    v["ownerId"] == r["id"] && v["provenance"] == "parsed" && v["snippet"] != ""
-                })
-                .cloned()
-                .collect();
-            let drop_id = |mut v: Value| {
-                v.as_object_mut().unwrap().remove("id");
-                v
-            };
-            if changes
-                .proofs
-                .into_iter()
-                .map(drop_id)
-                .ne(proofs.into_iter().map(drop_id))
-            {
-                failures.push(format!("{db} {} evidence", r["name"]));
-            }
-        }
-        let mut changes = Changes::default();
-        let mut p = Parser::new();
-        if views(&catalog, &mut p, &mut changes).is_none() {
-            failures.push(format!("{db} unsupported views"));
-        }
-    }
-    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]

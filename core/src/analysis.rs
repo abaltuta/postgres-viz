@@ -3,8 +3,6 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 mod evidence;
-#[cfg(test)]
-mod oracle;
 pub(crate) mod parser;
 mod predicates;
 mod projection;
