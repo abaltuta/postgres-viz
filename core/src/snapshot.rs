@@ -6,7 +6,6 @@ use crate::wire::{
     value::{JsonValue, Kind},
 };
 use borrowed::{Node, SnapshotContent};
-use selectors::quote;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -261,7 +260,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
             _ => Identifier::Object,
         };
         if id.is_empty() || ids.insert(id, entry).is_some() || !OBJECT_KINDS.contains(&kind) {
-            return Err(format!("invalid object {}", quote(id)));
+            return Err(format!("invalid object {}", wire::json_string(id)));
         }
     }
     for o in objects_rows {
@@ -272,7 +271,10 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
                     "index" | "constraint" | "trigger" | "policy"
                 ))
         {
-            return Err(format!("invalid parent for {}", quote(field(o, "id"))));
+            return Err(format!(
+                "invalid parent for {}",
+                wire::json_string(field(o, "id"))
+            ));
         }
     }
     let mut previous = ("", 0);
@@ -286,7 +288,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
             || !matches!(ids.get(owner), Some(Identifier::Relation))
             || pos < 1
         {
-            return Err(format!("invalid column {}", quote(id)));
+            return Err(format!("invalid column {}", wire::json_string(id)));
         }
         let position = (owner, pos);
         let unique = match &mut positions {
@@ -308,7 +310,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
             }
         };
         if !unique {
-            return Err(format!("invalid column {}", quote(id)));
+            return Err(format!("invalid column {}", wire::json_string(id)));
         }
     }
     let origin = |r: &V| matches!(field(r, "provenance"), "catalog" | "parsed" | "fallback");
@@ -323,7 +325,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
             || !origin(r)
             || !EDGE_KINDS.contains(&kind)
         {
-            return Err(format!("invalid relationship {}", quote(id)));
+            return Err(format!("invalid relationship {}", wire::json_string(id)));
         }
         if kind == "fk" {
             let constraint = field(r, "constraintId");
@@ -333,17 +335,20 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
                 Some(Identifier::Column(b)),
             ) = (ids.get(constraint), ids.get(source), ids.get(target))
             else {
-                return Err(format!("invalid foreign key {}", quote(id)));
+                return Err(format!("invalid foreign key {}", wire::json_string(id)));
             };
             let pos = number(&r["position"]).unwrap_or(0);
             let (first, seen) = fks
                 .entry(constraint)
                 .or_insert_with(|| (*b, HashSet::new()));
             if parent != a || pos < 1 {
-                return Err(format!("invalid foreign key {}", quote(id)));
+                return Err(format!("invalid foreign key {}", wire::json_string(id)));
             }
             if first != b || !seen.insert(pos) {
-                return Err(format!("invalid foreign key mapping {}", quote(constraint)));
+                return Err(format!(
+                    "invalid foreign key mapping {}",
+                    wire::json_string(constraint)
+                ));
             }
         }
     }
@@ -360,7 +365,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
                 .insert(owner, field(d, "sql").encode_utf16().count() as i64)
                 .is_some()
         {
-            return Err(format!("invalid definition {}", quote(owner)));
+            return Err(format!("invalid definition {}", wire::json_string(owner)));
         }
     }
     for e in evidence_rows {
@@ -376,7 +381,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
             )
             || !origin(e)
         {
-            return Err(format!("invalid evidence {}", quote(id)));
+            return Err(format!("invalid evidence {}", wire::json_string(id)));
         }
         match (number(&e["start"]), number(&e["end"])) {
             (None, None) => (),
@@ -384,7 +389,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
             _ => {
                 return Err(format!(
                     "invalid evidence range on {}",
-                    quote(field(e, "id"))
+                    wire::json_string(field(e, "id"))
                 ));
             }
         }
@@ -398,7 +403,10 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
         }
         for id in rows(d, "candidateIds").iter().map(|v| v.as_str().unwrap()) {
             if !ids.get(id).is_some_and(Identifier::is_endpoint) {
-                return Err(format!("unknown diagnostic candidate {}", quote(id)));
+                return Err(format!(
+                    "unknown diagnostic candidate {}",
+                    wire::json_string(id)
+                ));
             }
         }
     }
@@ -463,7 +471,7 @@ impl Query<'_> {
         direction: &str,
         depth: usize,
         json_output: bool,
-    ) -> Result<String, Vec<u8>> {
+    ) -> Result<String, String> {
         query::refs(
             &self.0,
             self.1,
@@ -483,7 +491,7 @@ impl Query<'_> {
         depth: Option<usize>,
         json_output: bool,
         options: ImpactOptions<'_>,
-    ) -> Result<String, Vec<u8>> {
+    ) -> Result<String, String> {
         impact::impact(
             &self.0,
             self.1,

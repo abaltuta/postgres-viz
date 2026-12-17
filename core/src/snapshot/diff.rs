@@ -1,6 +1,5 @@
-use super::{
-    JsonValue, Node, SnapshotContent, field, number, read_validated, rows, selectors::quote,
-};
+use super::{JsonValue, Node, SnapshotContent, field, number, read_validated, rows};
+use crate::wire::json_string;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -29,8 +28,8 @@ impl fmt::Display for ObjectName<'_> {
             out,
             "{} {}.{}",
             self.kind,
-            quote(self.schema),
-            quote(self.name)
+            json_string(self.schema),
+            json_string(self.name)
         )
     }
 }
@@ -60,7 +59,7 @@ struct ColumnName<'a> {
 
 impl fmt::Display for ColumnName<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}.{}", self.owner, quote(self.name))
+        write!(out, "{}.{}", self.owner, json_string(self.name))
     }
 }
 
@@ -79,7 +78,7 @@ impl fmt::Display for Column<'_> {
             out,
             "{} {} (position {})",
             self.name,
-            quote(self.data_type),
+            json_string(self.data_type),
             self.position
         )
     }

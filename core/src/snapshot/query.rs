@@ -9,8 +9,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-// Go 1.26 and the viewer use Unicode 15. caseless also covers characters
-// assigned in Unicode 16, which were still uncased in the snapshot tools.
 fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
     if s.is_ascii() {
         if !s.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -111,7 +109,7 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
             || fold(field(row, "name"), &mut folded).contains(term)
         {
             let selector = if duplicates[label.as_str()] > 1 {
-                format!("@id:{}", quote(id))
+                format!("@id:{}", json_string(id))
             } else {
                 label.clone()
             };
@@ -136,7 +134,7 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
     let mut out = String::new();
     for (selector, kind) in matches {
         if selector.contains(['\t', '\r', '\n']) {
-            writeln!(out, "{kind}\t@{}", quote(&selector)).unwrap();
+            writeln!(out, "{kind}\t@{}", json_string(&selector)).unwrap();
         } else {
             writeln!(out, "{kind}\t{selector}").unwrap();
         }
@@ -144,26 +142,25 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub(super) fn selector_bytes(selector: &str, column: bool) -> Result<Cow<'_, [u8]>, Vec<u8>> {
-    if selector.starts_with('@') && (column || !selector.starts_with("@id:")) {
-        Ok(Cow::Owned(
-            unquote(&selector[1..]).ok_or("invalid escaped selector")?,
-        ))
-    } else {
-        Ok(Cow::Borrowed(selector.as_bytes()))
+pub(super) fn decode_selector(selector: &str, column: bool) -> Result<Cow<'_, str>, String> {
+    if let Some(raw) = selector.strip_prefix('@')
+        && (column || !raw.starts_with("id:"))
+    {
+        return serde_json::from_str(raw)
+            .map(Cow::Owned)
+            .map_err(|_| "invalid escaped selector".into());
     }
+    Ok(Cow::Borrowed(selector))
 }
 
 pub(super) fn endpoint<'a, V: JsonValue>(
     s: &'a V,
     labels: &Labels<'a, V>,
-    selector: &[u8],
+    selector: &str,
     column: bool,
     worker: &std::path::Path,
-) -> Result<&'a V, Vec<u8>> {
+) -> Result<&'a V, String> {
     if column {
-        let selector = std::str::from_utf8(selector)
-            .map_err(|_| "--column expects a SQL-qualified schema.table.column")?;
         let [schema, table, column] = column_names(s, selector, worker)?;
         return rows(s, "columns")
             .iter()
@@ -174,29 +171,28 @@ pub(super) fn endpoint<'a, V: JsonValue>(
                     && field(parent, "name") == table
                     && field(c, "name") == column
             })
-            .ok_or_else(|| format!("column not found: {selector}").into_bytes());
+            .ok_or_else(|| format!("column not found: {selector}"));
     }
-    let missing = || [b"object not found: ".as_slice(), selector].concat();
-    if let Some(raw) = selector.strip_prefix(b"@id:") {
-        let id = unquote_bytes(raw)
-            .filter(|s| !s.is_empty())
+    let missing = || format!("object not found: {selector}");
+    if let Some(raw) = selector.strip_prefix("@id:") {
+        let id = serde_json::from_str::<String>(raw)
+            .ok()
+            .filter(|id| !id.is_empty())
             .ok_or("invalid object ID selector")?;
-        let id = std::str::from_utf8(&id).map_err(|_| missing())?;
-        return labels.objects.get(id).copied().ok_or_else(missing);
+        return labels.objects.get(id.as_str()).copied().ok_or_else(missing);
     }
     let mut matches = rows(s, "objects").iter().filter_map(|o| {
         let label = labels.object(o);
-        (label.as_bytes() == selector).then_some((o, label))
+        (label == selector).then_some((o, label))
     });
     let (object, label) = matches.next().ok_or_else(missing)?;
     if let Some((other, _)) = matches.next() {
         return Err(format!(
             "ambiguous object label {} ({} and {})",
-            quote(&label),
+            json_string(&label),
             field(object, "kind"),
             field(other, "kind")
-        )
-        .into_bytes());
+        ));
     }
     Ok(object)
 }
@@ -300,9 +296,9 @@ pub(super) fn refs(
     direction: &str,
     depth: usize,
     json_output: bool,
-) -> Result<String, Vec<u8>> {
-    let bytes = selector_bytes(selector, column)?;
-    if bytes.is_empty() {
+) -> Result<String, String> {
+    let selector = decode_selector(selector, column)?;
+    if selector.is_empty() {
         return Err("refs requires exactly one of --column or --object".into());
     }
     if !matches!(direction, "incoming" | "outgoing") {
@@ -312,7 +308,7 @@ pub(super) fn refs(
         return Err("--depth must be 1 or 2".into());
     }
     let labels = Labels::new(s);
-    let selected = endpoint(s, &labels, &bytes, column, worker)?;
+    let selected = endpoint(s, &labels, &selector, column, worker)?;
     let id = field(selected, "id");
     let (from, to) = if direction == "outgoing" {
         ("source", "target")

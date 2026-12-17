@@ -15,7 +15,7 @@ fn refs(
     direction: &str,
     depth: usize,
     json: bool,
-) -> Result<String, Vec<u8>> {
+) -> Result<String, String> {
     query::refs(
         s,
         std::path::Path::new(""),
@@ -169,52 +169,78 @@ fn column_positions_are_unique_per_owner_in_any_row_order() {
 }
 
 #[test]
-fn selector_unicode_and_quoted_id_match_native_unicode_15() {
+fn json_selectors_round_trip_through_find_refs_and_impact() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["objects"].as_array_mut().unwrap().extend([
+        json!({"id":"a\u{7}💡", "schema":"s","name":"duplicate","kind":"table"}),
+        json!({"id":"z", "schema":"s","name":"duplicate","kind":"view"}),
+        json!({"id":"odd", "schema":"s","name":"odd\n\u{b}💡","kind":"table"}),
+    ]);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let query = read_query(&bytes).unwrap();
+    for (term, escaped, id) in [
+        ("duplicate", r#"@id:"a\u0007\ud83d\udca1""#, "a\u{7}💡"),
+        ("odd", r#"@"s.\"odd\n\u000b\ud83d\udca1\"""#, "odd"),
+    ] {
+        let found = query.find(term).unwrap();
+        let selector = found.lines().next().unwrap().split_once('\t').unwrap().1;
+        for input in [selector, escaped] {
+            let refs = query.refs(input, false, "incoming", 1, true).unwrap();
+            let impact = query
+                .impact(input, false, "incoming", None, true, Default::default())
+                .unwrap();
+            for output in [refs, impact] {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&output).unwrap()["object"]["id"],
+                    id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selectors_reject_non_json_literals() {
     let s = read(COMMERCE).unwrap();
-    assert_eq!(
-        refs(&s, "@bad", false, "bad", 0, true).unwrap_err(),
-        b"invalid escaped selector"
-    );
+    for literal in [
+        "'f'",
+        "`f`",
+        "bad",
+        "null",
+        r#""\xff""#,
+        r#""\141""#,
+        r#""\a""#,
+        r#""\v""#,
+        r#""\U00000066""#,
+        r#""\ud800""#,
+        r#""f"x"#,
+    ] {
+        assert_eq!(
+            refs(&s, &format!("@{literal}"), false, "bad", 0, true).unwrap_err(),
+            "invalid escaped selector"
+        );
+        assert_eq!(
+            refs(&s, &format!("@id:{literal}"), false, "incoming", 1, true).unwrap_err(),
+            "invalid object ID selector"
+        );
+    }
     assert_eq!(
         refs(&s, "@\"\"", false, "incoming", 1, true).unwrap_err(),
-        b"refs requires exactly one of --column or --object"
-    );
-    assert!(refs(&s, "@id:'f'", false, "incoming", 1, true).is_ok());
-    assert_eq!(
-        refs(&s, r#"@"\xff""#, false, "incoming", 1, true).unwrap_err(),
-        b"object not found: \xff"
-    );
-    let mut opaque = s.clone();
-    opaque["objects"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"id":"�","schema":"s","name":"opaque","kind":"table"}));
-    assert!(refs(&opaque, r#"@"@id:\"\xff\"""#, false, "incoming", 1, true).is_ok());
-    assert_eq!(
-        refs(
-            &opaque,
-            r#"@"@id:\u0060\xff\u0060""#,
-            false,
-            "incoming",
-            1,
-            true
-        )
-        .unwrap_err(),
-        b"object not found: @id:`\xff`"
+        "refs requires exactly one of --column or --object"
     );
     assert_eq!(
-        super::selectors::quote("\t\u{e000}\u{f0000}\u{200d}é"),
-        "\"\\t\\ue000\\U000f0000\\u200dé\""
+        refs(&s, "@id:\"\"", false, "incoming", 1, true).unwrap_err(),
+        "invalid object ID selector"
     );
-    let mut renamed = s.clone();
+}
+
+#[test]
+fn find_uses_unicode_15_case_folding() {
+    let mut renamed = read(COMMERCE).unwrap();
     renamed["objects"][0]["name"] = json!("\u{a7cb}");
     assert_eq!(
         find(&renamed, "\u{0264}").unwrap(),
         "No matching objects or columns.\n"
-    );
-    assert_eq!(
-        refs(&s, r#"@id:"\xff""#, false, "incoming", 1, true).unwrap_err(),
-        br#"object not found: @id:"\xff""#
     );
 }
 

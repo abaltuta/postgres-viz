@@ -248,6 +248,19 @@ try {
   assert.equal(found.status, 0, found.stderr);
   assert.equal(found.stdout, "function\tledger.invoice_total(bigint)\n");
   assert.equal(find("ledger.invoices.total").stdout, "column\tledger.invoices.total\n");
+  const unusual = JSON.parse(await readFile(file, "utf8"));
+  unusual.columns[0].name = 'résumé\t"Q1"\n\u0007';
+  const unusualFile = join(cwd, "escaped.pgviz.json");
+  await writeFile(unusualFile, JSON.stringify(unusual));
+  const escaped = run("find", "--file", unusualFile, "résumé");
+  assert.equal(escaped.status, 0, escaped.stderr);
+  const selector = escaped.stdout.trimEnd().split("\t")[1];
+  assert.equal(selector, "@" + JSON.stringify('billing.invoices."résumé\t""Q1""\n\u0007"'));
+  for (const command of ["refs", "impact"]) {
+    const result = run(command, "--file", unusualFile, "--column", selector, "--json");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).column.name, unusual.columns[0].name);
+  }
   const noMatch = find("ledger.*");
   assert.equal(noMatch.status, 0, noMatch.stderr);
   assert.equal(noMatch.stdout, "No matching objects or columns.\n");

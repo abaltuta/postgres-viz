@@ -1,10 +1,9 @@
 use super::{
     field, number,
-    query::{Labels, endpoint, output_row, selector_bytes},
+    query::{Labels, decode_selector, endpoint, output_row},
     rows,
-    selectors::{printable, quote},
 };
-use crate::wire::{Record, value::JsonValue};
+use crate::wire::{Record, json_string, value::JsonValue};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
@@ -24,9 +23,9 @@ pub(super) fn impact<V: JsonValue>(
     depth: Option<usize>,
     json_output: bool,
     options: ImpactOptions<'_>,
-) -> Result<String, Vec<u8>> {
-    let bytes = selector_bytes(selector, column)?;
-    if bytes.is_empty() {
+) -> Result<String, String> {
+    let selector = decode_selector(selector, column)?;
+    if selector.is_empty() {
         return Err("impact requires exactly one of --column or --object".into());
     }
     let (from, to) = match direction {
@@ -47,14 +46,14 @@ pub(super) fn impact<V: JsonValue>(
     }
 
     let labels = Labels::new(snapshot);
-    let selected = endpoint(snapshot, &labels, &bytes, column, worker)?;
+    let selected = endpoint(snapshot, &labels, &selector, column, worker)?;
     let id = field(selected, "id");
     let destination = if let Some((selector, column)) = options.target {
-        let bytes = selector_bytes(selector, column)?;
-        if bytes.is_empty() {
+        let selector = decode_selector(selector, column)?;
+        if selector.is_empty() {
             return Err("impact requires a non-empty destination".into());
         }
-        let row = endpoint(snapshot, &labels, &bytes, column, worker)?;
+        let row = endpoint(snapshot, &labels, &selector, column, worker)?;
         let kind = if column { "column" } else { field(row, "kind") };
         Some((field(row, "id"), kind))
     } else {
@@ -240,7 +239,7 @@ pub(super) fn impact<V: JsonValue>(
         selected["position"] = json!(number(&selected["position"]).unwrap());
         let owner = field(&selected, "objectId");
         report["ownerName"] = json!(label(owner));
-        report["ownerSelector"] = json!(format!("@id:{}", quote(owner)));
+        report["ownerSelector"] = json!(format!("@id:{}", json_string(owner)));
     } else {
         selected.as_object_mut().unwrap().remove("detail");
     }
@@ -289,10 +288,10 @@ fn shortest_path<'a, V: JsonValue>(
 }
 
 fn text(value: &str) -> Cow<'_, str> {
-    if value.chars().all(printable) {
+    if !value.chars().any(char::is_control) {
         Cow::Borrowed(value)
     } else {
-        Cow::Owned(quote(value))
+        Cow::Owned(json_string(value))
     }
 }
 

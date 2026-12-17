@@ -57,6 +57,8 @@ postgres-viz refs --file database.pgviz.json --column billing.invoices.total --d
 
 Use `find --file FILE TERM` to look up selectors for `refs --column` or `refs --object`. References are incoming by default. Use `--direction outgoing` to follow dependencies or `--json` for scripts. Limit a scan with `--schema` or `--exclude-schema`.
 
+Pass the second field of a `find` result unchanged to `refs` or `impact`. For names containing tabs or line breaks, `find` prefixes a JSON string with `@`. For ambiguous object labels, it prefixes a JSON string with `@id:`. In a shell, preserve the double quotes with single quotes, as in `--object '@id:"f123"'`. Escaped selectors now use JSON syntax. Regenerate selectors that used Go-specific escapes with `find`.
+
 Snapshots contain schema names and captured SQL. Use `postgres-viz export-structure database.pgviz.json --out shared.pgviz.json` to share the graph without SQL or evidence.
 
 Try a saved snapshot from [Commerce](examples/commerce/commerce.pgviz.json), [Simple ledger](examples/simple/simple.pgviz.json), or [Ledger routines](examples/routines/routines.pgviz.json). Editor setup is available for [VS Code](editors/vscode), [Zed](editors/zed/README.md), and [Vim](editors/vim/README.md).

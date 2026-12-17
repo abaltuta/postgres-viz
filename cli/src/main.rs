@@ -50,11 +50,11 @@ fn save_with(
     Ok(())
 }
 
-fn run() -> Result<ExitCode, Vec<u8>> {
+fn run() -> Result<ExitCode, String> {
     if std::env::args().nth(1).as_deref() == Some("__native-parser") {
         return viz::parser_worker()
             .map(|()| ExitCode::SUCCESS)
-            .map_err(|e| e.to_string().into_bytes());
+            .map_err(|e| e.to_string());
     }
     let args = Args::parse(std::env::args().skip(1).collect())?;
     let pos = &args.positional[..];
@@ -166,7 +166,7 @@ fn run() -> Result<ExitCode, Vec<u8>> {
                             );
                         }
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                            return Err(path_error("stat", dest, e).into_bytes());
+                            return Err(path_error("stat", dest, e));
                         }
                         _ => {}
                     }
@@ -207,9 +207,7 @@ fn run() -> Result<ExitCode, Vec<u8>> {
             }
         }
     };
-    result
-        .map(|()| ExitCode::SUCCESS)
-        .map_err(String::into_bytes)
+    result.map(|()| ExitCode::SUCCESS)
 }
 
 fn path_error(operation: &str, path: &str, error: std::io::Error) -> String {
@@ -229,9 +227,7 @@ fn print_output(s: String) -> Result<(), String> {
 
 fn main() -> ExitCode {
     run().unwrap_or_else(|e| {
-        let _ = std::io::stderr()
-            .lock()
-            .write_all(&[b"postgres-viz: ".as_slice(), &e, b"\n"].concat());
+        let _ = writeln!(std::io::stderr().lock(), "postgres-viz: {e}");
         ExitCode::FAILURE
     })
 }
