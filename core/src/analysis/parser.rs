@@ -131,37 +131,28 @@ pub fn worker() -> io::Result<()> {
     let mut output = BufWriter::new(io::stdout().lock());
     let mut line = String::new();
     while input.read_line(&mut line)? != 0 {
-        let (mode, sql): (Value, String) = serde_json::from_str(&line)?;
-        match request_mode(&mode) {
-            Some((mode, version)) if *mode == "sql_scan" => {
+        let (request, version, sql): (Request, i32, String) = serde_json::from_str(&line)?;
+        match request {
+            Request::SqlScan => {
                 // Frame the tree separately so its recursion limit is unchanged.
                 write_sql(&mut output, &sql, version)?;
                 output.write_all(b"\n")?;
                 output.flush()?;
                 serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
             }
-            Some((mode, _)) if *mode == "scan" => {
+            Request::Scan => {
                 serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
             }
-            Some((mode, version)) if *mode == false => write_sql(&mut output, &sql, version)?,
-            Some((mode, version)) => {
-                serde_json::to_writer(&mut output, &parse_request(mode, &sql, version))?;
+            Request::Sql => write_sql(&mut output, &sql, version)?,
+            Request::SqlRejected | Request::PlResult => {
+                serde_json::to_writer(&mut output, &parse_request(request, &sql, version))?;
             }
-            None => output.write_all(b"null")?,
         }
         output.write_all(b"\n")?;
         output.flush()?;
         line.clear();
     }
     Ok(())
-}
-
-fn request_mode(mode: &Value) -> Option<(&Value, i32)> {
-    if let Some(spec) = mode.as_array() {
-        Some((spec.first()?, spec.get(1)?.as_i64()? as i32))
-    } else {
-        Some((mode, 0))
-    }
 }
 
 fn scan_tokens(sql: &str) -> Option<Vec<[usize; 2]>> {
@@ -178,39 +169,36 @@ fn scan_tokens(sql: &str) -> Option<Vec<[usize; 2]>> {
         .collect()
 }
 
-fn parse_request(mode: &Value, sql: &str, version: i32) -> Option<Value> {
-    let parse_sql = || match sql_json(sql) {
-        Some(tree) => modern::normalize(tree, version),
-        None => modern::sql(sql, version),
-    };
-    let parse_pl = || {
-        parse_pl(sql).or_else(|err| match err {
-            pg_query::Error::Parse(ref message) => {
-                modern::pl(sql, version, message).unwrap_or(Err(err))
-            }
-            _ => Err(err),
-        })
-    };
-    if *mode == true {
-        parse_pl().ok()
-    } else if *mode == "sql_rejected" {
-        match pg_query::parse(sql, 0) {
+fn parse_request(request: Request, sql: &str, version: i32) -> Option<Value> {
+    match request {
+        Request::Sql => match sql_json(sql) {
+            Some(tree) => modern::normalize(tree, version),
+            None => modern::sql(sql, version),
+        },
+        Request::SqlRejected => match pg_query::parse(sql, 0) {
             Ok(_) => Some(false.into()),
             Err(pg_query::Error::Parse(_)) => Some(modern::sql(sql, version).is_none().into()),
             Err(_) => None,
+        },
+        Request::PlResult => {
+            let result = parse_pl(sql).or_else(|err| match err {
+                pg_query::Error::Parse(ref message) => {
+                    modern::pl(sql, version, message).unwrap_or(Err(err))
+                }
+                _ => Err(err),
+            });
+            Some(match result {
+                Ok(tree) => serde_json::json!({"tree":tree}),
+                Err(pg_query::Error::Parse(error)) => serde_json::json!({"error":error}),
+                Err(_) => return None,
+            })
         }
-    } else if *mode == "pl_result" {
-        Some(match parse_pl() {
-            Ok(tree) => serde_json::json!({"tree":tree}),
-            Err(pg_query::Error::Parse(error)) => serde_json::json!({"error":error}),
-            Err(_) => return None,
-        })
-    } else {
-        parse_sql()
+        Request::Scan | Request::SqlScan => unreachable!(),
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Request {
     Sql,
     Scan,
@@ -220,16 +208,6 @@ enum Request {
 }
 
 impl Request {
-    fn mode(self) -> Value {
-        match self {
-            Self::Sql => false.into(),
-            Self::Scan => "scan".into(),
-            Self::SqlScan => "sql_scan".into(),
-            Self::SqlRejected => "sql_rejected".into(),
-            Self::PlResult => "pl_result".into(),
-        }
-    }
-
     fn read(self, input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Response> {
         Ok(match self {
             Self::Scan => Response::Scan(read_reply(input, line)?),
@@ -288,7 +266,7 @@ impl Worker {
         let thread = thread::spawn(move || {
             let mut line = Vec::new();
             for (request, version, sql) in requests {
-                if serde_json::to_writer(&mut input, &((request.mode(), version), sql)).is_err()
+                if serde_json::to_writer(&mut input, &(request, version, sql)).is_err()
                     || input.write_all(b"\n").is_err()
                     || input.flush().is_err()
                 {
@@ -409,7 +387,7 @@ impl Parser {
 
     fn json(&mut self, request: Request, sql: &str) -> Option<Value> {
         if cfg!(test) {
-            return parse_request(&request.mode(), sql, self.version);
+            return parse_request(request, sql, self.version);
         }
         self.start_request(request, sql)?;
         self.receive_json()?

@@ -239,7 +239,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
             controller.signal.throwIfAborted();
             const bytes = new TextEncoder().encode(JSON.stringify(captured) + "\n");
-            const digest = await writeSnapshot(output, bytes, controller.signal, selected.digest);
+            const digest = snapshotDigest(bytes);
+            await writeSnapshot(output, bytes, controller.signal, selected.digest);
 
             origins.set(output.toString(), {
               connectionId,
@@ -595,10 +596,9 @@ async function writeSnapshot(
   bytes: Uint8Array,
   signal?: AbortSignal,
   expectedDigest?: string,
-): Promise<string> {
+): Promise<void> {
   signal?.throwIfAborted();
   const temporary = vscode.Uri.joinPath(uri, "..", `.pgviz-${randomUUID()}.tmp`);
-  const digest = snapshotDigest(bytes);
   try {
     await vscode.workspace.fs.writeFile(temporary, bytes);
     if (expectedDigest && !(await matchesSnapshot(uri, expectedDigest))) {
@@ -614,5 +614,4 @@ async function writeSnapshot(
     await vscode.workspace.fs.delete(temporary).then(undefined, () => undefined);
     throw error;
   }
-  return digest;
 }

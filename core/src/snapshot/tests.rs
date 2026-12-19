@@ -45,6 +45,28 @@ fn column_lookup_clips_each_qualified_identifier() {
 }
 
 #[test]
+fn quoted_selectors_preserve_embedded_quotes_and_report_ambiguity() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["objects"][0]["name"] = json!("A\"B");
+    snapshot["objects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"other","schema":"billing","name":"A\"B","kind":"view"}));
+    let select = |name, column| refs(&snapshot, name, column, "incoming", 1, true);
+    assert!(select(r#"billing."A""B".amount"#, true).is_ok());
+    for bad in [r#"billing."".amount"#, r#"billing."A.amount"#] {
+        assert_eq!(
+            select(bad, true).unwrap_err(),
+            "--column expects a SQL-qualified schema.table.column"
+        );
+    }
+    assert_eq!(
+        select(r#"billing."A""B""#, false).unwrap_err(),
+        r#"ambiguous object label "billing.\"A\"\"B\"" (table and view)"#
+    );
+}
+
+#[test]
 fn column_lookup_decodes_unicode_escape_literals() {
     let s = read(COMMERCE).unwrap();
     let col = r#"billing."Invoices".U&"!006demo" UESCAPE E'!'"#;
@@ -127,8 +149,34 @@ fn open_validation_matches_the_owned_reader() {
             .collect(),
     );
     let bytes = serde_json::to_vec(&snapshot).unwrap();
-    assert!(borrowed::decode(&bytes, SnapshotContent::Full).is_err());
-    assert!(validate_for_open(&bytes).is_err());
+    assert_eq!(
+        validate_for_open(&bytes).unwrap_err(),
+        "invalid snapshot: relationships: item 0: expected an object"
+    );
+}
+
+#[test]
+fn nested_validation_preserves_field_order_and_error_paths() {
+    let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["diagnostics"]["unresolved"] = json!([{
+        "ownerId": "a", "identifier": "x", "reason": "unknown", "snippet": "",
+        "candidateIds": ["a", 1]
+    }]);
+    snapshot["schemas"]["exclude"] = json!([1]);
+    let check = |snapshot: &Value, message: &str| {
+        assert_eq!(validate(snapshot).unwrap_err(), message);
+        let bytes = serde_json::to_vec(snapshot).unwrap();
+        assert_eq!(validate_for_open(&bytes).unwrap_err(), message);
+    };
+    check(
+        &snapshot,
+        "invalid snapshot: schemas: exclude: item 0: expected a string",
+    );
+    snapshot["schemas"]["exclude"] = json!([]);
+    check(
+        &snapshot,
+        "invalid snapshot: diagnostics: unresolved: item 0: candidateIds: item 1: expected a string",
+    );
 }
 
 #[test]
@@ -356,8 +404,28 @@ fn find_and_traverse_commerce() {
 }
 
 #[test]
+fn direction_errors_precede_depth_and_endpoint_errors() {
+    let query = read_query(COMMERCE).unwrap();
+    let expected = "--direction must be incoming or outgoing";
+    assert_eq!(
+        query.refs("missing", false, "bad", 0, true).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        query
+            .impact("missing", false, "bad", Some(0), true, Default::default())
+            .unwrap_err(),
+        expected
+    );
+}
+
+#[test]
 fn impact_walks_actual_endpoints_in_both_directions() {
     let mut snapshot = read(COMMERCE).unwrap();
+    snapshot["diagnostics"]["unresolved"] = json!([{
+        "ownerId":"f", "identifier":"x", "reason":"unknown", "snippet":"x",
+        "candidateIds":["a","f"]
+    }]);
     snapshot["columns"].as_array_mut().unwrap().extend([
         json!({"id":"total","objectId":"v","name":"total","type":"numeric","position":1}),
         json!({"id":"other","objectId":"v","name":"other","type":"numeric","position":2}),
@@ -403,6 +471,9 @@ fn impact_walks_actual_endpoints_in_both_directions() {
     );
     assert_eq!(report["truncated"], false);
     assert_eq!(report["ownerName"], r#"billing."Invoices""#);
+    let candidates = &report["diagnostics"]["unresolved"][0]["candidates"];
+    assert_eq!(candidates[0]["inScope"], true);
+    assert_eq!(candidates[1]["inScope"], false);
     assert_eq!(rows(&report, "scope").len(), 1);
     let (limited, links) = impact(r#"billing."Invoices".amount"#, true, "incoming", Some(2));
     assert_eq!(links.len(), 3);
@@ -855,7 +926,7 @@ fn structure_export_checks_discarded_fields_and_extensions() {
 }
 
 #[test]
-fn structure_export_preserves_rows_across_shared_chunks() {
+fn structure_export_preserves_large_collections() {
     let mut snapshot = read(COMMERCE).unwrap();
     for i in 0..2500 {
         let column = format!("column{i}");
@@ -875,13 +946,6 @@ fn structure_export_preserves_rows_across_shared_chunks() {
         r#""name":"overwritten","ignored":{"extension":true},"name":"column2230""#,
     );
     let exported = read_structure(input.as_bytes()).unwrap();
-    let node = &exported.0;
-    let objects = node["objects"].as_array().unwrap();
-    assert!(matches!(
-        (&objects[0], &objects[1]),
-        (borrowed::Node::SharedObject(_, first, _), borrowed::Node::SharedObject(_, second, _))
-            if std::rc::Rc::ptr_eq(first, second)
-    ));
     let mut actual = Vec::new();
     exported.write(&mut actual).unwrap();
     let mut expected = Vec::new();

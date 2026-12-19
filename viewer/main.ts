@@ -44,13 +44,14 @@ type Disclosure = {
 let disclosures = new Map<string, Disclosure>();
 let data: Snapshot;
 let index: SnapshotIndex;
-let objects = new Map<string, SnapshotObject>();
-let columns = new Map<string, Snapshot["columns"][number]>();
+let objects: ReadonlyMap<string, SnapshotObject> = new Map();
+let columns: SnapshotIndex["columns"] = new Map();
 let columnsByObject = new Map<string, Snapshot["columns"]>();
 const columnNames = new Set<string>();
 let catalogMatches: ReturnType<typeof searchCatalog> | undefined;
 let explorerView: ReturnType<typeof mountExplorer> | undefined;
 let groups = new Map<string, SnapshotObject[]>();
+const snapshotKinds = new Set<SnapshotObject["kind"]>();
 let pairs: Pair[] = [];
 const hiddenKinds = new Set<SnapshotObject["kind"]>();
 const hiddenObjects = new Set<string>();
@@ -102,7 +103,6 @@ function visibleGroups() {
 function visibilityControls() {
   const controls = $("#visibility .tools");
   controls.replaceChildren();
-  const present = new Set(data.objects.map((o) => o.kind));
   const summary = $("#visibility summary");
 
   const reset = button(controls, "Show all", () => {
@@ -113,11 +113,11 @@ function visibilityControls() {
   });
 
   function describeVisibility() {
-    const count = [...present].filter((kind) => !hiddenKinds.has(kind)).length;
+    const count = [...snapshotKinds].filter((kind) => !hiddenKinds.has(kind)).length;
     const filtered = [];
 
-    if (count !== present.size) {
-      filtered.push(`${count} of ${present.size} types`);
+    if (count !== snapshotKinds.size) {
+      filtered.push(`${count} of ${snapshotKinds.size} types`);
     }
     if (hiddenObjects.size) {
       filtered.push(`${hiddenObjects.size} individually hidden`);
@@ -130,7 +130,7 @@ function visibilityControls() {
 
   describeVisibility();
   for (const kind of Object.keys(titles) as (keyof typeof titles)[]) {
-    if (!present.has(kind)) {
+    if (!snapshotKinds.has(kind)) {
       continue;
     }
 
@@ -304,8 +304,8 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   data = next;
   index = nextIndex;
   hostedRevision = nextHostedRevision;
-  objects = new Map(next.objects.map((o) => [o.id, o]));
-  columns = new Map();
+  objects = index.objects;
+  columns = index.columns;
 
   function sameEndpoint(id: string): boolean {
     const oldColumn = previousColumns.get(id);
@@ -337,7 +337,6 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   explorerView = undefined;
 
   for (const c of next.columns) {
-    columns.set(c.id, c);
     columnNames.add(c.name);
     const group = columnsByObject.get(c.objectId);
     if (group) {
@@ -351,7 +350,9 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   }
 
   groups = new Map();
+  snapshotKinds.clear();
   for (const o of data.objects) {
+    snapshotKinds.add(o.kind);
     if (!groups.has(o.schema)) {
       groups.set(o.schema, []);
     }
@@ -391,10 +392,12 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   const selectedSchema = schema;
   if (!preserve || !sameEndpoint(objectId)) {
     const previousSchema = previousObjects.get(objectId)?.schema;
-    const survivors = preserve ? next.objects.filter((o) => sameEndpoint(o.id)) : [];
-    const selected =
-      survivors.find((o) => o.schema === previousSchema) ?? survivors[0] ?? next.objects[0];
-    objectId = selected?.id ?? "";
+    const sameSchema = previousSchema === undefined ? undefined : groups.get(previousSchema);
+    const survives = (o: SnapshotObject) => sameEndpoint(o.id);
+    const selected = preserve
+      ? (sameSchema?.find(survives) ?? next.objects.find(survives))
+      : undefined;
+    objectId = (selected ?? next.objects[0])?.id ?? "";
   }
   if (!preserve || !groups.has(schema)) {
     schema = objects.get(objectId)?.schema ?? "";
@@ -648,9 +651,7 @@ function overview() {
 
   el(main, "h2", "Schemas");
   const cards = el(main, "div", undefined, "cards");
-  const kinds = [...new Set(data.objects.map((o) => o.kind))].filter(
-    (kind) => !hiddenKinds.has(kind),
-  );
+  const kinds = [...snapshotKinds].filter((kind) => !hiddenKinds.has(kind));
   const degree = new Map<string, number>();
   for (const p of shownPairs) {
     for (const id of [p.source, p.target]) {
@@ -837,7 +838,7 @@ function activateWorkspaceControl(
     control.blur();
   }
   activate();
-  if (restore && tab === context) {
+  if (restore && tab === context && document.activeElement !== control) {
     workspaceControl(key)?.focus({ preventScroll });
   }
 }
@@ -947,10 +948,8 @@ function maps() {
   }
 
   const pan = el(main, "div", undefined, "pan");
-  const ordered = [...shownGroups.values()].flat();
-  const positions = new Map(ordered.map((o, i) => [o.id, i]));
 
-  if (!ordered.length) {
+  if (!shownGroups.size) {
     el(pan, "p", "No visible objects.", "muted");
   } else if (tab === tabs[4]) {
     const board = el(pan, "div", undefined, "board");
@@ -1006,6 +1005,8 @@ function maps() {
       }
     }
   } else {
+    const ordered = [...shownGroups.values()].flat();
+    const positions = new Map(ordered.map((o, i) => [o.id, i]));
     const orbit = tab === tabs[1],
       matrix = tab === tabs[2],
       n = ordered.length;
@@ -1166,9 +1167,9 @@ function maps() {
             );
           } else {
             g.querySelector(".wire")!.classList.toggle("selected", active);
-          }
-          if (!active) {
-            wires.insertBefore(g, next);
+            if (!active) {
+              wires.insertBefore(g, next);
+            }
           }
         }
         if (!active) {
@@ -1176,6 +1177,9 @@ function maps() {
         }
       }
 
+      if (matrix) {
+        return;
+      }
       for (const { g, active } of links) {
         if (active) {
           wires.append(g);
@@ -1667,8 +1671,15 @@ function explorer(main: HTMLElement) {
     };
 
     if (visual) {
-      const direct = [...new Set(paths.map((p) => p[0]).filter((r): r is Relationship => !!r))];
-      const next = paths.filter((p) => p.length === 2);
+      const direct = new Map<Relationship, number>();
+      const next: Relationship[][] = [];
+      for (const path of paths) {
+        if (path.length === 1) {
+          direct.set(path[0]!, 50 + direct.size * 48);
+        } else {
+          next.push(path);
+        }
+      }
       const context = columnId
         ? members
             .filter((id) => id !== columnId)
@@ -1684,7 +1695,7 @@ function explorer(main: HTMLElement) {
       }
 
       const pan = el(main, "div", undefined, "pan");
-      const height = Math.max(145, Math.max(direct.length + context.length, next.length) * 48 + 55);
+      const height = Math.max(145, Math.max(direct.size + context.length, next.length) * 48 + 55);
       const scene = svg(pan, "svg", {
         viewBox: "0 0 850 " + height,
         "aria-label": "Directed neighborhood",
@@ -1794,18 +1805,17 @@ function explorer(main: HTMLElement) {
 
       const rootY = height / 2;
       node(10, rootY, root, []);
-      for (const [i, rel] of direct.entries()) {
-        const y = 50 + i * 48;
+      for (const [rel, y] of direct) {
         wire(10, rootY, y, [rel]);
         node(295, y, endpoint(rel, direction), [rel]);
       }
       for (const [i, rel] of context.entries()) {
-        node(295, 50 + (i + direct.length) * 48, endpoint(rel, direction), [rel], true);
+        node(295, 50 + (i + direct.size) * 48, endpoint(rel, direction), [rel], true);
       }
 
       for (const [i, p] of next.entries()) {
         const y = 50 + i * 48;
-        wire(295, 50 + direct.indexOf(p[0]!) * 48, y, p);
+        wire(295, direct.get(p[0]!)!, y, p);
         node(580, y, endpoint(p[1]!, direction), p);
       }
     } else {

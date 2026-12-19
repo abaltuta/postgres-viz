@@ -1865,6 +1865,7 @@ await test("Open SQL skips psql COPY input and resumes at its terminator", async
       "\\copy archive from stdin",
       '\\copy "archive schema"."from" ("column") FrOm STDIN WITH (FORMAT text)',
       "COPY archive FROM stdin\n\\g",
+      'COPY archive ("column") FROM STDIN;',
       'COPY archive ("column") FROM /* input follows */ STDIN \\g',
     ]) {
       const copy = command + "\n" + sql + "\n\\.\n";
@@ -1946,8 +1947,21 @@ await test("Open SQL excludes text after active quit and keeps possible paths un
   }
 });
 
+await test("Open SQL detects overlapping matches before a comment and at EOF", async () => {
+  const capture = { ...snapshot, definitions: [{ ownerId: "inventory", sql: "x + x" }] };
+  for (const suffix of ["", " /* comment */"]) {
+    files.set(workspaceSource.path, "SELECT x + x + x" + suffix);
+    await openEvidence(capture, definitionEvidence.id);
+    assert.equal(shown.at(-1).document.uri.path, "/untitled");
+    files.set(workspaceSource.path, "SELECT x + x" + suffix);
+    await openEvidence(capture, definitionEvidence.id);
+    assert.equal(shown.at(-1).document.uri, workspaceSource);
+  }
+});
+
 await test("Open SQL treats possible psql branches as uncertain source matches", async () => {
   for (const contents of [
+    "\\if :flag\n" + sql,
     "\\if :flag\n" + sql + "\n\\endif",
     "\\if :flag\nSELECT 1;\n\\elif true\n" + sql + "\n\\endif",
     "\\if :flag\nSELECT 1;\n\\else\n" + sql + "\n\\endif",

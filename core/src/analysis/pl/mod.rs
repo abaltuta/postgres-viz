@@ -1,5 +1,5 @@
 use super::{Capture, Changes, Parser, Value, json};
-use crate::analysis::evidence::EvidenceSource;
+use crate::analysis::evidence::{EvidenceSource, unique_offset};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -8,6 +8,13 @@ mod declarations;
 #[path = "../../../bench/scoped.rs"]
 mod scoped_bench;
 mod sql;
+
+#[test]
+fn same_line_shadowed_declarations_remain_ambiguous() {
+    let body = "DECLARE a bigint; BEGIN DECLARE a text; BEGIN PERFORM a; END; END";
+    let cap = super::tests::fixture("plpgsql", body);
+    assert!(super::analyze(&super::query::Catalog::new(&cap), &mut Parser::new()).is_none());
+}
 
 #[test]
 fn scoped_reads_preserve_column_evidence_and_suppress_table_fallback() {
@@ -781,9 +788,7 @@ impl State<'_, '_> {
                     && let Some(range) = d.initializer.clone()
                 {
                     let expr = &body[range.clone()];
-                    let position = def
-                        .find(body)
-                        .filter(|i| Some(*i) == def.rfind(body))
+                    let position = unique_offset(def, body)
                         .map(|i| def[..i + range.start].encode_utf16().count());
                     self.fragment_at(
                         parser,
@@ -925,9 +930,17 @@ pub(super) fn analyze<'c>(
     }
     let datums = array(&f["datums"]);
     for (i, d) in datums.iter().enumerate() {
-        if !decls.is_empty()
-            && let Some(value) = d.get("PLpgSQL_rec").or_else(|| d.get("PLpgSQL_var"))
-            && let Some(name) = value["refname"].as_str()
+        let Some(value) = d.get("PLpgSQL_rec").or_else(|| d.get("PLpgSQL_var")) else {
+            continue;
+        };
+        let Some(name) = value["refname"].as_str() else {
+            continue;
+        };
+        if value["lineno"].is_null() {
+            if s.variables.insert(name.into(), vec![]).is_some() {
+                return None;
+            }
+        } else if !decls.is_empty()
             && let Some(line) = value["lineno"].as_u64()
         {
             // Same-line duplicates are ambiguous only if the block references them.
@@ -935,17 +948,6 @@ pub(super) fn analyze<'c>(
                 .entry((name, line))
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some((i, value)));
-        }
-        for tag in ["PLpgSQL_var", "PLpgSQL_rec"] {
-            let v = &d[tag];
-            if !v["lineno"].is_null() {
-                continue;
-            }
-            if let Some(name) = v["refname"].as_str()
-                && s.variables.insert(name.into(), vec![]).is_some()
-            {
-                return None;
-            }
         }
     }
     for (i, rel) in array(&r["argRelations"]).iter().enumerate() {

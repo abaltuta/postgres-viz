@@ -23,7 +23,6 @@ const ENV: &[(&str, &str)] = &[
     ("PGSSLROOTCERT", "sslrootcert"),
     ("PGSSLCERT", "sslcert"),
     ("PGSSLKEY", "sslkey"),
-    ("PGSSLPASSWORD", "sslpassword"),
     ("PGSSLSNI", "sslsni"),
     ("PGSSLCERTMODE", "sslcertmode"),
     ("PGSSLNEGOTIATION", "sslnegotiation"),
@@ -407,11 +406,6 @@ fn driver_configs(settings: &Settings) -> Result<Vec<Config>, String> {
             if let Some(Some(addr)) = hostaddrs.get(i) {
                 endpoint.hostaddr(*addr);
             }
-            #[cfg(unix)]
-            if host.starts_with('/') {
-                endpoint.host_path(host);
-                return endpoint;
-            }
             endpoint.host(host);
             endpoint
         })
@@ -676,6 +670,23 @@ mod tests {
             assert_eq!(config.get_application_name(), Some("a+b"));
         }
         assert_eq!(options.get("sslmode").unwrap(), "verify-full");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_host_paths_use_unix_sockets() {
+        let (config, _) = options("postgresql:///db?host=%2Ftmp", defaults(None)).unwrap();
+        assert_eq!(config.get_hosts(), &[Host::Unix("/tmp".into())]);
+    }
+
+    #[test]
+    fn sslpassword_is_neither_read_from_env_nor_sent_to_the_server() {
+        let settings = settings("postgresql:///db?sslpassword=secret", |name| {
+            assert_ne!(name, "PGSSLPASSWORD");
+            None
+        })
+        .unwrap();
+        assert_eq!(driver_configs(&settings).unwrap()[0].get_options(), None);
     }
 
     #[test]

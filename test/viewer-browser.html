@@ -235,6 +235,24 @@
       "One-hop diagram should retain direct references and sibling context only",
     );
     const nav = (n) => doc.querySelectorAll("nav button")[n].click();
+    await pick({
+      ...base,
+      relationships: [
+        ...base.relationships,
+        { id: "r4", source: "g", target: "c", kind: "reads", provenance: "parsed" },
+        { id: "r5", source: "v", target: "g", kind: "calls", provenance: "parsed" },
+      ],
+    });
+    nav(6);
+    clickText(".catalog button", "total");
+    for (const name of ["sum_orders", "archive_orders"]) {
+      const node = doc.querySelector(`svg g:not(.dim)[aria-label="public.${name}"] rect`);
+      const wire = doc.querySelector(`svg [aria-label="public.report calls public.${name}"] .wire`);
+      assert(
+        Math.abs(wire.getPointAtLength(0).y - (node.y.baseVal.value + node.height.baseVal.value / 2)) <= 1,
+        "Second hop should start at its own direct reference",
+      );
+    }
     const positiveOrders = "SELECT balance FROM orders WHERE balance > 0";
     await pick({
       ...base,
@@ -459,11 +477,13 @@
       "Nested and procedure callers must reach the function",
     );
     for (const checkbox of doc.querySelectorAll("#visibility input")) checkbox.click();
-    nav(1);
-    assert(
-      doc.querySelector(".pan").textContent.includes("No visible"),
-      "Missing all-hidden empty state",
-    );
+    for (const tab of [1, 4]) {
+      nav(tab);
+      assert(
+        doc.querySelector(".pan").textContent.includes("No visible"),
+        "Missing all-hidden empty state on tab " + tab,
+      );
+    }
     nav(5);
     assert(
       doc.querySelector("#workspace aside").textContent.includes("public.procedure_item"),
@@ -750,10 +770,12 @@
       "Hosted refresh should preserve object and kind visibility",
     );
     const replacement = { ...base.objects.find((o) => o.id === "f"), name: "new_routine" };
-    publish({ ...base, objects: [replacement, ...base.objects.filter((o) => o.id !== "f")] });
+    const otherSchema = { id: "elsewhere", schema: "other", name: "first", kind: "table" };
+    publish({ ...base, objects: [otherSchema, ...base.objects] });
+    publish({ ...base, objects: [replacement, otherSchema, ...base.objects.filter((o) => o.id !== "f")] });
     assert(hd.querySelector("aside h2").textContent === "public.orders" &&
       hostNode("new_routine") && !hostNode("report") && !hostVisibility().includes("individually hidden"),
-      "Reused object ID retained unrelated selection or per-object visibility");
+      "Reused ID should fall back to a surviving object in the same schema and reset visibility");
     const owners = [
       { id: "p", schema: "public", name: "tenant", kind: "policy", parentId: "t" },
       { id: "alt", schema: "public", name: "archive", kind: "table" },
@@ -950,6 +972,15 @@
     assert(
       hostedHeading() === "beta.odd" && !hd.activeElement.closest(".pan"),
       "Pointer activation should select an object without restoring map focus",
+    );
+    hd.querySelectorAll("nav button")[2].click();
+    const matrixCells = () => hd.querySelectorAll('.pan svg [aria-label*=" → "]');
+    const firstCell = matrixCells()[0];
+    firstCell.focus();
+    firstCell.dispatchEvent(new hw.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    assert(
+      hd.activeElement === firstCell && matrixCells()[0] === firstCell,
+      "Matrix selection should preserve focus and keyboard order",
     );
     hd.querySelectorAll("nav button")[4].click();
     const indexEntry = () =>

@@ -1,5 +1,4 @@
 use super::{Range, Resolver, list, merge};
-use serde_json::Value;
 
 pub(super) struct Reference {
     pub ids: Vec<String>,
@@ -18,7 +17,6 @@ fn key(parts: &[&str]) -> Option<String> {
 
 pub(super) fn choose(
     a: &Resolver,
-    n: &Value,
     parts: &[&str],
     ranges: &[&Range],
     hits: usize,
@@ -58,7 +56,6 @@ pub(super) fn choose(
                 .iter()
                 .any(|r| r.unknown || r.slots.iter().any(|s| s.name == name || name == "*"));
             if policy == "use_variable"
-                || n["boundVariable"] == true
                 || ranges.is_empty()
                 || !sql_hit
                 || policy == "error" && !record_hit
@@ -85,7 +82,7 @@ pub(super) fn choose(
         && let Some(rows) = key(parts).and_then(|k| vars.get(&k))
     {
         let current = selected.as_ref().map_or(hits, |r| r.hits);
-        if current == 0 || policy == "use_variable" || n["boundVariable"] == true {
+        if current == 0 || policy == "use_variable" {
             let mut ids = Vec::new();
             for row in list(rows) {
                 for slot in a.base.get(row.as_str()?)?.iter() {

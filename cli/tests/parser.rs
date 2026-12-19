@@ -11,21 +11,22 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    for (pl, sql) in [
-        (false, "SELECT ("),
-        (false, "SELECT a FROM t"),
+    for (mode, sql) in [
+        ("sql", "SELECT ("),
+        ("sql", "SELECT a FROM t"),
         (
-            true,
+            "pl_result",
             "CREATE FUNCTION f() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$",
         ),
     ] {
-        writeln!(input, "{}", json!([pl, sql])).unwrap();
+        writeln!(input, "{}", json!([mode, 160000, sql])).unwrap();
     }
     writeln!(
         input,
         "{}",
         json!([
             "pl_result",
+            160000,
             "CREATE FUNCTION bad() RETURNS int LANGUAGE plpgsql AS $$ BEGIN BOGUS ( ; END $$"
         ])
     )
@@ -34,7 +35,8 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
         input,
         "{}",
         json!([
-            false,
+            "sql",
+            160000,
             format!("SELECT {}1{}", "f(".repeat(96), ")".repeat(96))
         ])
     )
@@ -43,12 +45,19 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
         input,
         "{}",
         json!([
-            [false, 190000],
+            "sql",
+            190000,
             "DELETE FROM t RETURNING WITH (OLD AS o) o.id"
         ])
     )
     .unwrap();
-    writeln!(input, "{}", json!([false, "SELECT 'line\n2 \\ [ ] { }'"])).unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!(["sql", 160000, "SELECT 'line\n2 \\ [ ] { }'"])
+    )
+    .unwrap();
+    writeln!(input, "{}", json!(["sql_rejected", 160000, "SELECT ("])).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -56,7 +65,7 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
         .unwrap()
         .lines()
         .collect();
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 8);
     assert!(lines[1].starts_with(r#"{"version":"#));
     let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
         .into_iter()
@@ -68,7 +77,8 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
             ["fields"][0]["String"]["sval"],
         "a"
     );
-    assert!(responses[2][0]["PLpgSQL_function"].is_object());
+    assert!(responses[2]["tree"][0]["PLpgSQL_function"].is_object());
+    assert_eq!(responses[7], true);
     assert!(
         responses[3]["error"]
             .as_str()
@@ -99,8 +109,8 @@ fn native_worker_combines_ast_and_spans_without_changing_either_response() {
     let modern = "DELETE FROM t RETURNING WITH (OLD AS o) o.id";
     let deep = format!("SELECT {}1{}", "f(".repeat(96), ")".repeat(96));
     for sql in [quoted, modern, &deep, "SELECT ("] {
-        for mode in [json!(false), json!("scan"), json!("sql_scan")] {
-            writeln!(input, "{}", json!([[mode, 190000], sql])).unwrap();
+        for mode in ["sql", "scan", "sql_scan"] {
+            writeln!(input, "{}", json!([mode, 190000, sql])).unwrap();
         }
     }
     drop(input);

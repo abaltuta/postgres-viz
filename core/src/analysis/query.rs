@@ -29,6 +29,18 @@ mod select_expr;
 mod standard;
 use cardinality::Rows;
 
+pub(super) fn search_path(owner: &Value) -> Option<Vec<&str>> {
+    let mut schemas: Vec<_> = owner["searchPath"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if !schemas.contains(&"pg_catalog") {
+        schemas.insert(0, "pg_catalog");
+    }
+    Some(schemas)
+}
+
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
@@ -75,8 +87,7 @@ struct Range {
 #[derive(Clone, Default)]
 struct Scope {
     levels: Vec<Vec<Range>>,
-    ctes: HashMap<String, Rc<Vec<Slot>>>,
-    cte_rows: HashMap<String, Rows>,
+    ctes: HashMap<String, (Rc<Vec<Slot>>, Rows)>,
     windows: HashMap<String, Vec<String>>,
     lazy: HashMap<String, cte::Entry>,
 }
@@ -553,11 +564,11 @@ impl<'a, 'c> Resolver<'a, 'c> {
                         row_type: "2249".into(),
                         ..Range::default()
                     }
-                } else if let Some(cte) = s.ctes.get(name).filter(|_| schema.is_empty()) {
+                } else if let Some((slots, rows)) = s.ctes.get(name).filter(|_| schema.is_empty()) {
                     Range {
                         name: name.into(),
-                        slots: cte.clone(),
-                        cardinality: s.cte_rows.get(name).cloned().unwrap_or_default(),
+                        slots: slots.clone(),
+                        cardinality: rows.clone(),
                         row_type: "2249".into(),
                         ..Range::default()
                     }
@@ -757,9 +768,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
                 self.edge(&kind, &table, "fallback");
                 continue;
             }
-            if self.precise.contains(&(kind.clone(), table.clone()))
-                && !standard::keep_table(self, &kind, &table)
-            {
+            if !standard::keep_table(self, &kind, &table) {
                 continue;
             }
             let origin = if self.mode == Mode::Standard {

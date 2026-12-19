@@ -882,11 +882,8 @@ name = "postgres-viz"
 version = "0.22.0"
 dependencies = [
  "ctrlc",
- "form_urlencoded",
  "httparse",
- "native-tls",
  "postgres",
- "postgres-native-tls",
  "postgres-viz-core",
  "same-file",
  "serde_json",

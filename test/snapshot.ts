@@ -40,6 +40,18 @@ assert.deepEqual(readSnapshot(JSON.parse(JSON.stringify(fixture))), fixture);
 assert.throws(() => readSnapshot({ ...fixture, version: 2 }), /version.*2/i);
 assert.throws(() => readSnapshot({ graph: { nodes: [], edges: [] } }), /legacy.*evidence/i);
 assert.throws(() => readSnapshot({ ...fixture, columns: [] }), /target.*a/i);
+const invalidEndpoint = structuredClone(fixture);
+invalidEndpoint.relationships[1]!.target = "reads";
+assert.throws(() => readSnapshot(invalidEndpoint), /target.*reads/i);
+const candidates = structuredClone(fixture);
+candidates.diagnostics.unresolved.push({
+  ownerId: "f",
+  identifier: "x",
+  reason: "unknown",
+  snippet: "x",
+  candidateIds: ["a", "t", "e"],
+});
+assert.throws(() => readSnapshot(candidates), /unknown candidate e$/i);
 assert.throws(
   () =>
     readSnapshot({ ...fixture, columns: fixture.columns.map((c) => ({ ...c, objectId: "f" })) }),
@@ -95,6 +107,12 @@ const policy = readSnapshot({
   ],
 });
 const policyIndex = new SnapshotIndex(policy);
+assert.equal(policyIndex.columns.get("a"), policy.columns[0]);
+assert.equal(policyIndex.owner("a"), "t");
+assert.equal(policyIndex.owner("unknown"), "unknown");
+assert.equal(policyIndex.objects.get("policy"), policy.objects.at(-1));
+assert.equal(policyIndex.owner("policy"), "t");
+assert(!policyIndex.objects.has("a"));
 assert.deepEqual(
   policyIndex.localReferences("t").map((edge) => edge.id),
   ["fk", "policy-read"],

@@ -400,15 +400,14 @@ UNION ALL SELECT 'visible_relation', jsonb_build_object('id','r'||oid,'name',rel
 UNION ALL SELECT DISTINCT 'set_returning_operator',to_jsonb(o.oprname)
   FROM pg_operator o JOIN pg_proc p ON p.oid=o.oprcode WHERE p.proretset
 UNION ALL SELECT DISTINCT 'scalar_range_shadow',jsonb_build_object('id',d.source,'name',p.proname,'schema',n.nspname,
-  'visible',pg_function_is_visible(p.oid),'inputCount',p.pronargs,'defaultCount',p.pronargdefaults,
-  'argModes',p.proargmodes,'argNames',p.proargnames)
+  'visible',pg_function_is_visible(p.oid),'inputCount',p.pronargs,'defaultCount',p.pronargdefaults)
   FROM expression_links d JOIN pg_proc p ON p.oid=d.func JOIN pg_namespace n ON n.oid=p.pronamespace
   WHERE d.classid='pg_rewrite'::regclass AND d.refclassid='pg_proc'::regclass AND d.kind='calls'
     AND NOT p.proretset AND p.proname IN (SELECT proname FROM pinned_set_function_names)
 -- Built-in generate_series overloads are pinned, so only a recorded call can
 -- explain a non-builtin invocation in the view.
 UNION ALL SELECT DISTINCT 'series_overload_view',jsonb_build_object('id',d.source,'schema',n.nspname,
-  'inputCount',p.pronargs,'defaultCount',p.pronargdefaults,'argModes',p.proargmodes,'argNames',p.proargnames)
+  'inputCount',p.pronargs,'defaultCount',p.pronargdefaults)
   FROM expression_links d JOIN pg_proc p ON p.oid=d.func
   JOIN pg_namespace n ON n.oid=p.pronamespace
   WHERE d.classid='pg_rewrite'::regclass AND d.refclassid='pg_proc'::regclass AND d.kind='calls' AND p.proname='generate_series'

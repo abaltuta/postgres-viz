@@ -394,15 +394,13 @@ function sendsSql(name: string): boolean {
   return /^(?:g|gx|gexec|gset)$/.test(name);
 }
 
-function psqlCopyFromStdin(args: string): boolean {
+const psqlCopyFromStdin = (() => {
   const identifier = /"(?:""|[^"])*"|[a-z_\u0080-\u{10ffff}][a-z0-9_$\u0080-\u{10ffff}]*/iu.source;
   const name = `(?:${identifier})`;
   const columns = `\\(\\s*${name}(?:\\s*,\\s*${name})*\\s*\\)`;
   const target = `(?:binary\\s+)?${name}(?:\\s*\\.\\s*${name})?`;
-  return new RegExp(`^${target}(?:\\s*${columns}\\s*|\\s+)from\\s+stdin(?=\\s|;|$)`, "iu").test(
-    args,
-  );
-}
+  return new RegExp(`^${target}(?:\\s*${columns}\\s*|\\s+)from\\s+stdin(?=\\s|;|$)`, "iu");
+})();
 
 type Conditional = {
   parent: Activity;
@@ -532,7 +530,7 @@ function* excludedSql(
         condition.survival = "inactive";
         activity = "inactive";
       }
-      if (activity !== "inactive" && name === "copy" && psqlCopyFromStdin(args)) {
+      if (activity !== "inactive" && name === "copy" && psqlCopyFromStdin.test(args)) {
         readCopyData(end);
       }
       if (activity !== "inactive" && (name === "r" || sendsSql(name))) {
@@ -633,7 +631,7 @@ function* excludedSql(
       first = word === ";" && depth === 0;
       if (first) {
         yield* finishStatement();
-        if (copyFromStdin && depth === 0) {
+        if (copyFromStdin) {
           readCopyData(end);
         }
         copyFromStdin = false;
@@ -829,20 +827,22 @@ function* sourceMatches(
     );
   };
   let activity: Activity = "live";
-  const ranges = sql ? excludedSql(text, psql, visit) : excludedHcl(text);
-  for (const [start, end, body, nextActivity] of ranges) {
-    while (offset >= 0 && offset + anchor < start) {
+  function* matchesBefore(boundary: number): Generator<OffsetMap | undefined> {
+    while (offset >= 0 && offset + anchor < boundary) {
       const match = offset;
       if (complete(match)) {
         if (activity === "live") {
           yield (index) => match + index;
-        }
-        if (activity === "uncertain") {
+        } else if (activity === "uncertain") {
           yield undefined;
         }
       }
       offset = text.indexOf(definition, offset + 1);
     }
+  }
+  const ranges = sql ? excludedSql(text, psql, visit) : excludedHcl(text);
+  for (const [start, end, body, nextActivity] of ranges) {
+    yield* matchesBefore(start);
     while (offset >= 0 && offset + anchor < end) {
       offset = text.indexOf(definition, offset + 1);
     }
@@ -855,18 +855,7 @@ function* sourceMatches(
     }
     activity = nextActivity ?? activity;
   }
-  while (offset >= 0) {
-    const match = offset;
-    if (complete(match)) {
-      if (activity === "live") {
-        yield (index) => match + index;
-      }
-      if (activity === "uncertain") {
-        yield undefined;
-      }
-    }
-    offset = text.indexOf(definition, offset + 1);
-  }
+  yield* matchesBefore(Infinity);
 }
 
 function originalOffset(text: string, normalized: number): number {

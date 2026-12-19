@@ -56,12 +56,12 @@ fn ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
-fn quoted(s: &str, delim: char) -> Option<(String, &str)> {
-    let mut chars = s.strip_prefix(delim)?.chars();
+fn quoted(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.chars();
     let mut out = String::new();
     while let Some(c) = chars.next() {
-        if c == delim {
-            if !chars.as_str().starts_with(delim) {
+        if c == '"' {
+            if !chars.as_str().starts_with('"') {
                 return Some((out, chars.as_str()));
             }
             chars.next();
@@ -98,8 +98,8 @@ fn unicode_ident<'a>(s: &'a str, parser: &mut Parser) -> Option<(String, &'a str
 }
 
 fn sql_ident<'a>(s: &'a str, parser: &mut Parser) -> Option<(String, &'a str)> {
-    if s.starts_with('"') {
-        return quoted(s, '"');
+    if let Some(rest) = s.strip_prefix('"') {
+        return quoted(rest);
     }
     if s.starts_with("U&\"") || s.starts_with("u&\"") {
         return unicode_ident(s, parser);

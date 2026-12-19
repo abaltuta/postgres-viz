@@ -52,6 +52,7 @@ async function main(): Promise<void> {
     const profiles = store();
     const zeta = await profiles.save("zeta", "postgres://u@host/zeta");
     const alpha = await profiles.save("alpha", "postgres://u@host/alpha");
+    assert.deepEqual(alpha, { id: alpha.id, name: "alpha" });
 
     assert.deepEqual(
       profiles.list().map((p) => p.name),
@@ -115,13 +116,13 @@ async function main(): Promise<void> {
     const secrets = new FakeSecrets();
     const profiles = store(state, secrets);
     state.failNextUpdate = true;
-    await assert.rejects(
-      profiles.save("orphan", "postgres://u@host/orphan"),
-      /state update failed/,
-    );
-    assert.equal(secrets.values.size, 0, "failed metadata save removes the new secret");
+    const failed = profiles.save("orphan", "postgres://u@host/orphan");
+    const queued = profiles.save("stable", "postgres://u@host/stable");
+    await assert.rejects(failed, /state update failed/);
+    const saved = await queued;
+    assert.equal(secrets.values.size, 1, "failed metadata save removes only the new secret");
+    assert.equal(await profiles.connection(saved.id), "postgres://u@host/stable");
 
-    const saved = await profiles.save("stable", "postgres://u@host/stable");
     state.failNextUpdate = true;
     await assert.rejects(
       profiles.save("another", "postgres://u@host/another"),
@@ -224,7 +225,7 @@ async function main(): Promise<void> {
       "non-string active id falls back to the first visible normalized profile",
     );
     const validProfile = profiles.list().find((p) => p.id === "valid");
-    assert.equal(validProfile?.updatedAt, 123, "missing updatedAt falls back to createdAt");
+    assert.deepEqual(validProfile, { id: "valid", name: "valid profile" });
     assert.equal((await profiles.activeConnection())?.conn, "postgres://u@host/padded");
   }
 
@@ -234,15 +235,15 @@ async function main(): Promise<void> {
     secrets.values.set("legacy-key", "postgres://u@host/legacy");
     const profiles = store(state, secrets);
 
-    await profiles.migrateLegacy("Legacy");
+    await profiles.migrateLegacy();
     assert.equal(profiles.list().length, 1);
     const migrated = profiles.activeProfile();
     assert.ok(migrated);
-    assert.equal(migrated.name, "Legacy");
+    assert.equal(migrated.name, "Default");
     assert.equal((await profiles.activeConnection())?.conn, "postgres://u@host/legacy");
 
-    await profiles.migrateLegacy("Duplicate");
-    assert.equal(profiles.list().length, 1, "legacy migration is idempotent");
+    await profiles.migrateLegacy();
+    assert.deepEqual(profiles.list(), [migrated], "legacy migration is idempotent");
 
     await profiles.delete(migrated.id);
     state.values.clear();

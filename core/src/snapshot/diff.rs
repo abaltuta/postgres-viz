@@ -2,6 +2,7 @@ use super::{JsonValue, Node, SnapshotContent, field, number, read_validated, row
 use crate::wire::json_string;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write};
 
@@ -170,7 +171,7 @@ impl fmt::Display for Coverage {
 
 struct Graph<'a> {
     objects: BTreeSet<Object<'a>>,
-    columns: BTreeMap<ColumnName<'a>, Column<'a>>,
+    columns: Vec<Column<'a>>,
     relationships: Vec<Relationship<'a>>,
     definitions: BTreeMap<Object<'a>, &'a str>,
 }
@@ -205,21 +206,23 @@ impl<'a> Graph<'a> {
             .iter()
             .map(|(&id, &object)| (id, Endpoint::Object(object)))
             .collect();
-        let mut columns = BTreeMap::new();
-        for row in rows(snapshot, "columns") {
+        let column_rows = rows(snapshot, "columns");
+        let mut columns = Vec::with_capacity(column_rows.len());
+        for row in column_rows {
             let name = ColumnName {
                 owner: objects_by_id[field(row, "objectId")],
                 name: field(row, "name"),
             };
             endpoints.insert(field(row, "id"), Endpoint::Column(name));
-            let column = Column {
+            columns.push(Column {
                 name,
                 data_type: field(row, "type"),
                 position: number(&row["position"]).unwrap(),
-            };
-            if columns.insert(name, column).is_some() {
-                return Err(format!("{side} snapshot has ambiguous column identities"));
-            }
+            });
+        }
+        columns.sort_unstable();
+        if columns.windows(2).any(|pair| pair[0].name == pair[1].name) {
+            return Err(format!("{side} snapshot has ambiguous column identities"));
         }
 
         let mut relationships = Vec::new();
@@ -239,6 +242,8 @@ impl<'a> Graph<'a> {
                 position: number(&row["position"]).filter(|&n| n != 0),
             });
         }
+
+        relationships.sort_unstable();
 
         let mut definitions: BTreeMap<_, _> = rows(snapshot, "definitions")
             .iter()
@@ -268,23 +273,35 @@ fn schema_filter<'a>(snapshot: &'a Node<'_>, key: &str) -> Option<BTreeSet<&'a s
         .map(|values| values.iter().map(|v| v.as_str().unwrap()).collect())
 }
 
+// Both inputs are sorted. Cancel equal rows one pair at a time to retain duplicates.
 fn structural_changes<T: Ord>(
     before: impl IntoIterator<Item = T>,
     after: impl IntoIterator<Item = T>,
     mut add: impl FnMut(&str, &T),
 ) {
-    let mut counts = BTreeMap::<T, isize>::new();
+    let mut before = before.into_iter().peekable();
+    let mut after = after.into_iter().peekable();
+    while let (Some(left), Some(right)) = (before.peek(), after.peek()) {
+        match left.cmp(right) {
+            Ordering::Less => {
+                add("removed", left);
+                before.next();
+            }
+            Ordering::Greater => {
+                add("added", right);
+                after.next();
+            }
+            Ordering::Equal => {
+                before.next();
+                after.next();
+            }
+        }
+    }
     for row in before {
-        *counts.entry(row).or_default() -= 1;
+        add("removed", &row);
     }
     for row in after {
-        *counts.entry(row).or_default() += 1;
-    }
-    for (row, delta) in counts {
-        let action = if delta < 0 { "removed" } else { "added" };
-        for _ in 0..delta.unsigned_abs() {
-            add(action, &row);
-        }
+        add("added", &row);
     }
 }
 
@@ -325,13 +342,9 @@ pub fn diff(
             report.push(action, "object", "object", row);
         },
     );
-    structural_changes(
-        before.columns.into_values(),
-        after.columns.into_values(),
-        |action, row| {
-            report.push(action, "column", "column", row);
-        },
-    );
+    structural_changes(before.columns, after.columns, |action, row| {
+        report.push(action, "column", "column", row);
+    });
     structural_changes(before.relationships, after.relationships, |action, row| {
         report.push(action, "relationship", "relationship", row);
     });
@@ -470,6 +483,33 @@ mod tests {
     }
 
     #[test]
+    fn structural_changes_preserve_order_and_multiplicity() {
+        let changes = |before: &[i32], after: &[i32]| {
+            let mut out = Vec::new();
+            structural_changes(
+                before.iter().copied(),
+                after.iter().copied(),
+                |action, row| {
+                    out.push((action.to_owned(), *row));
+                },
+            );
+            out
+        };
+        assert_eq!(
+            changes(&[1, 2, 2, 4], &[1, 1, 2, 3, 3]),
+            [
+                ("added".into(), 1),
+                ("removed".into(), 2),
+                ("added".into(), 3),
+                ("added".into(), 3),
+                ("removed".into(), 4)
+            ]
+        );
+        assert_eq!(changes(&[], &[1]), [("added".into(), 1)]);
+        assert_eq!(changes(&[1], &[]), [("removed".into(), 1)]);
+    }
+
+    #[test]
     fn matches_names_across_order_ids_and_filter_order() {
         let before = snapshot();
         let mut after = before.clone();
@@ -489,6 +529,27 @@ mod tests {
         let (report, changed) = compare(&before, &after, false);
         assert!(!changed);
         assert_eq!(report["changes"], json!([]));
+    }
+
+    #[test]
+    fn duplicate_column_names_are_ambiguous_even_with_different_types_and_positions() {
+        let before = snapshot().to_string();
+        let mut after = snapshot();
+        after["columns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c2","objectId":"t1","name":"x","type":"text","position":2}));
+        assert_eq!(
+            diff(
+                before.as_bytes(),
+                after.to_string().as_bytes(),
+                false,
+                false,
+                true
+            )
+            .unwrap_err(),
+            "after snapshot has ambiguous column identities"
+        );
     }
 
     #[test]

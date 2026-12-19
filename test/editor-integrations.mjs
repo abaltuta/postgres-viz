@@ -68,16 +68,12 @@ let start = reltime()
 PostgresVizScan commerce\ snapshot.pgviz.json
 call assert_true(reltimefloat(reltime(start)) < 0.75, 'scan must return before its job exits')
 let deadline = reltime()
-while !filereadable('commerce snapshot.pgviz.json') && reltimefloat(reltime(deadline)) < 4
-  sleep 50m
-endwhile
-call assert_true(filereadable('commerce snapshot.pgviz.json'))
-let deadline = reltime()
-while execute('messages') !~ 'Saved snapshot' && reltimefloat(reltime(deadline)) < 4
+while execute('messages') !~ 'Saved snapshot' && reltimefloat(reltime(deadline)) < 8
   sleep 50m
 endwhile
 call assert_match('test scan warning', execute('messages'))
 call assert_match('Saved snapshot', execute('messages'))
+call assert_true(filereadable('commerce snapshot.pgviz.json'))
 let unusual_path = 'checkout\ notes #1.pgviz.json'
 execute 'PostgresVizScan ' . fnameescape(unusual_path)
 let deadline = reltime()

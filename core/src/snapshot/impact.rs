@@ -1,6 +1,6 @@
 use super::{
     Node, field,
-    query::{Labels, decode_selector, endpoint},
+    query::{Labels, decode_selector, edge_fields, endpoint},
     rows,
 };
 use crate::wire::{json_string, value::JsonValue};
@@ -28,11 +28,7 @@ pub(super) fn impact(
     if selector.is_empty() {
         return Err("impact requires exactly one of --column or --object".into());
     }
-    let (from, to) = match direction {
-        "incoming" => ("target", "source"),
-        "outgoing" => ("source", "target"),
-        _ => return Err("--direction must be incoming or outgoing".into()),
-    };
+    let (from, to) = edge_fields(direction)?;
     if depth == Some(0) {
         return Err("--depth must be a positive integer".into());
     }
@@ -94,78 +90,6 @@ pub(super) fn impact(
     }
     let mut queue: VecDeque<_> = seeds.iter().map(|&(id, _)| (id, 0)).collect();
     let roots: HashSet<_> = seeds.into_iter().map(|(id, _)| id).collect();
-    let named_link = |edge: &Node<'_>, distance| {
-        let mut link = edge.to_value();
-        link["sourceName"] = json!(label(field(edge, "source")));
-        link["targetName"] = json!(label(field(edge, "target")));
-        link["distance"] = json!(distance);
-        link
-    };
-    let mut scope_expansions = Vec::new();
-    let (links, truncated, found) = if let Some((id, _)) = destination {
-        let (path, truncated) = shortest_path(queue, &adjacency, from, to, id, depth);
-        let found = path.is_some();
-        let links = path
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, edge)| named_link(edge, index + 1))
-            .collect();
-        (links, truncated, found)
-    } else {
-        let mut view_columns: HashMap<_, Vec<_>> = HashMap::new();
-        if options.object_scope {
-            for object in rows(snapshot, "objects") {
-                if matches!(field(object, "kind"), "view" | "matview") {
-                    view_columns.insert(field(object, "id"), Vec::new());
-                }
-            }
-            for column in columns {
-                if let Some(ids) = view_columns.get_mut(field(column, "objectId")) {
-                    ids.push(field(column, "id"));
-                }
-            }
-        }
-        let mut visited = HashSet::new();
-        let mut links = Vec::new();
-        let mut truncated = false;
-        while let Some((id, distance)) = queue.pop_front() {
-            let Some(edges) = adjacency.get(id) else {
-                continue;
-            };
-            if depth == Some(distance) {
-                truncated = true;
-                continue;
-            }
-            for &edge in edges {
-                let distance = distance + 1;
-                links.push(named_link(edge, distance));
-                let next = field(edge, to);
-                if roots.contains(next) || !visited.insert(next) {
-                    continue;
-                }
-                queue.push_back((next, distance));
-                if let Some(columns) = view_columns.get(next) {
-                    let mut included = Vec::new();
-                    for &column in columns {
-                        if !roots.contains(column) && visited.insert(column) {
-                            queue.push_back((column, distance));
-                            included.push(named_endpoint(column, "column"));
-                        }
-                    }
-                    if !included.is_empty() {
-                        scope_expansions.push(json!({
-                            "objectId": next,
-                            "objectName": label(next),
-                            "distance": distance,
-                            "columns": included,
-                        }));
-                    }
-                }
-            }
-        }
-        (links, truncated, false)
-    };
 
     let warning_count = rows(&snapshot["diagnostics"], "warnings").len();
     let unresolved: Vec<_> = rows(&snapshot["diagnostics"], "unresolved")
@@ -208,6 +132,79 @@ pub(super) fn impact(
             "This snapshot records no SQL definitions, evidence, or diagnostics. Structure exports omit these records."
         );
     }
+
+    let named_link = |edge: &Node<'_>, distance| {
+        let mut link = edge.to_value();
+        link["sourceName"] = json!(label(field(edge, "source")));
+        link["targetName"] = json!(label(field(edge, "target")));
+        link["distance"] = json!(distance);
+        link
+    };
+    let mut scope_expansions = Vec::new();
+    let (links, truncated, found) = if let Some((id, _)) = destination {
+        let (path, truncated) = shortest_path(queue, &adjacency, from, to, id, depth);
+        let found = path.is_some();
+        let links = path
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, edge)| named_link(edge, index + 1))
+            .collect();
+        (links, truncated, found)
+    } else {
+        let mut view_columns: HashMap<_, Vec<_>> = HashMap::new();
+        if options.object_scope {
+            for object in rows(snapshot, "objects") {
+                if matches!(field(object, "kind"), "view" | "matview") {
+                    view_columns.insert(field(object, "id"), Vec::new());
+                }
+            }
+            for column in columns {
+                if let Some(ids) = view_columns.get_mut(field(column, "objectId")) {
+                    ids.push(field(column, "id"));
+                }
+            }
+        }
+        let mut visited = roots;
+        let mut links = Vec::new();
+        let mut truncated = false;
+        while let Some((id, distance)) = queue.pop_front() {
+            let Some(edges) = adjacency.get(id) else {
+                continue;
+            };
+            if depth == Some(distance) {
+                truncated = true;
+                continue;
+            }
+            for &edge in edges {
+                let distance = distance + 1;
+                links.push(named_link(edge, distance));
+                let next = field(edge, to);
+                if !visited.insert(next) {
+                    continue;
+                }
+                queue.push_back((next, distance));
+                if let Some(columns) = view_columns.get(next) {
+                    let mut included = Vec::new();
+                    for &column in columns {
+                        if visited.insert(column) {
+                            queue.push_back((column, distance));
+                            included.push(named_endpoint(column, "column"));
+                        }
+                    }
+                    if !included.is_empty() {
+                        scope_expansions.push(json!({
+                            "objectId": next,
+                            "objectName": label(next),
+                            "distance": distance,
+                            "columns": included,
+                        }));
+                    }
+                }
+            }
+        }
+        (links, truncated, false)
+    };
 
     let mut report = json!({
         "database": field(snapshot, "database"),

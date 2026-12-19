@@ -26,13 +26,6 @@ pub use impact::ImpactOptions;
 
 type Check = Result<(), String>;
 
-const COLLECTIONS: &[(&str, Record)] = &[
-    ("objects", Record::Object),
-    ("columns", Record::Column),
-    ("relationships", Record::Relationship),
-    ("definitions", Record::Definition),
-    ("evidence", Record::Evidence),
-];
 const OBJECT_KINDS: &[&str] = &[
     "table",
     "foreign",
@@ -184,15 +177,11 @@ fn check_row(row: &impl JsonValue, record: Record) -> Check {
             }
             "include" if v.is_null() => Ok(()),
             "include" | "exclude" | "warnings" | "candidateIds" => array(v, string),
-            "schemas" => check_row(v, Record::Filters),
-            "diagnostics" => check_row(v, Record::Diagnostics),
-            "unresolved" => array(v, |d| check_row(d, Record::Diagnostic)),
-            _ if record == Record::Snapshot
-                && let Some(&(_, schema)) = COLLECTIONS.iter().find(|(k, _)| *k == key) =>
-            {
-                array(v, |r| check_row(r, schema))
-            }
-            _ => string(v),
+            _ => match record.child(key) {
+                Some(child @ (Record::Filters | Record::Diagnostics)) => check_row(v, child),
+                Some(child) => array(v, |row| check_row(row, child)),
+                None => string(v),
+            },
         };
         result.map_err(|e| format!("{key}: {e}"))?;
     }

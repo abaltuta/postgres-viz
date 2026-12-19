@@ -12,6 +12,22 @@ pub(super) struct Rows {
     pub(super) null_extension: Vec<String>,
 }
 
+impl Rows {
+    pub(super) fn apply_offset(&mut self, offset: &Value) {
+        merge_dependencies(&mut self.count, &self.existence);
+        let literal = &offset["A_Const"];
+        // The parser omits the inner ival field for integer zero.
+        if !offset.is_null()
+            && literal["isnull"] != true
+            && literal["ival"]
+                .as_object()
+                .is_none_or(|integer| integer.get("ival").and_then(Value::as_i64).unwrap_or(0) != 0)
+        {
+            self.existence.clone_from(&self.count);
+        }
+    }
+}
+
 pub(super) fn mark_nullable(ranges: &mut [Range]) {
     for range in ranges {
         merge(
@@ -112,38 +128,12 @@ pub(super) fn sublink(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Vec<
 }
 
 fn accepts_positional(routine: &Value, count: usize) -> bool {
-    if let Some(parameters) = routine["callParameters"].as_array() {
-        let required = parameters
-            .iter()
-            .filter(|p| p["default"] != true && p["variadic"] != true)
-            .count();
-        return count >= required
-            && (count <= parameters.len()
-                || parameters.last().is_some_and(|p| p["variadic"] == true));
-    }
     if let Some(input) = routine["inputCount"].as_u64() {
         let defaults = routine["defaultCount"].as_u64().unwrap_or(0);
         return (count as u64) >= input.saturating_sub(defaults)
             && ((count as u64) <= input || !field(routine, "variadicType").is_empty());
     }
     true
-}
-
-fn pinned_set(a: &Resolver, call: &Value) -> bool {
-    let parts = names(&call["funcname"]);
-    let (qualified, name) = match parts.as_slice() {
-        [name] => (false, *name),
-        ["pg_catalog", name] => (true, *name),
-        _ => return false,
-    };
-    if !a
-        .capture
-        .inventory("pinned_set_function")
-        .any(|row| row == name)
-    {
-        return false;
-    }
-    !shadowed_pinned_set(a, call, qualified, name)
 }
 
 fn shadowed_pinned_set(a: &Resolver, call: &Value, qualified: bool, name: &str) -> bool {
@@ -205,15 +195,16 @@ fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
             FunctionShape::Scalar
         };
     }
-    if pinned_set(a, call) {
-        return FunctionShape::Set;
-    }
-    if matches!(parts.as_slice(), [name] if shadowed_pinned_set(a, call, false, name))
-        || matches!(parts.as_slice(), ["pg_catalog", name] if shadowed_pinned_set(a, call, true, name))
-    {
-        return FunctionShape::Scalar;
-    }
     if builtin {
+        if shadowed_pinned_set(a, call, parts.len() == 2, name) {
+            return FunctionShape::Scalar;
+        }
+        if a.capture
+            .inventory("pinned_set_function")
+            .any(|row| row == *name)
+        {
+            return FunctionShape::Set;
+        }
         let mut candidates = a
             .capture
             .inventory("catalog_overload")
@@ -666,20 +657,7 @@ pub(super) fn finalize(
     if !fixed {
         merge(&mut rows.count, clauses.distinct);
     }
-    merge_dependencies(&mut rows.count, &rows.existence);
-    let offset = &n["limitOffset"];
-    if !offset.is_null()
-        && offset["A_Const"]["isnull"] != true
-        && offset["A_Const"]["ival"].as_object().is_none_or(|integer| {
-            integer
-                .get("ival")
-                .and_then(Value::as_i64)
-                .unwrap_or_default()
-                != 0
-        })
-    {
-        rows.existence = rows.count.clone();
-    }
+    rows.apply_offset(&n["limitOffset"]);
     Some(rows)
 }
 
@@ -687,6 +665,83 @@ pub(super) fn finalize(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn positional_arity_uses_catalog_counts() {
+        let mut row = json!({"inputCount":2,"defaultCount":1,"callParameters":[]});
+        assert!(!accepts_positional(&row, 0));
+        assert!(accepts_positional(&row, 1));
+        assert!(accepts_positional(&row, 2));
+        assert!(!accepts_positional(&row, 3));
+        row["variadicType"] = json!("23");
+        assert!(accepts_positional(&row, 3));
+        assert!(accepts_positional(&json!({}), 3));
+    }
+
+    #[test]
+    fn offset_promotes_count_dependencies_only_when_it_can_skip_rows() {
+        for (offset, skips) in [
+            (Value::Null, false),
+            (json!({"A_Const":{"isnull":true}}), false),
+            (
+                json!({"TypeCast":{"arg":{"A_Const":{"isnull":true}}}}),
+                true,
+            ),
+            (json!({"A_Const":{"ival":{}}}), false),
+            (json!({"A_Const":{"ival":{"ival":0}}}), false),
+            (json!({"A_Const":{"ival":{"ival":1}}}), true),
+            (json!({"ParamRef":{"number":1}}), true),
+        ] {
+            let mut rows = Rows {
+                existence: vec!["filter".into()],
+                count: vec!["rank".into()],
+                ..Rows::default()
+            };
+            rows.apply_offset(&offset);
+            assert_eq!(rows.count, ["rank", "filter"]);
+            if skips {
+                assert_eq!(rows.existence, rows.count);
+            } else {
+                assert_eq!(rows.existence, ["filter"]);
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_shadow_respects_visibility_and_explicit_schema_without_pinned_inventory() {
+        use super::super::{AddedEdges, Catalog, Changes};
+        use crate::catalog::Capture;
+
+        let capture = Capture {
+            snapshot: json!({}),
+            metadata: vec![(
+                "scalar_range_shadow".into(),
+                json!({"id":"v","schema":"s","name":"series","visible":true,"inputCount":0}),
+            )],
+            deferred: Default::default(),
+            version: 160000,
+        };
+        let catalog = Catalog::new(&capture);
+        let owner = json!({"id":"v"});
+        let mut changes = Changes::default();
+        let mut edges = AddedEdges::default();
+        let resolver = Resolver::with_tokens(
+            &catalog,
+            &owner,
+            Mode::View,
+            "",
+            Vec::new(),
+            &mut changes,
+            &mut edges,
+        );
+        let mut call = json!({"funcname":[{"String":{"sval":"series"}}]});
+        assert!(shape(&resolver, &call, None) == FunctionShape::Scalar);
+        call["funcname"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"String":{"sval":"pg_catalog"}}));
+        assert!(shape(&resolver, &call, None) == FunctionShape::Unknown);
+    }
 
     #[test]
     fn optional_range_affects_count_and_filters_but_not_plain_existence() {

@@ -262,7 +262,7 @@ export function readSnapshot(value: unknown): Snapshot {
     seen.add(c.position);
   }
 
-  const endpoints = new Set(ids);
+  const endpoints = { has: (id: string) => objects.has(id) || columns.has(id) };
   const relationships = new Map<string, string>();
   const fks = new Map<string, { target: string; positions: Set<number> }>();
   for (const r of requireObjectArray(root, "relationships")) {

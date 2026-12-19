@@ -237,15 +237,7 @@ impl Resolver<'_, '_> {
             merge(&mut rows.count, ordering.clone());
         }
         rows.ordering = ordering;
-        merge_dependencies(&mut rows.count, &rows.existence);
-        if !n["limitOffset"].is_null()
-            && n["limitOffset"]["A_Const"]["isnull"] != true
-            && n["limitOffset"]["A_Const"]["ival"]
-                .as_object()
-                .is_none_or(|i| i.get("ival").and_then(Value::as_i64).unwrap_or(0) != 0)
-        {
-            rows.existence = rows.count.clone();
-        }
+        rows.apply_offset(&n["limitOffset"]);
         Some((slots, rows))
     }
     pub(super) fn expand_star(&mut self, n: &Value, s: &Scope) -> Option<Vec<Slot>> {

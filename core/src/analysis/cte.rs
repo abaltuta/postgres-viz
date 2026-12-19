@@ -72,7 +72,6 @@ impl Resolver<'_, '_> {
             let name = field(c, "ctename").to_owned();
             if recursive {
                 s.ctes.remove(&name);
-                s.cte_rows.remove(&name);
                 s.lazy.insert(
                     name,
                     Rc::new(RefCell::new(Binding {
@@ -94,8 +93,7 @@ impl Resolver<'_, '_> {
                 };
                 rename(&mut slots, &c["aliascolnames"])?;
                 s.lazy.remove(&name);
-                s.cte_rows.insert(name.clone(), rows);
-                s.ctes.insert(name, Rc::new(slots));
+                s.ctes.insert(name, (Rc::new(slots), rows));
             }
         }
         if recursive {

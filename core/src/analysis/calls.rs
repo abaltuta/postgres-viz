@@ -245,18 +245,6 @@ impl<'a> Catalog<'a> {
     }
 }
 
-fn path(owner: &Value) -> Option<Vec<&str>> {
-    let mut schemas: Vec<_> = owner["searchPath"]
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    if !schemas.contains(&"pg_catalog") {
-        schemas.insert(0, "pg_catalog");
-    }
-    Some(schemas)
-}
-
 struct Lookup<'a, 'c> {
     calls: &'a Catalog<'c>,
     capture: &'a Capture,
@@ -299,7 +287,7 @@ fn visible<'a>(
     if parts.len() != 1 || rows.is_empty() {
         return rows;
     }
-    let Some(schemas) = path(a.owner) else {
+    let Some(schemas) = super::search_path(a.owner) else {
         return rows;
     };
     let filters = &a.capture.snapshot["schemas"];
@@ -357,7 +345,7 @@ fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<
         [schema, _] => by_schema(schema),
         [_] if a.mode != Mode::Routine => group.iter().find(|r| r.visible)?.oid.as_deref(),
         [_] => {
-            if let Some(schemas) = path(a.owner) {
+            if let Some(schemas) = super::search_path(a.owner) {
                 for schema in schemas {
                     if schema == "$user" || (!function && schema == "pg_temp") {
                         break;

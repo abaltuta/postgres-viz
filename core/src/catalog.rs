@@ -371,28 +371,17 @@ fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default()
 }
 
-fn structural_record(category: &str) -> Option<Record> {
-    match category {
-        "column" => Some(Record::Column),
-        "edge" => Some(Record::Relationship),
-        _ => None,
-    }
-}
-
 impl Rows {
+    fn add_batch(&mut self, record: Record, data: &str) -> Result<(), String> {
+        data.split('\n')
+            .try_for_each(|row| self.add_catalog(record, row))
+    }
+
     fn add_json(&mut self, category: &str, data: &str) -> Result<(), String> {
-        if let Some(category) = category.strip_suffix("_batch")
-            && let Some(record) = structural_record(category)
-        {
-            for row in data.split('\n') {
-                self.add_catalog(record, row)?;
-            }
-            return Ok(());
-        }
-        if let Some(record) = structural_record(category) {
-            return self.add_catalog(record, data);
-        }
         let cold = match category {
+            "column_batch" => return self.add_batch(Record::Column, data),
+            "edge_batch" => return self.add_batch(Record::Relationship, data),
+            "edge" => return self.add_catalog(Record::Relationship, data),
             "catalog_overload" => "catalog_overload",
             "call_type" => "call_type",
             "explicit_cast" => "explicit_cast",
@@ -616,7 +605,11 @@ mod tests {
             r#"{"id":"k1","schema":"s","name":"fk","kind":"constraint","parentId":"r1"}"#,
         )
         .unwrap();
-        rows.add_json("column", r#"{"typeOID":"23","position":2,"name":"x\u2028","type":"integer","objectId":"r1","id":"c1_2"}"#).unwrap();
+        rows.add_json(
+            "column_batch",
+            r#"["c1_2","r1","x\u2028","integer",2,"23"]"#,
+        )
+        .unwrap();
         rows.add_json("edge", r#"{"target":"c1_2","source":"c1_2","id":"fk:1:0","provenance":"catalog","kind":"fk","position":1,"constraintId":"k1"}"#).unwrap();
         let mut capture = rows.finish("db", "2026-01-01T00:00:00Z", None, &None, &[], 160000);
         assert_eq!(capture.snapshot["columns"][0]["typeOID"], "23");
@@ -769,11 +762,8 @@ mod tests {
             "parentId":null,"detail":null,"sql":"SELECT 1"}"#,
         )
         .unwrap();
-        rows.add_json(
-            "column",
-            r#"{"id":"c2_1","objectId":"r2","name":"n","position":1,"type":"integer","typeOID":"23"}"#,
-        )
-        .unwrap();
+        rows.add_json("column_batch", r#"["c2_1","r2","n","integer",1,"23"]"#)
+            .unwrap();
         let routine = json!({"id":"f9","schema":"s","name":"f","args":"",
             "language":"sql","returns":"integer","kind":"f","definition":null,"body":"SELECT 2"});
         rows.add_json("routine", &routine.to_string()).unwrap();

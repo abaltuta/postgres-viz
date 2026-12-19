@@ -1,5 +1,10 @@
 use std::cell::OnceCell;
 
+pub(super) fn unique_offset(definition: &str, sql: &str) -> Option<usize> {
+    let start = definition.find(sql)?;
+    (definition.rfind(sql) == Some(start)).then_some(start)
+}
+
 struct Line {
     start: usize,
     snippet: OnceCell<String>,
@@ -14,10 +19,8 @@ pub(super) struct EvidenceSource<'a> {
 
 impl<'a> EvidenceSource<'a> {
     pub(super) fn new(sql: &'a str, definition: &str) -> Self {
-        let definition_start = definition
-            .find(sql)
-            .filter(|&start| definition.rfind(sql) == Some(start))
-            .map(|start| definition[..start].encode_utf16().count());
+        let definition_start =
+            unique_offset(definition, sql).map(|start| definition[..start].encode_utf16().count());
         Self::at(sql, definition_start)
     }
 
@@ -114,4 +117,8 @@ fn evidence_source_preserves_snippets_and_utf16_at_byte_boundaries() {
     assert_eq!(source.snippet(inside_char), "");
     assert_eq!(source.position(inside_char), None);
     assert_eq!(EvidenceSource::new("x", "x x").position(0), None);
+    assert_eq!(EvidenceSource::new("aa", "aaa").position(0), None);
+    assert_eq!(EvidenceSource::new("x", "abc").position(0), None);
+    assert_eq!(unique_offset("𐐀x", "x"), Some(4));
+    assert_eq!(EvidenceSource::new("x", "𐐀x").position(0), Some(2));
 }

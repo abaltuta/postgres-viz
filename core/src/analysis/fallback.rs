@@ -151,7 +151,7 @@ impl<'a> Lookup<'a> {
             );
         }
         let inventory = |key: &str| c.metadata.iter().any(|(k, r)| k == key && r == name);
-        let Some(path) = self.routine["searchPath"].as_array() else {
+        let Some(schemas) = super::query::search_path(self.routine) else {
             if !routine
                 && (inventory("catalog_relation")
                     || rows.len() == 1 && inventory("hidden_relation"))
@@ -160,11 +160,6 @@ impl<'a> Lookup<'a> {
             }
             return Some(rows);
         };
-        let mut schemas = Vec::new();
-        if !path.iter().any(|v| v == "pg_catalog") {
-            schemas.push("pg_catalog");
-        }
-        schemas.extend(path.iter().filter_map(Value::as_str));
         let mut selected = Vec::new();
         let mut visible = HashSet::new();
         let include = c.snapshot["schemas"]["include"].as_array();

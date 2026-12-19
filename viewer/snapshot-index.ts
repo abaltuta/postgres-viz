@@ -1,4 +1,11 @@
-import type { Definition, Evidence, Relationship, Snapshot } from "./snapshot";
+import type {
+  Definition,
+  Evidence,
+  Relationship,
+  Snapshot,
+  SnapshotColumn,
+  SnapshotObject,
+} from "./snapshot";
 
 function append<T>(index: Map<string, T[]>, key: string, value: T) {
   const group = index.get(key);
@@ -10,8 +17,8 @@ function append<T>(index: Map<string, T[]>, key: string, value: T) {
 }
 
 export class SnapshotIndex {
-  private objects = new Set<string>();
-  private owners = new Map<string, string>();
+  readonly objects: ReadonlyMap<string, SnapshotObject>;
+  readonly columns: ReadonlyMap<string, SnapshotColumn>;
   private incoming = new Map<string, Relationship[]>();
   private outgoing = new Map<string, Relationship[]>();
   private definitions = new Map<string, Definition>();
@@ -27,13 +34,16 @@ export class SnapshotIndex {
     for (const record of snapshot.evidence) {
       append(this.byOwner, record.ownerId, record);
     }
+    const objects = new Map<string, SnapshotObject>();
     for (const o of snapshot.objects) {
-      this.objects.add(o.id);
-      this.owners.set(o.id, o.parentId ?? o.id);
+      objects.set(o.id, o);
     }
+    this.objects = objects;
+    const columns = new Map<string, SnapshotColumn>();
     for (const c of snapshot.columns) {
-      this.owners.set(c.id, c.objectId);
+      columns.set(c.id, c);
     }
+    this.columns = columns;
     for (const edge of snapshot.relationships) {
       append(this.incoming, edge.target, edge);
       append(this.outgoing, edge.source, edge);
@@ -51,7 +61,7 @@ export class SnapshotIndex {
   }
 
   owner(id: string): string {
-    return this.owners.get(id) ?? id;
+    return this.columns.get(id)?.objectId ?? this.objects.get(id)?.parentId ?? id;
   }
 
   definition(owner: string) {
@@ -80,7 +90,7 @@ export class SnapshotIndex {
   }
 
   objectPairs() {
-    const object = (id: string) => (this.objects.has(id) ? id : this.owner(id));
+    const object = (id: string) => this.columns.get(id)?.objectId ?? id;
     const pairs = new Map<
       string,
       { source: string; target: string; relationships: Relationship[] }

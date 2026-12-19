@@ -184,15 +184,14 @@ pub(super) fn endpoint<'a, V: JsonValue>(
             .ok_or("invalid object ID selector")?;
         return labels.objects.get(id.as_str()).copied().ok_or_else(missing);
     }
-    let mut matches = rows(s, "objects").iter().filter_map(|o| {
-        let label = labels.object(o);
-        (label == selector).then_some((o, label))
-    });
-    let (object, label) = matches.next().ok_or_else(missing)?;
-    if let Some((other, _)) = matches.next() {
+    let mut matches = rows(s, "objects")
+        .iter()
+        .filter(|o| labels.object(o) == selector);
+    let object = matches.next().ok_or_else(missing)?;
+    if let Some(other) = matches.next() {
         return Err(format!(
             "ambiguous object label {} ({} and {})",
-            json_string(&label),
+            json_string(selector),
             field(object, "kind"),
             field(other, "kind")
         ));
@@ -275,6 +274,14 @@ fn text_path(out: &mut String, path: &[&Value]) {
     }
 }
 
+pub(super) fn edge_fields(direction: &str) -> Result<(&'static str, &'static str), String> {
+    match direction {
+        "incoming" => Ok(("target", "source")),
+        "outgoing" => Ok(("source", "target")),
+        _ => Err("--direction must be incoming or outgoing".into()),
+    }
+}
+
 pub(super) fn refs(
     s: &Node<'_>,
     worker: &std::path::Path,
@@ -288,20 +295,13 @@ pub(super) fn refs(
     if selector.is_empty() {
         return Err("refs requires exactly one of --column or --object".into());
     }
-    if !matches!(direction, "incoming" | "outgoing") {
-        return Err("--direction must be incoming or outgoing".into());
-    }
+    let (from, to) = edge_fields(direction)?;
     if !matches!(depth, 1 | 2) {
         return Err("--depth must be 1 or 2".into());
     }
     let labels = Labels::new(s);
     let selected = endpoint(s, &labels, &selector, column, worker)?;
     let id = field(selected, "id");
-    let (from, to) = if direction == "outgoing" {
-        ("source", "target")
-    } else {
-        ("target", "source")
-    };
     let relationships = rows(s, "relationships");
     let first_edges: Vec<_> = relationships
         .iter()

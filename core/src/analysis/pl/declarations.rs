@@ -174,12 +174,9 @@ impl<'c> RowTypes<'c> {
         if d.percent && d.typ.len() == 1 && candidates.shadowed {
             return None;
         }
-        if d.typ.len() == 1 && r["searchPath"].is_array() {
-            let mut path = vec!["pg_catalog"];
-            if array(&r["searchPath"]).iter().any(|v| v == "pg_catalog") {
-                path.clear();
-            }
-            path.extend(array(&r["searchPath"]).iter().filter_map(Value::as_str));
+        if d.typ.len() == 1
+            && let Some(path) = crate::analysis::query::search_path(r)
+        {
             for schema in path {
                 if matches!(schema, "$user" | "pg_temp") {
                     return None;
@@ -211,7 +208,7 @@ impl<'c> Candidates<'c> {
 #[test]
 fn row_types_respect_schema_visibility_and_ambiguity() {
     let mut cap = super::super::tests::fixture("plpgsql", "");
-    for (schema, id) in [("s", "r1"), ("other", "r2")] {
+    for (schema, id) in [("s", "r1"), ("other", "r2"), ("pg_catalog", "r3")] {
         cap.metadata.push((
             "rowtype_relation".into(),
             serde_json::json!({"schema":schema,"name":"events","relation":id}),
@@ -225,9 +222,13 @@ fn row_types_respect_schema_visibility_and_ambiguity() {
     assert_eq!(types.resolve(&routine, &decls[2]), None);
     assert!(types.all.get().unwrap().contains_key("events"));
     assert_eq!(types.resolve(&routine, &decls[0]), None);
+    routine["searchPath"] = serde_json::json!([]);
+    assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r3"));
     routine["searchPath"] = serde_json::json!(["other", "s"]);
+    assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r3"));
+    routine["searchPath"] = serde_json::json!(["other", "pg_catalog", "s"]);
     assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r2"));
-    routine["searchPath"] = serde_json::json!(["$user", "s"]);
+    routine["searchPath"] = serde_json::json!(["$user", "s", "pg_catalog"]);
     assert_eq!(types.resolve(&routine, &decls[0]), None);
     cap.metadata
         .push(("hidden_relation".into(), "events".into()));
@@ -309,7 +310,7 @@ pub(super) fn parse<'c>(
                 if edits.len() == count {
                     return Some(Err(()));
                 }
-                let offset = def.find(body).filter(|i| Some(*i) == def.rfind(body))?;
+                let offset = crate::analysis::evidence::unique_offset(def, body)?;
                 edits.sort_by_key(|(d, _)| d.typ_range.start);
                 let mut fixed = def.to_owned();
                 for (d, _) in edits.iter().rev() {

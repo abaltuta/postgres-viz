@@ -1,6 +1,5 @@
-use native_tls::TlsConnector;
-use postgres::{Client, Config};
-use postgres_native_tls::MakeTlsConnector;
+use postgres::Client;
+use postgres_viz_core::connect;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,19 +13,36 @@ struct Database {
     major: i32,
 }
 
+fn fixture_url(url: &str, name: &str) -> String {
+    // The last dbname wins. Keep all other URI bytes intact, including '+' and '%20'.
+    let separator = match url.split_once('?') {
+        None => "?",
+        Some((_, "")) => "",
+        Some(_) => "&",
+    };
+    format!("{url}{separator}dbname={name}")
+}
+
+#[test]
+fn fixture_urls_preserve_encoded_values_and_override_the_database() {
+    let url = "postgresql://localhost/admin?application_name=a+b%20c%2Bd&dbname=one&database=two";
+    assert_eq!(fixture_url(url, "fixture"), format!("{url}&dbname=fixture"));
+    for url in ["postgres://localhost/admin", "postgres://localhost/admin?"] {
+        assert_eq!(
+            fixture_url(url, "fixture"),
+            "postgres://localhost/admin?dbname=fixture"
+        );
+    }
+}
+
 impl Database {
     fn new() -> Self {
         let url = std::env::var("DATABASE_URL").expect("set DATABASE_URL to a test server");
-        let config: Config = url.parse().expect("parse fixture connection options");
-        let tls = MakeTlsConnector::new(
-            TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .build()
-                .unwrap(),
+        assert!(
+            url.starts_with("postgresql://") || url.starts_with("postgres://"),
+            "DATABASE_URL must be a PostgreSQL URI"
         );
-        let mut admin = config
-            .clone()
-            .connect(tls.clone())
+        let mut admin = connect(&url, |name| std::env::var_os(name))
             .expect("connect to fixture administrator database");
         let version: i32 = admin
             .query_one("SELECT current_setting('server_version_num')::int", &[])
@@ -37,12 +53,6 @@ impl Database {
             assert_eq!(requested, major.to_string());
         }
 
-        let scheme = url
-            .find("://")
-            .expect("DATABASE_URL must be a PostgreSQL URI")
-            + 3;
-        let (base, query) = url.split_once('?').unwrap_or((&url, ""));
-        let authority = base[scheme..].split('/').next().unwrap();
         let unique = tempfile::Builder::new()
             .prefix("pgviz_test_")
             .tempdir()
@@ -55,17 +65,7 @@ impl Database {
             .unwrap()
             .to_ascii_lowercase();
         assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        let mut params = form_urlencoded::Serializer::new(String::new());
-        params.extend_pairs(
-            form_urlencoded::parse(query.as_bytes())
-                .filter(|(key, _)| key != "dbname" && key != "database"),
-        );
-        let query = params.finish();
-        let mut fixture_url = format!("{}{authority}/{name}", &url[..scheme]);
-        if !query.is_empty() {
-            fixture_url.push('?');
-            fixture_url.push_str(&query);
-        }
+        let fixture_url = fixture_url(&url, &name);
 
         admin
             .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
@@ -77,13 +77,14 @@ impl Database {
             url: fixture_url,
             major,
         };
-        fixture.client = Some(
-            config
-                .clone()
-                .dbname(&fixture.name)
-                .connect(tls)
-                .expect("connect to fixture database"),
-        );
+        let mut client = connect(&fixture.url, |name| std::env::var_os(name))
+            .expect("connect to fixture database");
+        let database: String = client
+            .query_one("SELECT current_database()", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(database, fixture.name);
+        fixture.client = Some(client);
         fixture
     }
 

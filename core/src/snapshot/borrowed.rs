@@ -4,16 +4,14 @@ use crate::wire::{
 };
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Number, Value};
-use std::{borrow::Cow, fmt, ops::Index, rc::Rc};
+use std::{borrow::Cow, fmt, ops::Index};
 
-#[derive(Clone)]
 pub(super) enum Node<'a> {
     Null,
     Number(Number),
     String(Cow<'a, str>),
     Array(Vec<Self>),
     Object(Record, Vec<Option<Self>>),
-    SharedObject(Record, Rc<Vec<Option<Self>>>, usize),
 }
 
 fn field_index(record: Record, key: &str) -> Option<usize> {
@@ -27,7 +25,7 @@ impl<'a> Node<'a> {
             Self::Number(_) => Value::from(super::number(self).unwrap()),
             Self::String(text) => Value::String(text.to_string()),
             Self::Array(items) => Value::Array(items.iter().map(Self::to_value).collect()),
-            Self::Object(record, _) | Self::SharedObject(record, ..) => Value::Object(
+            Self::Object(record, _) => Value::Object(
                 record
                     .fields_with_values(self)
                     .filter_map(|(key, value)| {
@@ -62,22 +60,15 @@ impl JsonValue for Node<'_> {
     fn get(&self, key: &str) -> Option<&Self> {
         match self {
             Self::Object(record, fields) => fields[field_index(*record, key)?].as_ref(),
-            Self::SharedObject(record, fields, offset) => {
-                fields[offset + field_index(*record, key)?].as_ref()
-            }
             _ => None,
         }
     }
 
     fn ordered_fields(&self, record: Record) -> Option<&[Option<Self>]> {
-        let (stored, fields) = match self {
-            Self::Object(stored, fields) => (*stored, fields.as_slice()),
-            Self::SharedObject(stored, fields, offset) => {
-                (*stored, &fields[*offset..offset + stored.fields().len()])
-            }
-            _ => return None,
-        };
-        (stored == record).then_some(fields)
+        match self {
+            Self::Object(stored, fields) if *stored == record => Some(fields),
+            _ => None,
+        }
     }
 
     fn kind(&self) -> Kind<'_, Self> {
@@ -86,7 +77,7 @@ impl JsonValue for Node<'_> {
             Self::Number(number) => Kind::Number(number),
             Self::String(text) => Kind::String(text),
             Self::Array(items) => Kind::Array(items),
-            Self::Object(..) | Self::SharedObject(..) => Kind::Object,
+            Self::Object(..) => Kind::Object,
         }
     }
 }
@@ -133,22 +124,13 @@ impl<'de> Visitor<'de> for Seed {
         let record = self
             .0
             .ok_or_else(|| de::Error::custom("unexpected object"))?;
-        let mut values = vec![None; record.fields().len()];
+        let mut values = Vec::new();
+        values.resize_with(record.fields().len(), || None);
         read_fields(record, self.1, map, &mut values)?;
         Ok(Node::Object(record, values))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        if let Some(
-            record @ (Record::Object
-            | Record::Column
-            | Record::Relationship
-            | Record::Definition
-            | Record::Evidence),
-        ) = self.0
-        {
-            return read_shared_rows(record, self.1, seq);
-        }
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(Seed(self.0, self.1))? {
             items.push(item);
@@ -231,95 +213,6 @@ fn read_fields<'de, A: MapAccess<'de>>(
         }
     }
     Ok(())
-}
-
-const ROWS_PER_SLAB: usize = 64;
-
-fn shared_objects(record: Record, fields: Vec<Option<Node<'_>>>) -> impl Iterator<Item = Node<'_>> {
-    let fields = Rc::new(fields);
-    (0..fields.len())
-        .step_by(record.fields().len())
-        .map(move |offset| Node::SharedObject(record, fields.clone(), offset))
-}
-
-fn read_shared_rows<'de, A: SeqAccess<'de>>(
-    record: Record,
-    content: SnapshotContent,
-    mut seq: A,
-) -> Result<Node<'de>, A::Error> {
-    let mut items = Vec::new();
-    let width = record.fields().len();
-    let mut chunk_rows = 8;
-    loop {
-        let mut fields = Vec::new();
-        let mut ended = false;
-        for _ in 0..chunk_rows {
-            if seq
-                .next_element_seed(SharedRow {
-                    record,
-                    fields: &mut fields,
-                    capacity: chunk_rows * width,
-                    content,
-                })?
-                .is_none()
-            {
-                ended = true;
-                break;
-            }
-        }
-        if !fields.is_empty() {
-            items.extend(shared_objects(record, fields));
-        }
-        if ended {
-            return Ok(Node::Array(items));
-        }
-        // Keep tail capacity small for short collections.
-        let max_rows = if items.len() < 2048 {
-            ROWS_PER_SLAB
-        } else {
-            256
-        };
-        chunk_rows = (chunk_rows * 2).min(max_rows);
-    }
-}
-
-struct SharedRow<'a, 'de> {
-    record: Record,
-    fields: &'a mut Vec<Option<Node<'de>>>,
-    capacity: usize,
-    content: SnapshotContent,
-}
-
-impl<'de> DeserializeSeed<'de> for SharedRow<'_, 'de> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SharedRow<'_, 'de> {
-    type Value = ();
-
-    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("a snapshot row")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        let Self {
-            record,
-            fields,
-            capacity,
-            content,
-        } = self;
-        let width = record.fields().len();
-        let offset = fields.len();
-        if offset == 0 {
-            fields.reserve_exact(capacity);
-        }
-        fields.resize_with(offset + width, || None);
-        read_fields(record, content, map, &mut fields[offset..])
-    }
 }
 
 struct Field(Record);

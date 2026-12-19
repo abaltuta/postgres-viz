@@ -230,11 +230,7 @@ impl<'a> Resolver<'a, '_> {
             return available.iter().copied().find(|o| o["id"] == id);
         }
         let catalog = relations.catalog.contains(name);
-        if let Some(path) = self.owner["searchPath"].as_array() {
-            let mut path: Vec<_> = path.iter().filter_map(Value::as_str).collect();
-            if !path.contains(&"pg_catalog") {
-                path.insert(0, "pg_catalog");
-            }
+        if let Some(path) = super::search_path(self.owner) {
             let filters = &self.capture.snapshot["schemas"];
             for schema in path {
                 if schema == "$user" || schema == "pg_catalog" && catalog {
@@ -377,7 +373,7 @@ impl<'a> Resolver<'a, '_> {
         }
         if self.owner.get("plVariables").is_some()
             && let Some(choice) =
-                super::pl_conflict::choose(self, n, &parts, &qualifier(s, qual), hits, &ids)
+                super::pl_conflict::choose(self, &parts, &qualifier(s, qual), hits, &ids)
         {
             ids = choice.ids;
             candidates = choice.candidates;

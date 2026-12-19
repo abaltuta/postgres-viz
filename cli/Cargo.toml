@@ -16,7 +16,4 @@ serde_json.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
-form_urlencoded.workspace = true
-native-tls.workspace = true
 postgres.workspace = true
-postgres-native-tls.workspace = true

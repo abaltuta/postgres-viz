@@ -17,8 +17,6 @@ export interface SecretStorageLike {
 export interface ConnectionProfile {
   id: string;
   name: string;
-  createdAt: number;
-  updatedAt: number;
 }
 
 interface ProfileState {
@@ -106,7 +104,7 @@ export class ConnectionProfileStore {
     });
   }
 
-  async migrateLegacy(defaultName = "Default"): Promise<void> {
+  async migrateLegacy(): Promise<void> {
     return this.enqueueMutation(async () => {
       const previousWorkspaceIds = this.previousWorkspaceIds();
       for (const { id } of this.state().profiles) {
@@ -132,7 +130,7 @@ export class ConnectionProfileStore {
         return;
       }
       if (!this.hasSavedProfiles()) {
-        await this.saveNow(defaultName, legacy);
+        await this.saveNow("Default", legacy);
       }
       await this.secrets.delete(this.legacySecretKey);
     });
@@ -168,8 +166,7 @@ export class ConnectionProfileStore {
 
   private async saveNow(name: string, conn: string): Promise<ConnectionProfile> {
     const state = this.state();
-    const now = Date.now();
-    const profile = { id: randomUUID(), name, createdAt: now, updatedAt: now };
+    const profile = { id: randomUUID(), name };
     const profiles = [...state.profiles, profile];
 
     const key = this.secretKey(profile.id);
@@ -192,7 +189,7 @@ export class ConnectionProfileStore {
   }
 
   private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.mutations.then(operation, () => operation());
+    const result = this.mutations.then(operation);
     this.mutations = result.then(
       () => undefined,
       () => undefined,
@@ -328,10 +325,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function timestampOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
 function nonEmptyTrimmedString(value: unknown): string | undefined {
   if (typeof value !== "string") {
     return undefined;
@@ -364,11 +357,5 @@ function normalizeProfile(value: unknown): ConnectionProfile | undefined {
   if (!id || !name) {
     return undefined;
   }
-  const createdAt = timestampOr(value.createdAt, 0);
-  return {
-    id,
-    name,
-    createdAt,
-    updatedAt: timestampOr(value.updatedAt, createdAt),
-  };
+  return { id, name };
 }

@@ -117,7 +117,6 @@ fn scalar_type(oid: &Value) -> bool {
 struct Catalog<'a> {
     relations: HashMap<(&'a str, &'a str), &'a str>,
     columns: HashMap<(&'a str, &'a str), &'a str>,
-    standard_dependencies: HashSet<&'a str>,
 }
 
 impl<'a> Catalog<'a> {
@@ -144,20 +143,7 @@ impl<'a> Catalog<'a> {
                 ))
             })
             .collect::<Option<_>>()?;
-        let standard_dependencies = snapshot["relationships"]
-            .as_array()?
-            .iter()
-            .filter(|r| {
-                r["provenance"].as_str() == Some("catalog")
-                    && matches!(r["kind"].as_str(), Some("depends-on" | "calls"))
-            })
-            .filter_map(|r| r["source"].as_str())
-            .collect();
-        Some(Self {
-            relations,
-            columns,
-            standard_dependencies,
-        })
+        Some(Self { relations, columns })
     }
 }
 
@@ -168,14 +154,10 @@ struct InsertTarget<'a> {
 
 // Accept exactly one VALUES row of scalar constants and positional slots.
 fn insert<'a>(stmt: &[Lexeme], catalog: &Catalog<'a>, slots: u64) -> Option<Vec<InsertTarget<'a>>> {
-    let [insert, into, schema, dot, table, open, rest @ ..] = stmt else {
+    let [into, schema, dot, table, open, rest @ ..] = stmt else {
         return None;
     };
-    if !keyword(insert, "insert")
-        || !keyword(into, "into")
-        || dot.token != Token::Period
-        || open.token != Token::LParen
-    {
+    if !keyword(into, "into") || dot.token != Token::Period || open.token != Token::LParen {
         return None;
     }
     let relation = *catalog
@@ -230,8 +212,6 @@ fn statement(tokens: &[Lexeme], pl: bool) -> Option<&[Lexeme]> {
 
 pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<Changes> {
     let capture = catalog.capture;
-    let mut pl_batch = pl::Batch::default();
-    let mut sql_edges = query::AddedEdges::default();
     let mut routines: Vec<_> = capture
         .metadata
         .iter()
@@ -243,24 +223,32 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
     if routines.is_empty() {
         return Some(Changes::default());
     }
+    let mut pl_batch = pl::Batch::default();
+    let mut sql_edges = query::AddedEdges::default();
     routines.sort_by_key(|r| r["id"].as_str());
-    let simple_catalog = Catalog::new(&capture.snapshot)?;
+    let inserts = std::cell::LazyCell::new(|| Catalog::new(&capture.snapshot));
+    let mut standard_dependencies = HashSet::new();
+    let mut seen = HashSet::new();
+    for edge in capture.snapshot["relationships"].as_array()? {
+        if let Some(id) = edge["id"].as_str() {
+            seen.insert(id.to_owned());
+        }
+        if edge["provenance"] == "catalog"
+            && matches!(edge["kind"].as_str(), Some("depends-on" | "calls"))
+            && let Some(source) = edge["source"].as_str()
+        {
+            standard_dependencies.insert(source);
+        }
+    }
     let mut changes = Changes::default();
-    let mut seen: HashSet<String> = capture.snapshot["relationships"]
-        .as_array()?
-        .iter()
-        .filter_map(|r| r["id"].as_str().map(str::to_owned))
-        .collect();
     for r in routines {
         if r["hasSQLBody"] == true {
-            if simple_catalog
-                .standard_dependencies
-                .contains(r["id"].as_str()?)
+            if standard_dependencies.contains(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
                 query::standard(catalog, parser, r, &mut changes, &mut sql_edges)?;
             }
-        } else if simple(r, &simple_catalog, &mut changes, &mut seen).is_some() {
+        } else if simple(r, || inserts.as_ref(), &mut changes, &mut seen).is_some() {
             continue;
         } else if r["language"] == "plpgsql" {
             pl::analyze(catalog, parser, r, &mut changes, &mut pl_batch, &seen)?;
@@ -274,9 +262,9 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
     Some(changes)
 }
 
-fn simple(
+fn simple<'a>(
     r: &Value,
-    catalog: &Catalog<'_>,
+    catalog: impl FnOnce() -> Option<&'a Catalog<'a>>,
     changes: &mut Changes,
     seen: &mut HashSet<String>,
 ) -> Option<()> {
@@ -311,9 +299,13 @@ fn simple(
         }
         return Some(());
     }
-    let targets = insert(stmt, catalog, slots)?;
+    let (op, rest) = stmt.split_first()?;
+    if !keyword(op, "insert") {
+        return None;
+    }
+    let targets = insert(rest, catalog()?, slots)?;
     let def = r["definition"].as_str()?;
-    let stmt_start = stmt.first()?.range.start;
+    let stmt_start = op.range.start;
     let stmt_end = stmt.last()?.range.end;
     let source = if pl {
         &body[stmt_start..stmt_end]
@@ -489,7 +481,7 @@ mod tests {
             assert!(
                 simple(
                     &cap.metadata[0].1,
-                    &catalog,
+                    || Some(&catalog),
                     &mut Changes::default(),
                     &mut HashSet::new()
                 )
@@ -599,6 +591,21 @@ mod tests {
         );
         assert_eq!(changes.proofs.len(), 4);
         assert_eq!(catalog.prior_edges_scanned.get(), 1);
+    }
+
+    #[test]
+    fn nested_cte_shadowing_preserves_the_outer_columns() {
+        let body = r#"WITH q AS (SELECT actor FROM s.events)
+            SELECT q.actor, (WITH q AS (SELECT "when" FROM s.events)
+                             SELECT "when" FROM q) FROM q"#;
+        let cap = fixture("sql", body);
+        let (edges, _) = analyze(&cap).unwrap();
+        let mut targets: Vec<_> = edges
+            .iter()
+            .map(|edge| edge["target"].as_str().unwrap())
+            .collect();
+        targets.sort_unstable();
+        assert_eq!(targets, ["c1", "c2"]);
     }
 
     #[test]
