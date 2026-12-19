@@ -843,6 +843,10 @@ pub(super) fn routine_tree(
     a.finish();
     Some(())
 }
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod view_tests;
+
 pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) -> Option<()> {
     let mut existing = AddedEdges::default();
     for def in list(&catalog.capture.snapshot["definitions"]) {

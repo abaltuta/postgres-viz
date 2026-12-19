@@ -1,19 +1,12 @@
 use crate::catalog::Capture;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 mod evidence;
 pub(crate) mod parser;
 mod predicates;
-mod projection;
 mod query;
 mod routines;
-
-pub(crate) enum ViewAnalysis {
-    Pending,
-    Projected(projection::Records),
-    NeedsResolver,
-}
 
 #[derive(Default)]
 struct Changes {
@@ -24,14 +17,7 @@ struct Changes {
     fallbacks: usize,
 }
 
-pub(crate) fn prepare(capture: &Capture) -> ViewAnalysis {
-    match projection::analyze(capture) {
-        Some(records) => ViewAnalysis::Projected(records),
-        None => ViewAnalysis::NeedsResolver,
-    }
-}
-
-fn native(capture: &Capture, views: ViewAnalysis, worker: &std::path::Path) -> Option<Changes> {
+fn native(capture: &Capture, worker: &std::path::Path) -> Option<Changes> {
     let mut parser = parser::Parser::with_worker(capture.version, worker);
     let catalog = query::Catalog::new(capture);
     let mut definitions = Changes::default();
@@ -39,35 +25,13 @@ fn native(capture: &Capture, views: ViewAnalysis, worker: &std::path::Path) -> O
     let mut changes = routines::analyze(&catalog, &mut parser)?;
     definitions.edges.append(&mut changes.edges);
     changes.edges = definitions.edges;
-    let projected = match views {
-        ViewAnalysis::Pending => projection::analyze(capture),
-        ViewAnalysis::Projected(records) => Some(records),
-        ViewAnalysis::NeedsResolver => None,
-    };
-    if let Some((view_edges, view_proofs)) = projected {
-        changes.edges.extend(view_edges);
-        let offset = changes.proofs.len();
-        changes
-            .proofs
-            .extend(view_proofs.into_iter().enumerate().map(|(i, mut proof)| {
-                if offset != 0 {
-                    proof["id"] = Value::String(format!("e{}", offset + i));
-                }
-                proof
-            }));
-    } else {
-        query::views(&catalog, &mut parser, &mut changes)?;
-    }
+    query::views(&catalog, &mut parser, &mut changes)?;
     Some(changes)
 }
 
-pub fn analyze(
-    mut capture: Capture,
-    views: ViewAnalysis,
-    worker: &std::path::Path,
-) -> Result<Value, String> {
+pub fn analyze(mut capture: Capture, worker: &std::path::Path) -> Result<Value, String> {
     let changes =
-        native(&capture, views, worker).ok_or("this capture requires unsupported SQL analysis")?;
+        native(&capture, worker).ok_or("this capture requires unsupported SQL analysis")?;
     apply_changes(&mut capture.snapshot, changes);
     capture.strip_column_types();
     complete_evidence(&mut capture.snapshot);
@@ -88,12 +52,7 @@ fn unsupported_analysis_reports_native_error() {
         version: 160000,
     };
     assert_eq!(
-        analyze(
-            capture,
-            ViewAnalysis::NeedsResolver,
-            std::path::Path::new("")
-        )
-        .unwrap_err(),
+        analyze(capture, std::path::Path::new("")).unwrap_err(),
         "this capture requires unsupported SQL analysis"
     );
 }

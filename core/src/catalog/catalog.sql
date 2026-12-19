@@ -7,10 +7,6 @@ rels AS (
           AND NOT(n.nspname=ANY($2::text[])) ELSE n.nspname=ANY($1) END
     AND NOT EXISTS(SELECT FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
 ),
--- Reuse the deparsed definition for both inventory scheduling and output.
-view_sql AS MATERIALIZED (
-  SELECT oid,pg_get_viewdef(oid,true) AS sql FROM rels WHERE relkind IN ('v','m')
-),
 cols AS (
   SELECT a.attrelid,a.attnum,a.attname,a.atttypid,format_type(a.atttypid,a.atttypmod) AS typename
   FROM pg_attribute a JOIN rels r ON r.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped
@@ -270,7 +266,12 @@ call_type_names AS (
   ) args JOIN pg_type t USING(oid)
 ),
 analysis_metadata AS (
-  SELECT /*NATIVE_ANALYSIS_METADATA*/true AS needed
+  SELECT EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))
+      OR EXISTS (SELECT FROM trg WHERE tgqual IS NOT NULL)
+      OR EXISTS (SELECT FROM policies)
+      OR EXISTS (SELECT FROM idx WHERE pg_catalog.strpos(sql, '.*') > 0)
+      OR EXISTS (SELECT FROM cons WHERE contype='x')
+      OR EXISTS (SELECT FROM procs WHERE lanname IN ('sql','plpgsql')) AS needed
 ),
 analysis_inventory(category,data) AS (
   SELECT 'catalog_overload',jsonb_build_object('id','f'||oid,'schema',nspname,'name',proname,'kind',prokind,'visible',pg_function_is_visible(oid),
@@ -301,7 +302,7 @@ analysis_inventory(category,data) AS (
   UNION ALL SELECT 'implicit_row_cast',jsonb_build_object('source',c.castsource::text,'target',c.casttarget::text)
     FROM shape_types s JOIN pg_type t ON t.oid=s.oid JOIN pg_cast c ON c.castsource=t.oid
     WHERE (SELECT needed FROM analysis_metadata) AND t.typtype='c' AND c.castcontext='i'
-)/*ANALYSIS_INVENTORY_END*/,
+),
 -- Keep relation-level dependencies when no more specific column dependency exists.
 relation_refs(source,kind,rel,att) AS (
   SELECT 'r'||v.ev_class,'selects',v.refobjid,v.refobjsubid FROM vdeps v WHERE v.refclassid='pg_class'::regclass
@@ -363,7 +364,7 @@ edges(kind,source,target) AS (
 ),
 objects(id,schema,name,kind,parent,detail,sql) AS (
   SELECT 'r'||r.oid,r.nspname,r.relname,CASE r.relkind WHEN 'f' THEN 'foreign' WHEN 'm' THEN 'matview' WHEN 'v' THEN 'view' ELSE 'table' END,
-    NULL::text,NULL::text,v.sql FROM rels r LEFT JOIN view_sql v ON v.oid=r.oid
+    NULL::text,NULL::text,CASE WHEN r.relkind IN ('v','m') THEN pg_get_viewdef(r.oid,true) END FROM rels r
   UNION ALL SELECT 'k'||oid,nspname,conname,'constraint','r'||conrelid,pg_get_constraintdef(oid,true),NULL FROM cons WHERE contype<>'f'
   -- Read the flags through JSON because PostgreSQL 16 and 17 lack these columns.
   UNION ALL SELECT id,nspname,conname,'constraint','r'||conrelid,
@@ -394,8 +395,6 @@ UNION ALL SELECT 'rowtype_relation',jsonb_build_object('name',t.typname,'schema'
   WHERE EXISTS (SELECT FROM procs WHERE lanname='plpgsql')
     AND t.typname IN (SELECT relname FROM rels)
 UNION ALL SELECT category,data FROM analysis_inventory
-UNION ALL SELECT 'view_inventory_deferred','true'::jsonb
-  WHERE NOT (SELECT needed FROM analysis_metadata) AND EXISTS (SELECT FROM rels WHERE relkind IN ('v','m'))
 UNION ALL SELECT 'visible_relation', jsonb_build_object('id','r'||oid,'name',relname) FROM rels WHERE pg_table_is_visible(oid)
 UNION ALL SELECT DISTINCT 'set_returning_operator',to_jsonb(o.oprname)
   FROM pg_operator o JOIN pg_proc p ON p.oid=o.oprcode WHERE p.proretset

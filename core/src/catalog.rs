@@ -1,4 +1,4 @@
-use crate::analysis::{self, ViewAnalysis};
+use crate::analysis;
 use crate::wire::Record;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::{ToSql, Type};
@@ -131,42 +131,20 @@ fn filters(include: &[String], exclude: &[String]) -> (Option<Vec<String>>, Vec<
     ((!include.is_empty()).then_some(include), exclude)
 }
 
-fn catalog_query(version: i32, inventory_only: bool) -> String {
-    let sql = if inventory_only {
-        let (prefix, _) = CATALOG_SQL
-            .split_once("/*ANALYSIS_INVENTORY_END*/")
-            .unwrap();
-        format!("{prefix} SELECT category,data::text FROM analysis_inventory")
-    } else {
-        CATALOG_SQL.to_owned()
-    };
-    sql.replace(
-        "/*NATIVE_ANALYSIS_METADATA*/true",
-        if inventory_only {
-            "true"
-        } else {
-            // Small view sets stay on a single query even if projection needs the resolver.
-            "EXISTS (SELECT FROM trg WHERE tgqual IS NOT NULL)
-             OR EXISTS (SELECT FROM policies)
-             OR EXISTS (SELECT FROM idx WHERE pg_catalog.strpos(sql, '.*') > 0)
-             OR EXISTS (SELECT FROM cons WHERE contype='x')
-             OR EXISTS (SELECT FROM view_sql WHERE ltrim(sql) LIKE 'SELECT DISTINCT ON %')
-             OR EXISTS (SELECT FROM procs WHERE lanname IN ('sql','plpgsql'))
-             OR (SELECT count(*) FROM (SELECT 1 FROM rels WHERE relkind IN ('v','m') LIMIT 8) views) BETWEEN 1 AND 7"
-        },
-    )
-    .replace(
-        "/*SQL_BODY*/",
-        if version >= 140000 {
-            "p.prosqlbody"
-        } else {
-            "NULL::pg_node_tree"
-        },
-    )
-    .replace(
-        "/*SEARCH_PATH_EXTRA_SPACE*/",
-        if version >= 170000 { r"\013" } else { "" },
-    )
+fn catalog_query(version: i32) -> String {
+    CATALOG_SQL
+        .replace(
+            "/*SQL_BODY*/",
+            if version >= 140000 {
+                "p.prosqlbody"
+            } else {
+                "NULL::pg_node_tree"
+            },
+        )
+        .replace(
+            "/*SEARCH_PATH_EXTRA_SPACE*/",
+            if version >= 170000 { r"\013" } else { "" },
+        )
 }
 
 // Connection errors can contain the connection string. Only report the stage
@@ -197,8 +175,8 @@ pub fn scan(
     include_fk: bool,
     worker: &std::path::Path,
 ) -> Result<Value, String> {
-    let (capture, views) = capture(db, include, exclude, include_fk)?;
-    analysis::analyze(capture, views, worker)
+    let capture = capture(db, include, exclude, include_fk)?;
+    analysis::analyze(capture, worker)
 }
 
 fn capture(
@@ -206,7 +184,7 @@ fn capture(
     include: &[String],
     exclude: &[String],
     include_fk: bool,
-) -> Result<(Capture, ViewAnalysis), String> {
+) -> Result<Capture, String> {
     let (include, exclude) = filters(include, exclude);
     let mut tx = db
         .build_transaction()
@@ -251,23 +229,11 @@ fn capture(
         }
     };
     let params: [&(dyn ToSql + Sync); 3] = [&include, &exclude, &include_fk];
-    let rows = read_catalog(&mut tx, &catalog_query(version, false), params)?;
-    let inventory_deferred = rows.inventory_deferred;
-    let mut capture = rows.finish(database, timestamp, identity, &include, &exclude, version);
-    let views = if inventory_deferred {
-        let prepared = analysis::prepare(&capture);
-        if matches!(prepared, ViewAnalysis::NeedsResolver) {
-            // The full resolver needs the inventory from the same snapshot.
-            capture.deferred =
-                read_catalog(&mut tx, &catalog_query(version, true), params)?.deferred;
-        }
-        prepared
-    } else {
-        ViewAnalysis::Pending
-    };
+    let rows = read_catalog(&mut tx, &catalog_query(version), params)?;
+    let capture = rows.finish(database, timestamp, identity, &include, &exclude, version);
     tx.commit()
         .map_err(stage("cannot complete catalog snapshot"))?;
-    Ok((capture, views))
+    Ok(capture)
 }
 
 fn read_catalog(
@@ -301,7 +267,6 @@ struct Rows {
     definitions: Vec<Value>,
     metadata: Vec<(String, Value)>,
     deferred: DeferredMetadata,
-    inventory_deferred: bool,
 }
 
 fn catalog_row_fields(record: Record) -> &'static [&'static str] {
@@ -390,10 +355,6 @@ impl Rows {
             "implicit_row_cast" => "implicit_row_cast",
             "pinned_set_function" => "pinned_set_function",
             "scalar_builtin_function" => "scalar_builtin_function",
-            "view_inventory_deferred" => {
-                self.inventory_deferred = true;
-                return Ok(());
-            }
             _ => {
                 let value =
                     serde_json::from_str(data).map_err(|_| "invalid PostgreSQL catalog JSON")?;
@@ -625,7 +586,7 @@ mod tests {
         assert!(output.contains(r#""relationships":[{"id":"fk:1:0","source":"c1_2","target":"c1_2","kind":"fk","provenance":"catalog","constraintId":"k1","position":1}]"#));
     }
 
-    fn capture_temp_views(count: usize, projection: &str) -> (Capture, ViewAnalysis) {
+    fn capture_temp_views(count: usize, projection: &str) -> Capture {
         let url = std::env::var("DATABASE_URL").unwrap();
         let settings = connection::settings(&url, |name| std::env::var_os(name)).unwrap();
         let mut db = connection::connect(&settings).unwrap();
@@ -647,24 +608,17 @@ mod tests {
 
     #[test]
     #[ignore = "requires a disposable PostgreSQL database"]
-    fn view_inventory_is_deferred_for_large_view_sets() {
-        let (capture, views) = capture_temp_views(2, "SELECT 1 AS n");
-        assert!(matches!(views, ViewAnalysis::Pending));
-        assert!(capture.has_inventory("scalar_builtin_function"));
-
-        let (capture, views) = capture_temp_views(8, "SELECT 1 AS n");
-        assert!(matches!(views, ViewAnalysis::Projected(_)));
-        assert!(!capture.has_inventory("scalar_builtin_function"));
-
-        let (capture, views) = capture_temp_views(8, "SELECT DISTINCT 1 AS n");
-        assert!(matches!(views, ViewAnalysis::Projected(_)));
-        assert!(!capture.has_inventory("scalar_builtin_function"));
-        assert!(!capture.has_inventory("rowtype_relation"));
-
-        let (capture, views) = capture_temp_views(8, "SELECT DISTINCT ON (1) 1 AS n");
-        assert!(matches!(views, ViewAnalysis::Pending));
-        assert!(capture.has_inventory("pinned_set_function"));
-        assert!(capture.has_inventory("scalar_builtin_function"));
+    fn views_load_inventory_in_the_initial_query() {
+        for (count, sql) in [
+            (2, "SELECT 1 AS n"),
+            (8, "SELECT 1 AS n"),
+            (8, "SELECT DISTINCT 1 AS n"),
+            (8, "SELECT DISTINCT ON (1) 1 AS n"),
+        ] {
+            let capture = capture_temp_views(count, sql);
+            assert!(capture.has_inventory("pinned_set_function"));
+            assert!(capture.has_inventory("scalar_builtin_function"));
+        }
     }
 
     #[test]
@@ -672,33 +626,20 @@ mod tests {
     fn index_inventory_is_loaded_when_analysis_requires_it() {
         let url = std::env::var("DATABASE_URL").unwrap();
         let settings = connection::settings(&url, |name| std::env::var_os(name)).unwrap();
-        for (index, fallback, inventory) in [
-            ("ordinary", false, false),
-            ("\"quoted.*\"", false, true),
-            ("ordinary", true, true),
-        ] {
+        for (index, inventory) in [("ordinary", false), ("\"quoted.*\"", true)] {
             let mut db = connection::connect(&settings).unwrap();
             db.batch_execute(&format!(
                 "CREATE TEMP TABLE indexed (n int);
                  CREATE INDEX {index} ON indexed (n)"
             ))
             .unwrap();
-            if fallback {
-                for i in 0..8 {
-                    db.batch_execute(&format!(
-                        "CREATE TEMP VIEW indexed_view_{i} AS SELECT n FROM indexed LIMIT 1"
-                    ))
-                    .unwrap();
-                }
-            }
             let row = db
                 .query_one(
                     "SELECT nspname::text FROM pg_namespace WHERE oid=pg_my_temp_schema()",
                     &[],
                 )
                 .unwrap();
-            let (capture, views) = capture(db, &[row.get(0)], &[], true).unwrap();
-            assert_eq!(matches!(views, ViewAnalysis::NeedsResolver), fallback);
+            let capture = capture(db, &[row.get(0)], &[], true).unwrap();
             assert_eq!(capture.has_inventory("scalar_builtin_function"), inventory);
         }
     }
@@ -727,8 +668,7 @@ mod tests {
                 )
                 .unwrap();
             let schema: String = row.get(0);
-            let (capture, analysis) = capture(db, &[schema], &[], true).unwrap();
-            assert!(matches!(analysis, ViewAnalysis::Pending));
+            let capture = capture(db, &[schema], &[], true).unwrap();
             assert!(capture.has_inventory("routine"));
             assert!(capture.has_inventory("scalar_builtin_function"));
         }

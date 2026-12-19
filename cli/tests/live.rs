@@ -676,6 +676,97 @@ fn assert_lineage(snapshot: &Value, schema: &str, view: &str, column: &str, expe
 
 #[test]
 #[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
+fn mixed_view_lineage_and_evidence() {
+    let mut db = Database::new();
+    let dir = tempfile::tempdir().unwrap();
+    db.sql("CREATE TABLE items (id int, amount int); CREATE TABLE allowed (id int)");
+    let tables = db.scan(&dir.path().join("tables.json"), &[]);
+    assert!(rows(&tables, "definitions").is_empty());
+    assert!(rows(&tables, "evidence").is_empty());
+
+    db.sql(
+        "
+        CREATE VIEW direct AS SELECT id AS key FROM items;
+        CREATE MATERIALIZED VIEW page AS
+            SELECT amount FROM items ORDER BY amount DESC, id LIMIT 5 OFFSET 2;
+        CREATE VIEW unique_ids AS SELECT DISTINCT id FROM items;
+        CREATE VIEW latest AS SELECT DISTINCT ON (id) amount FROM items ORDER BY id, amount DESC;
+        CREATE VIEW totals AS
+            WITH matched AS (SELECT i.amount FROM items i JOIN allowed a ON i.id = a.id)
+            SELECT sum(amount) AS total FROM matched;
+        CREATE FUNCTION item_ids() RETURNS SETOF int LANGUAGE sql AS 'SELECT id FROM public.items';
+    ",
+    );
+    let snapshot = db.scan(&dir.path().join("mixed.json"), &[]);
+    for (view, column, input) in [
+        ("direct", "key", "public.items.id"),
+        ("unique_ids", "id", "public.items.id"),
+        ("latest", "amount", "public.items.amount"),
+        ("totals", "total", "public.items.amount"),
+    ] {
+        assert_lineage(&snapshot, "public", view, column, &[input]);
+    }
+    assert_edge(
+        &snapshot,
+        "public",
+        "page.amount",
+        "public",
+        "items.amount",
+        "selects",
+        "parsed",
+    );
+    assert_edge(
+        &snapshot, "public", "page", "public", "items.id", "selects", "catalog",
+    );
+    let names = endpoint_names(&snapshot);
+    let page = rows(&snapshot, "definitions")
+        .iter()
+        .find(|d| names[field(d, "ownerId")] == json!(["public", "matview", "page"]))
+        .unwrap();
+    let sql = field(page, "sql")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        sql.contains("ORDER BY amount DESC, id")
+            && sql.contains("LIMIT 5")
+            && sql.contains("OFFSET 2"),
+        "{sql}"
+    );
+    let evidence = rows(&snapshot, "evidence");
+    for (index, proof) in evidence.iter().enumerate() {
+        assert_eq!(proof["id"], format!("e{index}"));
+    }
+    assert_eq!(names[field(&evidence[0], "ownerId")][1], "function");
+    assert!(evidence.iter().any(|e| e["ownerId"] == page["ownerId"]
+        && e["provenance"] == "parsed"
+        && field(e, "snippet").contains("ORDER BY")));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
+fn simple_views_propagate_worker_failure_and_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut db = Database::new();
+    db.sql("CREATE VIEW simple AS SELECT 1 AS n");
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("worker");
+    let scan = || {
+        let client = connect(&db.url, |name| std::env::var_os(name)).unwrap();
+        postgres_viz_core::scan(client, &[], &[], true, &worker).unwrap_err()
+    };
+    assert_eq!(scan(), "this capture requires unsupported SQL analysis");
+    std::fs::write(&worker, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(scan(), "this capture requires unsupported SQL analysis");
+    assert!((5..30).contains(&start.elapsed().as_secs()));
+}
+
+#[test]
+#[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
 fn cardinality_lineage() {
     let mut db = Database::new();
     db.sql(include_str!("../../core/bench/cardinality.sql"));

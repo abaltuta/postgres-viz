@@ -1,4 +1,43 @@
+use std::borrow::Cow;
 use std::cell::OnceCell;
+
+fn snippet(line: &str) -> Cow<'_, str> {
+    let line = line.trim();
+    let mut space = false;
+    for (index, (offset, ch)) in line.char_indices().enumerate() {
+        if index == 240 {
+            return Cow::Borrowed(&line[..offset]);
+        }
+        if ch.is_whitespace() {
+            if ch != ' ' || space {
+                let mut words = line.split_whitespace();
+                let mut normalized = String::with_capacity(line.len().min(240));
+                normalized.extend(
+                    words
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
+                        .take(240),
+                );
+                return Cow::Owned(normalized);
+            }
+            space = true;
+        } else {
+            space = false;
+        }
+    }
+    Cow::Borrowed(line)
+}
+
+#[test]
+fn normalizes_and_truncates_source_lines_by_character() {
+    let text = format!("  α\t β    {}   ", "é".repeat(240));
+    let expected = format!("α β {}", "é".repeat(236));
+    assert_eq!(snippet(&text), expected);
+    let canonical = format!("   {} β   ", "é".repeat(240));
+    assert_eq!(snippet(&canonical), "é".repeat(240));
+}
 
 pub(super) fn unique_offset(definition: &str, sql: &str) -> Option<usize> {
     let start = definition.find(sql)?;
@@ -52,7 +91,7 @@ impl<'a> EvidenceSource<'a> {
             let end = lines
                 .get(index + 1)
                 .map_or(self.sql.len(), |next| next.start - 1);
-            crate::analysis::projection::snippet(&self.sql[line.start..end]).into_owned()
+            snippet(&self.sql[line.start..end]).into_owned()
         })
     }
 
