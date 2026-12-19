@@ -1,26 +1,26 @@
 class PostgresViz < Formula
   desc "Explore PostgreSQL dependencies in an offline viewer"
   homepage "https://github.com/abaltuta/postgres-viz"
-  version "0.22.0"
+  version "0.22.1"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/abaltuta/postgres-viz/releases/download/v#{version}/postgres-viz-darwin-arm64.zip"
-      sha256 "2f0769f319b85a221088712c58c277fc1406ac3c6e773a3aab19a51a294f8f25"
+      sha256 "91c7145e7f7a1241eee893f31cbb41e909e33a5285092fd6abf1741c87336a51"
     else
       url "https://github.com/abaltuta/postgres-viz/releases/download/v#{version}/postgres-viz-darwin-amd64.zip"
-      sha256 "56b403d69cbe614eced4019ac776d197d043a54991118236599c9f5a33e0d0ac"
+      sha256 "d4c4c5fab59d664c6d7f3f321f15d958a6cf4ea32ad68cdb383dde92e56c666b"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/abaltuta/postgres-viz/releases/download/v#{version}/postgres-viz-linux-arm64.zip"
-      sha256 "ce9c236d3d8b7b71840639dd6ad17876f3f06ac2fd67fe9dcc46457a4010a95e"
+      sha256 "10174a714b558696577bf7659ba75f07d42628f6ef9f2acb70a93c5644725c24"
     else
       url "https://github.com/abaltuta/postgres-viz/releases/download/v#{version}/postgres-viz-linux-amd64.zip"
-      sha256 "01df3cf1a63720a6118e66c7097e02b9ba19763e617749cf91238d4ddb37033a"
+      sha256 "90cd0fca5587b266578772c9467c0c2920e8588a7dc9be7f1b1c3839bfca9831"
     end
   end
 
