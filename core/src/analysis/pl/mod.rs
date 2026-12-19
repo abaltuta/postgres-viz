@@ -1,5 +1,6 @@
 use super::{Capture, Changes, Parser, Value, json};
 use crate::analysis::evidence::{EvidenceSource, unique_offset};
+use crate::analysis::{field as text, list as array};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -31,14 +32,6 @@ fn scoped_reads_preserve_column_evidence_and_suppress_table_fallback() {
             .iter()
             .any(|p| p["relationshipId"] == "reads|f2|c2")
     );
-}
-
-fn array(v: &Value) -> &[Value] {
-    v.as_array().map(Vec::as_slice).unwrap_or_default()
-}
-
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or_default()
 }
 
 // All locations from libpg_query are byte offsets. Evidence in snapshot v1

@@ -1,15 +1,8 @@
-use super::{Changes, parser::Parser, query};
+use super::{Changes, field as text, list, parser::Parser, query};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-
-fn list(v: &Value) -> &[Value] {
-    v.as_array().map(Vec::as_slice).unwrap_or_default()
-}
-fn text<'a>(v: &'a Value, k: &str) -> &'a str {
-    v[k].as_str().unwrap_or_default()
-}
 
 fn trigger_ref(v: &Value) -> bool {
     let fields = list(&v["ColumnRef"]["fields"]);

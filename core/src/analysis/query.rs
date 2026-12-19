@@ -1,4 +1,4 @@
-use super::{Changes, evidence::EvidenceSource, parser::Parser};
+use super::{Changes, evidence::EvidenceSource, field, list, parser::Parser};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
@@ -41,12 +41,6 @@ pub(super) fn search_path(owner: &Value) -> Option<Vec<&str>> {
     Some(schemas)
 }
 
-fn field<'a>(v: &'a Value, k: &str) -> &'a str {
-    v[k].as_str().unwrap_or_default()
-}
-fn list(v: &Value) -> &[Value] {
-    v.as_array().map(Vec::as_slice).unwrap_or_default()
-}
 fn names(v: &Value) -> Vec<&str> {
     list(v)
         .iter()
@@ -352,14 +346,18 @@ impl<'a, 'c> Resolver<'a, 'c> {
             whole_rows: HashSet::new(),
         }
     }
-    fn id(&self) -> &str {
+    fn id(&self) -> &'a str {
         field(self.owner, "id")
     }
     fn edge(&mut self, kind: &str, target: &str, origin: &str) -> String {
-        let id = format!("{kind}|{}|{target}", self.id());
+        self.edge_from(self.id(), kind, target, origin)
+    }
+
+    fn edge_from(&mut self, source: &str, kind: &str, target: &str, origin: &str) -> String {
+        let id = format!("{kind}|{source}|{target}");
         if !self.snapshot_edges.contains(id.as_str()) && self.existing.insert(id.clone()) {
             self.changes.edges.push(
-                json!({"id":id,"kind":kind,"source":self.id(),"target":target,"provenance":origin}),
+                json!({"id":id,"kind":kind,"source":source,"target":target,"provenance":origin}),
             );
         }
         id
@@ -894,10 +892,7 @@ fn analyze_view(
             if source == &target || !corroborated {
                 continue;
             }
-            let id = format!("selects|{source}|{target}");
-            if !a.snapshot_edges.contains(id.as_str()) && a.existing.insert(id.clone()) {
-                a.changes.edges.push(json!({"id":id,"kind":"selects","source":source,"target":target,"provenance":"parsed"}));
-            }
+            a.edge_from(source, "selects", &target, "parsed");
         }
     }
     Some(())

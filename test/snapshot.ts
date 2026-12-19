@@ -72,6 +72,11 @@ assert.throws(
   /FK.*position/i,
 );
 const index = new SnapshotIndex(fixture);
+const reordered = new SnapshotIndex({ ...fixture, columns: [...fixture.columns].reverse() });
+assert.deepEqual(reordered.columnsByObject.get("t"), fixture.columns);
+const reduced = new SnapshotIndex({ ...fixture, columns: fixture.columns.slice(0, 1) });
+assert.deepEqual([...reduced.columnNames], ["amount"]);
+assert.equal(index.columnNames.has("memo"), true);
 const repeated = { ...fixture.evidence[0]!, id: "repeat" };
 const occurrences = new SnapshotIndex({
   ...fixture,

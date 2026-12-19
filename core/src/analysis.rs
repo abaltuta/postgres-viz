@@ -8,6 +8,14 @@ mod predicates;
 mod query;
 mod routines;
 
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
 #[derive(Default)]
 struct Changes {
     edges: Vec<Value>,

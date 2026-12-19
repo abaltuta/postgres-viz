@@ -792,13 +792,13 @@ function* excludedHcl(text: string): Generator<ExcludedRange> {
 function* sourceMatches(
   text: string,
   definition: string,
-  sql: boolean,
+  mode: "hcl" | "migration" | "sql",
   anchor: number,
-  psql = false,
   terminated?: boolean,
 ): Generator<OffsetMap | undefined> {
+  const psql = mode === "migration";
   let offset = text.indexOf(definition);
-  if (offset < 0 && !(sql ? /\b(?:function|procedure|do)\b/i : /\bas\b/).test(text)) {
+  if (offset < 0 && !(mode === "hcl" ? /\bas\b/ : /\b(?:function|procedure|do)\b/i).test(text)) {
     return;
   }
   const starts = terminated === undefined ? undefined : new Set<number>();
@@ -840,14 +840,14 @@ function* sourceMatches(
       offset = text.indexOf(definition, offset + 1);
     }
   }
-  const ranges = sql ? excludedSql(text, psql, visit) : excludedHcl(text);
+  const ranges = mode === "hcl" ? excludedHcl(text) : excludedSql(text, psql, visit);
   for (const [start, end, body, nextActivity] of ranges) {
     yield* matchesBefore(start);
     while (offset >= 0 && offset + anchor < end) {
       offset = text.indexOf(definition, offset + 1);
     }
     if (body && activity !== "inactive") {
-      for (const map of sourceMatches(body.text, definition, true, anchor, false, terminated)) {
+      for (const map of sourceMatches(body.text, definition, "sql", anchor, terminated)) {
         yield map && activity === "live"
           ? (index, end) => body.offsetAt(map(index, end), end)
           : undefined;
@@ -873,8 +873,8 @@ async function verifiedSource(
   const anchor = firstSqlToken(normalized);
   const terminated = declarationTerminated(normalized, anchor);
   const matches = (uri: vscode.Uri, text: string) => {
-    const sql = uri.path.endsWith(".sql");
-    return sourceMatches(text.replace(/\r\n?/g, "\n"), normalized, sql, anchor, sql, terminated);
+    const mode = uri.path.endsWith(".sql") ? "migration" : "hcl";
+    return sourceMatches(text.replace(/\r\n?/g, "\n"), normalized, mode, anchor, terminated);
   };
 
   const config = vscode.workspace.getConfiguration("postgresViz");

@@ -46,8 +46,6 @@ let data: Snapshot;
 let index: SnapshotIndex;
 let objects: ReadonlyMap<string, SnapshotObject> = new Map();
 let columns: SnapshotIndex["columns"] = new Map();
-let columnsByObject = new Map<string, Snapshot["columns"]>();
-const columnNames = new Set<string>();
 let catalogMatches: ReturnType<typeof searchCatalog> | undefined;
 let explorerView: ReturnType<typeof mountExplorer> | undefined;
 let groups = new Map<string, SnapshotObject[]>();
@@ -331,23 +329,8 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
     );
   }
 
-  columnsByObject = new Map();
-  columnNames.clear();
   catalogMatches = undefined;
   explorerView = undefined;
-
-  for (const c of next.columns) {
-    columnNames.add(c.name);
-    const group = columnsByObject.get(c.objectId);
-    if (group) {
-      group.push(c);
-    } else {
-      columnsByObject.set(c.objectId, [c]);
-    }
-  }
-  for (const group of columnsByObject.values()) {
-    group.sort((a, b) => a.position - b.position);
-  }
 
   groups = new Map();
   snapshotKinds.clear();
@@ -1369,7 +1352,7 @@ function searchCatalog(term: string) {
 
   // Views often repeat the same column names across many relations.
   const names = new Set<string>();
-  for (const name of columnNames) {
+  for (const name of index.columnNames) {
     if (dot >= 0 && !name.includes(".")) {
       continue;
     }
@@ -1380,7 +1363,7 @@ function searchCatalog(term: string) {
 
   for (const object of data.objects) {
     const owner = foldCase(label(object.id));
-    const columns = columnsByObject.get(object.id) ?? [];
+    const columns = index.columnsByObject.get(object.id) ?? [];
     // A match spanning the separator must start in the owner or at the dot.
     const across = dot >= 0 && (singleDot ? owner.endsWith(prefix) : owner.includes(prefix));
     const whole = owner.includes(term);
@@ -1476,7 +1459,7 @@ function mountExplorer() {
 
     const results = catalogMatches;
     catalogSections(catalog, results?.visible ?? data.objects, (group, o) => {
-      const cols = (results?.matches ?? columnsByObject).get(o.id) ?? [];
+      const cols = (results?.matches ?? index.columnsByObject).get(o.id) ?? [];
       const row = el(group, "div", undefined, "list");
       const object = button(
         row,
@@ -1516,7 +1499,7 @@ function mountExplorer() {
       if (!filter && expanded !== objectId) {
         const previous = entry(expanded)!;
         previous.parentElement!.replaceChildren(previous);
-        appendColumns(entry(objectId)!.parentElement!, columnsByObject.get(objectId) ?? []);
+        appendColumns(entry(objectId)!.parentElement!, index.columnsByObject.get(objectId) ?? []);
       }
       entry(next)?.setAttribute("aria-pressed", "true");
     }
@@ -1609,7 +1592,7 @@ function explorer(main: HTMLElement) {
 
   const members = [
     objectId,
-    ...(columnsByObject.get(objectId) ?? []).map((c) => c.id),
+    ...(index.columnsByObject.get(objectId) ?? []).map((c) => c.id),
     ...data.objects.filter((o) => o.parentId === objectId).map((o) => o.id),
   ];
 

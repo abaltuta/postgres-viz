@@ -19,6 +19,8 @@ function append<T>(index: Map<string, T[]>, key: string, value: T) {
 export class SnapshotIndex {
   readonly objects: ReadonlyMap<string, SnapshotObject>;
   readonly columns: ReadonlyMap<string, SnapshotColumn>;
+  readonly columnsByObject: ReadonlyMap<string, SnapshotColumn[]>;
+  readonly columnNames: ReadonlySet<string>;
   private incoming = new Map<string, Relationship[]>();
   private outgoing = new Map<string, Relationship[]>();
   private definitions = new Map<string, Definition>();
@@ -40,10 +42,19 @@ export class SnapshotIndex {
     }
     this.objects = objects;
     const columns = new Map<string, SnapshotColumn>();
+    const columnsByObject = new Map<string, SnapshotColumn[]>();
+    const columnNames = new Set<string>();
     for (const c of snapshot.columns) {
       columns.set(c.id, c);
+      append(columnsByObject, c.objectId, c);
+      columnNames.add(c.name);
+    }
+    for (const group of columnsByObject.values()) {
+      group.sort((a, b) => a.position - b.position);
     }
     this.columns = columns;
+    this.columnsByObject = columnsByObject;
+    this.columnNames = columnNames;
     for (const edge of snapshot.relationships) {
       append(this.incoming, edge.target, edge);
       append(this.outgoing, edge.source, edge);
