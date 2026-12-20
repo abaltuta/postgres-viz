@@ -8,13 +8,8 @@ impl Resolver<'_, '_> {
         }
     }
     fn write_column(&mut self, kind: &str, rel: &str, id: &str, at: Option<&Value>) -> Option<()> {
-        let origin = if self.mode == Mode::Standard {
-            let Some(v) = standard::origin(self, id) else {
-                return Some(());
-            };
-            v
-        } else {
-            "parsed"
+        let Some(origin) = standard::origin(self, id) else {
+            return Some(());
         };
         self.precise.insert((kind.into(), rel.into()));
         let edge = self.edge(kind, id, origin);
@@ -45,12 +40,7 @@ impl Resolver<'_, '_> {
             return Some(());
         }
         if width == 0 || width > cols.len() {
-            let origin = if self.mode == Mode::Standard {
-                standard::origin(self, rel)
-            } else {
-                Some("parsed")
-            };
-            if let Some(origin) = origin {
+            if let Some(origin) = standard::origin(self, rel) {
                 self.edge("inserts", rel, origin);
             }
             return Some(());
@@ -64,18 +54,17 @@ impl Resolver<'_, '_> {
         let infer = &n["infer"];
         if let Some(name) = infer["conname"].as_str() {
             let mut ids = Vec::new();
+            let objects = &self.catalog.relations().by_id;
             for e in list(&self.capture.snapshot["relationships"]) {
                 if !matches!(field(e, "kind"), "reads" | "constrains") {
                     continue;
                 }
-                let Some(k) = list(&self.capture.snapshot["objects"]).iter().find(|k| {
-                    k["id"] == e["source"]
-                        && k["kind"] == "constraint"
-                        && k["parentId"] == rel
-                        && k["name"] == name
-                }) else {
+                let Some(&k) = e["source"].as_str().and_then(|id| objects.get(id)) else {
                     continue;
                 };
+                if k["kind"] != "constraint" || k["parentId"] != rel || k["name"] != name {
+                    continue;
+                }
                 let detail = field(k, "detail");
                 if detail.starts_with("EXCLUDE ")
                     || e["kind"] == "constrains"

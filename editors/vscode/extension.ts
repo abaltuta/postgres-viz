@@ -19,7 +19,6 @@ import { captureSnapshot, type CaptureConfiguration } from "./capture";
 import {
   ConnectionProfileStore,
   defaultProfileName,
-  legacyConnectionKey,
   parseConnectionUrl,
   type ActiveConnection,
   type ConnectionProfile,
@@ -40,7 +39,6 @@ export function activate(context: vscode.ExtensionContext): void {
     context.workspaceState,
     context.secrets,
     workspaceId,
-    workspaceFile ? undefined : legacyConnectionKey(firstFolder),
     () =>
       (vscode.workspace.workspaceFolders ?? [])
         .map((folder) => folder.uri.toString())
@@ -86,7 +84,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   async function manageConnections(): Promise<void> {
-    await profiles.migrateLegacy();
+    await profiles.migrateWorkspaceCredentials();
     const addOption = { label: "Add connection", profile: undefined };
     const activeId = profiles.activeProfile()?.id;
     const connections = profiles.list().map((profile) => ({
@@ -120,7 +118,7 @@ export function activate(context: vscode.ExtensionContext): void {
   async function captureConnection(): Promise<
     { conn: string; profile?: ConnectionProfile } | undefined
   > {
-    await profiles.migrateLegacy();
+    await profiles.migrateWorkspaceCredentials();
     const profile = profiles.activeProfile();
     if (profile) {
       const conn = await profiles.connection(profile.id);
@@ -133,47 +131,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     const environment = process.env.DATABASE_URL;
-    const workspaceFolders = (vscode.workspace.workspaceFolders ?? []).map(({ name, uri }) => ({
-      name,
-      path: uri.path,
-      id: uri.toString(),
-    }));
-    const legacy = workspaceFile
-      ? await profiles.legacyFolders(workspaceFolders.map((folder) => folder.id))
-      : [];
-    if (!legacy.length) {
-      return environment ? { conn: environment } : saveProfile();
-    }
-
-    const options: (vscode.QuickPickItem & { folderId?: string; environment?: boolean })[] = [];
-    for (const folder of workspaceFolders) {
-      if (legacy.includes(folder.id)) {
-        options.push({
-          label: `Use connection from ${folder.name}`,
-          description: folder.path,
-          folderId: folder.id,
-        });
-      }
-    }
-    if (environment) {
-      options.push({ label: "Use DATABASE_URL", environment: true });
-    }
-    options.push({ label: "Cancel" });
-
-    const selected = await vscode.window.showQuickPick(options, {
-      title: "postgres-viz: Choose a database connection",
-    });
-    if (
-      selected?.folderId &&
-      vscode.workspace.workspaceFolders?.some(
-        (folder) => folder.uri.toString() === selected.folderId,
-      )
-    ) {
-      return profiles.copyLegacyConnection(selected.folderId);
-    }
-    if (selected?.environment && environment) {
-      return { conn: environment };
-    }
+    return environment ? { conn: environment } : saveProfile();
   }
 
   async function capture(original?: vscode.Uri): Promise<void> {
@@ -230,7 +188,7 @@ export function activate(context: vscode.ExtensionContext): void {
           }
 
           try {
-            const captured = await captureSnapshot(
+            const bytes = await captureSnapshot(
               executable,
               connection.conn,
               settings,
@@ -238,7 +196,6 @@ export function activate(context: vscode.ExtensionContext): void {
             );
 
             controller.signal.throwIfAborted();
-            const bytes = new TextEncoder().encode(JSON.stringify(captured) + "\n");
             const digest = snapshotDigest(bytes);
             await writeSnapshot(output, bytes, controller.signal, selected.digest);
 

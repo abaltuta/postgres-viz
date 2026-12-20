@@ -594,6 +594,34 @@ mod tests {
     }
 
     #[test]
+    fn conflict_constraint_reads_only_the_target_tables_key() {
+        let mut cap = fixture(
+            "sql",
+            "INSERT INTO s.events(actor) VALUES ($1) ON CONFLICT ON CONSTRAINT event_key DO NOTHING",
+        );
+        cap.snapshot["objects"].as_array_mut().unwrap().extend([
+            json!({"id":"r2","schema":"other","name":"archive","kind":"table"}),
+            json!({"id":"k2","kind":"constraint","parentId":"r2","name":"event_key","detail":"UNIQUE (actor)"}),
+            json!({"id":"k1","kind":"constraint","parentId":"r1","name":"event_key","detail":"UNIQUE (actor)"}),
+        ]);
+        cap.snapshot["columns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c3","objectId":"r2","name":"actor"}));
+        cap.snapshot["relationships"] = json!([
+            {"id":"other","kind":"constrains","source":"k2","target":"c3"},
+            {"id":"key","kind":"constrains","source":"k1","target":"c2"}
+        ]);
+        let (edges, _) = analyze(&cap).unwrap();
+        let reads: Vec<_> = edges
+            .iter()
+            .filter(|e| e["kind"] == "reads")
+            .map(|e| &e["target"])
+            .collect();
+        assert_eq!(reads, ["c2"]);
+    }
+
+    #[test]
     fn nested_cte_shadowing_preserves_the_outer_columns() {
         let body = r#"WITH q AS (SELECT actor FROM s.events)
             SELECT q.actor, (WITH q AS (SELECT "when" FROM s.events)

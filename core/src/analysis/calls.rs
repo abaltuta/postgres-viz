@@ -112,25 +112,14 @@ struct CallTypes<'a> {
 }
 
 struct NamedType<'a> {
-    schema: Option<Cow<'a, str>>,
-    oid: Option<Cow<'a, str>>,
+    schema: Cow<'a, str>,
+    oid: Cow<'a, str>,
     visible: bool,
 }
 
 struct TypeFlags {
     string_type: bool,
     cast_target: bool,
-}
-
-impl<'a> CallTypes<'a> {
-    fn insert(&mut self, name: Cow<'a, str>, row: NamedType<'a>, flags: TypeFlags) {
-        self.by_oid
-            .insert(row.oid.clone().unwrap_or_default(), flags);
-        self.names
-            .entry(name)
-            .or_insert_with(|| Vec::with_capacity(1))
-            .push(row);
-    }
 }
 
 impl<'a> Catalog<'a> {
@@ -187,33 +176,23 @@ impl<'a> Catalog<'a> {
     fn types(&self) -> &CallTypes<'a> {
         self.types.get_or_init(|| {
             let mut types = CallTypes::default();
-            for row in self.capture.metadata_rows("call_type") {
-                types.insert(
-                    Cow::Borrowed(field(row, "name")),
-                    NamedType {
-                        schema: row["schema"].as_str().map(Cow::Borrowed),
-                        oid: row["oid"].as_str().map(Cow::Borrowed),
-                        visible: row["visible"] == true,
-                    },
-                    TypeFlags {
-                        string_type: row["stringType"] == true,
-                        cast_target: row["castTarget"] == true,
-                    },
-                );
-            }
             for row in self.capture.deferred_call_types() {
-                types.insert(
-                    row.name,
-                    NamedType {
-                        schema: Some(row.schema),
-                        oid: Some(row.oid),
-                        visible: row.visible,
-                    },
+                types.by_oid.insert(
+                    row.oid.clone(),
                     TypeFlags {
                         string_type: row.string_type,
                         cast_target: row.cast_target,
                     },
                 );
+                types
+                    .names
+                    .entry(row.name)
+                    .or_insert_with(|| Vec::with_capacity(1))
+                    .push(NamedType {
+                        schema: row.schema,
+                        oid: row.oid,
+                        visible: row.visible,
+                    });
             }
             types
         })
@@ -335,15 +314,10 @@ fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<
         parts = &parts[1..];
     }
     let group = a.calls.types().names.get(*parts.last()?)?;
-    let by_schema = |s: &str| {
-        group
-            .iter()
-            .find(|r| r.schema.as_deref() == Some(s))
-            .and_then(|r| r.oid.as_deref())
-    };
+    let by_schema = |s: &str| group.iter().find(|r| r.schema == s).map(|r| r.oid.as_ref());
     match parts {
         [schema, _] => by_schema(schema),
-        [_] if a.mode != Mode::Routine => group.iter().find(|r| r.visible)?.oid.as_deref(),
+        [_] if a.mode != Mode::Routine => Some(group.iter().find(|r| r.visible)?.oid.as_ref()),
         [_] => {
             if let Some(schemas) = super::search_path(a.owner) {
                 for schema in schemas {
@@ -985,17 +959,14 @@ mod tests {
         let capture = Capture {
             version: 160000,
             snapshot: json!({"database": "db"}),
-            deferred: Default::default(),
-            metadata: [
-                json!({"name":"t","schema":"first","oid":"501","castTarget":true}),
-                json!({"name":"t","schema":"first","oid":"502","castTarget":true}),
-                json!({"name":"t","schema":"second","oid":"503","visible":true}),
-                json!({"name":"t","schema":"pg_catalog","oid":"504"}),
-                json!({"name":"alias","schema":"pg_catalog","oid":"501","stringType":true}),
-            ]
-            .into_iter()
-            .map(|row| ("call_type".into(), row))
-            .collect(),
+            metadata: vec![],
+            deferred: crate::catalog::call_type_fixture(&[
+                r#"{"name":"t","schema":"first","oid":"501","castTarget":true,"stringType":false,"visible":false}"#,
+                r#"{"name":"t","schema":"first","oid":"502","castTarget":true,"stringType":false,"visible":false}"#,
+                r#"{"name":"t","schema":"second","oid":"503","castTarget":false,"stringType":false,"visible":true}"#,
+                r#"{"name":"t","schema":"pg_catalog","oid":"504","castTarget":false,"stringType":false,"visible":false}"#,
+                r#"{"name":"alias","schema":"pg_catalog","oid":"501","castTarget":false,"stringType":true,"visible":false}"#,
+            ]),
         };
         let calls = Catalog::new(&capture);
         let owner = json!({"searchPath": ["first", "second", "pg_catalog"]});

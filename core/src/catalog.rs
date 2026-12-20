@@ -71,40 +71,26 @@ impl Capture {
             .map(|row| row.expect("valid catalog JSON"))
     }
 
-    pub(crate) fn metadata_rows<'a>(
-        &'a self,
-        category: &'a str,
-    ) -> impl Iterator<Item = &'a Value> {
+    pub fn inventory<'a>(&'a self, category: &'a str) -> impl Iterator<Item = &'a Value> {
         self.metadata
             .iter()
             .filter(move |(kind, _)| kind == category)
             .map(|(_, row)| row)
-    }
-
-    pub fn inventory<'a>(&'a self, category: &'a str) -> impl Iterator<Item = &'a Value> {
-        self.metadata_rows(category).chain(
-            self.deferred
-                .groups
-                .get(category)
-                .into_iter()
-                .flat_map(DeferredGroup::rows),
-        )
+            .chain(
+                self.deferred
+                    .groups
+                    .get(category)
+                    .into_iter()
+                    .flat_map(DeferredGroup::rows),
+            )
     }
 
     pub fn column_types(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.metadata
-            .iter()
-            .filter(|(kind, _)| kind == "column")
-            .map(|(_, column)| (field(column, "id"), field(column, "typeOID")))
-            .chain(
-                self.snapshot["columns"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|column| {
-                        Some((field(column, "id"), column.get("typeOID")?.as_str()?))
-                    }),
-            )
+        self.snapshot["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|column| Some((field(column, "id"), column.get("typeOID")?.as_str()?)))
     }
 
     pub fn strip_column_types(&mut self) {
@@ -269,42 +255,38 @@ struct Rows {
     deferred: DeferredMetadata,
 }
 
-fn catalog_row_fields(record: Record) -> &'static [&'static str] {
-    match record {
-        Record::Column => &["id", "objectId", "name", "type", "position", "typeOID"],
-        Record::Relationship => &record.fields()[..5],
-        _ => unreachable!(),
+#[cfg(test)]
+pub(crate) fn call_type_fixture(records: &[&str]) -> DeferredMetadata {
+    let mut rows = Rows::default();
+    for record in records {
+        rows.add_json("call_type", record).unwrap();
     }
+    rows.deferred
 }
 
 impl Rows {
-    fn add_catalog(&mut self, record: Record, data: &str) -> Result<(), String> {
-        let value = serde_json::from_str(data).map_err(|_| "invalid PostgreSQL catalog JSON")?;
-        let value = if let Value::Array(values) = value {
-            let fields = catalog_row_fields(record);
-            if fields.len() != values.len() {
+    fn add_batch(&mut self, record: Record, data: &str) -> Result<(), String> {
+        let (fields, rows): (&[&str], _) = match record {
+            Record::Column => (
+                &["id", "objectId", "name", "type", "position", "typeOID"],
+                &mut self.columns,
+            ),
+            Record::Relationship => (&record.fields()[..5], &mut self.edges),
+            _ => unreachable!(),
+        };
+        for line in data.split('\n') {
+            let values: Vec<Value> =
+                serde_json::from_str(line).map_err(|_| "invalid PostgreSQL catalog JSON")?;
+            if values.len() != fields.len() {
                 return Err("invalid PostgreSQL catalog JSON".into());
             }
-            Value::Object(
+            rows.push(Value::Object(
                 fields
                     .iter()
                     .map(|&field| field.to_owned())
                     .zip(values)
                     .collect(),
-            )
-        } else {
-            value
-        };
-        if record == Record::Column {
-            if !value.is_object() {
-                return Err("invalid catalog column".into());
-            }
-            if value.get("typeOID").is_none() {
-                return Err("missing catalog column type".into());
-            }
-            self.columns.push(value);
-        } else {
-            self.edges.push(value);
+            ));
         }
         Ok(())
     }
@@ -337,16 +319,10 @@ fn field<'a>(row: &'a Value, key: &str) -> &'a str {
 }
 
 impl Rows {
-    fn add_batch(&mut self, record: Record, data: &str) -> Result<(), String> {
-        data.split('\n')
-            .try_for_each(|row| self.add_catalog(record, row))
-    }
-
     fn add_json(&mut self, category: &str, data: &str) -> Result<(), String> {
         let cold = match category {
             "column_batch" => return self.add_batch(Record::Column, data),
             "edge_batch" => return self.add_batch(Record::Relationship, data),
-            "edge" => return self.add_catalog(Record::Relationship, data),
             "catalog_overload" => "catalog_overload",
             "call_type" => "call_type",
             "explicit_cast" => "explicit_cast",
@@ -369,6 +345,7 @@ impl Rows {
 
     fn add(&mut self, category: &str, mut value: Value) -> Result<(), String> {
         match category {
+            "edge" => self.edges.push(value),
             "object" => {
                 let object = value.as_object_mut().ok_or("invalid catalog object")?;
                 for key in ["parentId", "detail"] {
@@ -459,6 +436,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn catalog_batches_require_positional_rows_of_the_expected_width() {
+        for (category, row) in [
+            ("column_batch", r#"{"typeOID":"23","id":"c2_1"}"#),
+            ("edge_batch", r#"{"id":"fk"}"#),
+            ("column_batch", r#"["c1","r1","x","int",1]"#),
+            ("edge_batch", r#"["e1","a","b","reads","catalog",0]"#),
+        ] {
+            assert_eq!(
+                Rows::default().add_json(category, row).unwrap_err(),
+                "invalid PostgreSQL catalog JSON"
+            );
+        }
+    }
+
+    #[test]
     fn catalog_batches_keep_row_boundaries() {
         let mut rows = Rows::default();
         rows.add_json(
@@ -476,7 +468,7 @@ mod tests {
         assert!(rows.edges[0].get("position").is_none());
         rows.add_json(
             "column_batch",
-            r#"{"typeOID":"23","id":"c2_1"}
+            r#"["c2_1","r2","second","integer",1,"23"]
 ["c2_2","r2","third\nfourth","text",2,"25"]"#,
         )
         .unwrap();

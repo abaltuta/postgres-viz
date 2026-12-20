@@ -23,8 +23,11 @@
       direction.value = value;
       direction.dispatchEvent(new Event("change"));
     };
-    find("nav button", "Object explorer").click();
+    const findObject = find("header button", "Find object or column");
+    check(findObject, "Missing global search");
+    findObject.click();
     const search = one('.explorer input[type="search"]');
+    check(search && doc.activeElement === search, "Search did not focus the catalog");
     search.value = "outstanding";
     search.dispatchEvent(new Event("input"));
     one(".catalog-column").click();
@@ -32,11 +35,18 @@
     check(fits(heading()), "Qualified name clipped at 320px");
     check(fits(one(".catalog")), "Indented catalog column overflows");
     check(one(".catalog-column").clientHeight >= 42, "Small touch target in column results");
-    choose("outgoing");
+    const reverse = find("aside button", "View 3 outgoing paths");
+    check(reverse, "Missing outgoing paths shortcut");
+    reverse.click();
     const id = "billing.invoices.id";
     const hop = find(".path button", id);
     check(hop && fits(hop), "Two-hop path unreadable");
     hop.click();
+    check(doc.querySelectorAll(".path.selected button").length === 2, "Incomplete path highlight");
+    const jump = find(".trail button", "Hop 2: " + id);
+    check(jump && fits(jump), "Missing or clipped hop shortcut");
+    jump.click();
+    check(doc.activeElement === doc.querySelectorAll(".hop-actions")[1], "Wrong hop focused");
     const open = find(".explore-hop", "Explore " + id);
     check(open && fits(open) && open.clientHeight >= 42, "Explore action clipped or too small");
     check([...doc.querySelectorAll(".proof h3")].every(fits), "Evidence heading clipped");
@@ -65,6 +75,27 @@
     check(heading().textContent === "reporting.receivables" &&
       one('.catalog [aria-pressed="true"]').textContent === "reporting.receivables",
       "Exploring an object should select its catalog entry");
+    find("nav button", "Orbital map").click();
+    const map = one(".pan svg");
+    const mark = (name) => map.querySelector('[aria-label="' + name + '"]');
+    const labeled = (name) => mark(name).querySelector("text");
+    check(map.querySelectorAll("circle").length === 161, "Lost orbital objects");
+    check(find(".pan svg text", "billing"), "Missing schema label");
+    check(labeled("reporting.receivables") && labeled("reporting.open_invoices"),
+      "Missing selected object or adjacent object");
+    const other = "billing.net(numeric)";
+    check(!labeled(other), "Unrelated label visible");
+    mark(other).focus();
+    check(labeled(other), "Focused object has no label");
+    mark(other).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    mark(other).blur();
+    check(labeled(other) && !labeled("reporting.receivables"), "Stale orbital selection");
+    const count = () => map.querySelectorAll("text").length;
+    const initial = count();
+    find(".tools button", "Zoom in").click();
+    check(count() > initial, "Zoom should reveal more labels");
+    find(".tools button", "Fit").click();
+    check(count() === initial, "Fit should restore focused labels");
     result.textContent = "PASS";
   } catch (error) {
     result.textContent = "FAIL " + error.message;

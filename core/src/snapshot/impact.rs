@@ -239,15 +239,15 @@ pub(super) fn impact(
     }
 }
 
-fn shortest_path<'a, V: JsonValue>(
+fn shortest_path<'a, 'data>(
     mut queue: VecDeque<(&'a str, usize)>,
-    adjacency: &HashMap<&'a str, Vec<&'a V>>,
+    adjacency: &HashMap<&'a str, Vec<&'a Node<'data>>>,
     from: &str,
     to: &str,
     destination: &str,
     depth: Option<usize>,
-) -> (Option<Vec<&'a V>>, bool) {
-    let mut predecessors: HashMap<_, Option<&V>> =
+) -> (Option<Vec<&'a Node<'data>>>, bool) {
+    let mut predecessors: HashMap<_, Option<&Node<'_>>> =
         queue.iter().map(|&(id, _)| (id, None)).collect();
     let mut truncated = false;
     while let Some((mut id, distance)) = queue.pop_front() {

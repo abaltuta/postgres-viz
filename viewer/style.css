@@ -480,7 +480,9 @@ svg {
 }
 
 /* Dependency paths and evidence */
-.path {
+.path,
+.trail {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -491,6 +493,11 @@ svg {
     overflow-wrap: anywhere;
     text-align: start;
   }
+}
+
+.path.selected button {
+  background: var(--active);
+  border-color: var(--wire);
 }
 
 .hop-actions {

@@ -19,31 +19,37 @@ Runtime-built SQL, ambiguous calls, and caller-dependent search paths can leave 
 
 ## Try it
 
-[Download the latest release](https://github.com/abaltuta/postgres-viz/releases/latest) for macOS, Linux, or Windows. With mise, install and launch the demo in two commands.
+[Download the latest release](https://github.com/abaltuta/postgres-viz/releases/latest) for macOS, Linux, or Windows.
+
+### mise
 
 ```sh
 mise use -g github:abaltuta/postgres-viz@0.22.1
-postgres-viz demo
 ```
 
-The demo needs no database. In **Object explorer**, search for `billing.invoices.total`, select **total**, then follow **Referenced by** two hops to see the invoice-total function and reporting view.
-
-To keep tracing a dependency, select a path in **Object explorer** or **Visual neighborhood**. Each hop shows its evidence and an **Explore** button. For example, search for `reporting.receivables.outstanding`, select **outstanding**, choose **Depends on** and **2 hops**, then select the path to `billing.invoices.id`. Use **Explore reporting.open_invoices.amount** to continue from the intermediate column, or **Explore billing.invoices.id** to start from the invoice ID.
-
-<details>
-<summary>Homebrew and Scoop</summary>
+### Homebrew
 
 ```sh
 brew tap abaltuta/postgres-viz https://github.com/abaltuta/postgres-viz
 brew install abaltuta/postgres-viz/postgres-viz
 ```
 
+### Scoop
+
 ```powershell
 scoop bucket add postgres-viz https://github.com/abaltuta/postgres-viz
 scoop install postgres-viz/postgres-viz
 ```
 
-</details>
+### Run the demo
+
+```sh
+postgres-viz demo
+```
+
+The demo needs no database. In **Object explorer**, search for `billing.invoices.total`, select **total**, then follow **Referenced by** two hops to see the invoice-total function and reporting view.
+
+To keep tracing a dependency, select a path in **Object explorer** or **Visual neighborhood**. Each hop shows its evidence and an **Explore** button. For example, search for `reporting.receivables.outstanding`, select **outstanding**, choose **Depends on** and **2 hops**, then select the path to `billing.invoices.id`. Use **Explore reporting.open_invoices.amount** to continue from the intermediate column, or **Explore billing.invoices.id** to start from the invoice ID.
 
 ## Scan and query your database
 
@@ -139,6 +145,15 @@ mise exec -- pnpm typecheck
 mise exec -- pnpm lint
 mise exec -- pnpm format:check
 mise exec -- pnpm smoke
+```
+
+After installing dependencies, `mise run check` runs type checking, lint, formatting checks and the smoke suite, which builds the viewer and CLI. At most once a week it checks the default `target/debug` directory and runs `cargo clean --profile dev` if it exceeds 20 GiB. Cleanup skips CI, custom Cargo target or build directories, and symlinked target or debug directories. Release builds are preserved.
+
+Development builds keep limited debug information for workspace code. Dependencies and tests omit it by default. To enable full debug information for workspace code temporarily, run one of these commands after building the viewer.
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=2 mise exec -- cargo build
+CARGO_PROFILE_TEST_DEBUG=2 mise exec -- cargo test
 ```
 
 Run `mise exec -- pnpm test:db` for live fixtures on PostgreSQL 16 in Docker. Set `PGVIZ_POSTGRES_MAJOR` for 17–19 or `DATABASE_URL` for a disposable server. After building, set `CHROME_BIN` to Chrome or Chromium and run `mise exec -- pnpm test:ui`.

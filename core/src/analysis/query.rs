@@ -553,20 +553,18 @@ impl<'a, 'c> Resolver<'a, 'c> {
             "RangeVar" => {
                 let name = field(n, "relname");
                 let schema = field(n, "schemaname");
-                if schema.is_empty() && s.lazy.contains_key(name) {
-                    let (slots, cardinality) = self.resolve_cte(name, s)?;
+                let cte = if !schema.is_empty() {
+                    None
+                } else if s.lazy.contains_key(name) {
+                    Some(self.resolve_cte(name, s)?)
+                } else {
+                    s.ctes.get(name).cloned()
+                };
+                if let Some((slots, cardinality)) = cte {
                     Range {
                         name: name.into(),
                         slots,
                         cardinality,
-                        row_type: "2249".into(),
-                        ..Range::default()
-                    }
-                } else if let Some((slots, rows)) = s.ctes.get(name).filter(|_| schema.is_empty()) {
-                    Range {
-                        name: name.into(),
-                        slots: slots.clone(),
-                        cardinality: rows.clone(),
                         row_type: "2249".into(),
                         ..Range::default()
                     }
@@ -769,15 +767,9 @@ impl<'a, 'c> Resolver<'a, 'c> {
             if !standard::keep_table(self, &kind, &table) {
                 continue;
             }
-            let origin = if self.mode == Mode::Standard {
-                let Some(origin) = standard::origin(self, &table) else {
-                    continue;
-                };
-                origin
-            } else {
-                "parsed"
-            };
-            self.edge(&kind, &table, origin);
+            if let Some(origin) = standard::origin(self, &table) {
+                self.edge(&kind, &table, origin);
+            }
         }
     }
 }

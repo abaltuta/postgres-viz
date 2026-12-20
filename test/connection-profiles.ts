@@ -44,7 +44,7 @@ class FakeSecrets implements SecretStorageLike {
 }
 
 function store(state = new FakeState(), secrets = new FakeSecrets()): ConnectionProfileStore {
-  return new ConnectionProfileStore(state, secrets, "workspace-a", "legacy-key");
+  return new ConnectionProfileStore(state, secrets, "workspace-a");
 }
 
 async function main(): Promise<void> {
@@ -60,10 +60,13 @@ async function main(): Promise<void> {
       "profiles list alphabetically",
     );
     assert.equal(profiles.activeProfile()?.id, alpha.id, "saving a profile makes it active");
-    assert.equal((await profiles.activeConnection())?.conn, "postgres://u@host/alpha");
+    assert.equal(
+      await profiles.connection(profiles.activeProfile()!.id),
+      "postgres://u@host/alpha",
+    );
 
     await profiles.setActive(zeta.id);
-    assert.equal((await profiles.activeConnection())?.conn, "postgres://u@host/zeta");
+    assert.equal(await profiles.connection(profiles.activeProfile()!.id), "postgres://u@host/zeta");
 
     await profiles.delete(zeta.id);
     assert.equal(
@@ -226,60 +229,10 @@ async function main(): Promise<void> {
     );
     const validProfile = profiles.list().find((p) => p.id === "valid");
     assert.deepEqual(validProfile, { id: "valid", name: "valid profile" });
-    assert.equal((await profiles.activeConnection())?.conn, "postgres://u@host/padded");
-  }
-
-  {
-    const state = new FakeState();
-    const secrets = new FakeSecrets();
-    secrets.values.set("legacy-key", "postgres://u@host/legacy");
-    const profiles = store(state, secrets);
-
-    await profiles.migrateLegacy();
-    assert.equal(profiles.list().length, 1);
-    const migrated = profiles.activeProfile();
-    assert.ok(migrated);
-    assert.equal(migrated.name, "Default");
-    assert.equal((await profiles.activeConnection())?.conn, "postgres://u@host/legacy");
-
-    await profiles.migrateLegacy();
-    assert.deepEqual(profiles.list(), [migrated], "legacy migration is idempotent");
-
-    await profiles.delete(migrated.id);
-    state.values.clear();
-    const reopened = store(state, secrets);
-    await reopened.migrateLegacy();
     assert.equal(
-      reopened.list().length,
-      0,
-      "forgetting the last profile does not reimport the legacy connection",
+      await profiles.connection(profiles.activeProfile()!.id),
+      "postgres://u@host/padded",
     );
-  }
-
-  {
-    const state = new FakeState();
-    const secrets = new FakeSecrets();
-    const legacy = "postgresql://localhost/legacy";
-    secrets.values.set("legacy-key", legacy);
-    const profiles = store(state, secrets);
-    state.failNextUpdate = true;
-    await assert.rejects(profiles.migrateLegacy(), /state update failed/);
-    assert.deepEqual([...secrets.values], [["legacy-key", legacy]]);
-    const remove = secrets.delete.bind(secrets);
-    secrets.delete = async () => {
-      throw new Error("cleanup failed");
-    };
-    await assert.rejects(profiles.migrateLegacy(), /cleanup failed/);
-    const migratedId = profiles.activeProfile()?.id;
-    assert.ok(migratedId);
-    secrets.delete = remove;
-    await store(state, secrets).migrateLegacy();
-    assert.deepEqual(
-      profiles.list().map((profile) => profile.id),
-      [migratedId],
-    );
-    assert.equal(await profiles.connection(migratedId), legacy);
-    assert.equal(await secrets.get("legacy-key"), undefined);
   }
 
   assert.equal(defaultProfileName("postgres://u:p@db.example.com/app"), "app@db.example.com");
@@ -306,7 +259,7 @@ async function main(): Promise<void> {
     "bill db@actual",
   );
 
-  console.log("connection-profiles OK - save, switch, delete, migrate legacy");
+  console.log("connection-profiles OK - save, switch, delete");
 }
 
 main().catch((err) => {

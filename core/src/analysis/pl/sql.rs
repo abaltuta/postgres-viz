@@ -12,10 +12,9 @@ fn calls_distinguish_column_and_whole_row_overloads() {
     cap.metadata
         .push(("type_shape".into(), json!({"relation":"r1","oid":"50001"})));
     // A competing cast requires resolving the exact input type for each call.
-    cap.metadata.push((
-        "call_type".into(),
-        json!({"schema":"s","name":"pick","oid":"50002","castTarget":true}),
-    ));
+    cap.deferred = crate::catalog::call_type_fixture(&[
+        r#"{"schema":"s","name":"pick","oid":"50002","castTarget":true,"visible":false,"stringType":false}"#,
+    ]);
     for (id, oid) in [("scalar", "23"), ("whole", "50001")] {
         cap.metadata.push((
             "routine".into(),

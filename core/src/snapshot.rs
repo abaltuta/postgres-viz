@@ -1,5 +1,4 @@
 #[cfg(test)]
-#[path = "snapshot/tests.rs"]
 mod tests;
 use crate::wire::{
     self, Record,
@@ -10,15 +9,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
-#[path = "snapshot/borrowed.rs"]
 mod borrowed;
-#[path = "snapshot/diff.rs"]
 mod diff;
-#[path = "snapshot/impact.rs"]
 mod impact;
-#[path = "snapshot/query.rs"]
 mod query;
-#[path = "snapshot/selectors.rs"]
 mod selectors;
 
 pub use diff::diff;

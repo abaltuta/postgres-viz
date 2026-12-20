@@ -109,6 +109,7 @@ const policy = readSnapshot({
     ...fixture.relationships,
     { id: "policy-read", source: "policy", target: "a", kind: "reads", provenance: "catalog" },
     { id: "policy-call", source: "policy", target: "f", kind: "calls", provenance: "catalog" },
+    { id: "more-reads", source: "f", target: "b", kind: "reads", provenance: "catalog" },
   ],
 });
 const policyIndex = new SnapshotIndex(policy);
@@ -135,15 +136,13 @@ assert.deepEqual(
 );
 assert.deepEqual(index.neighborhood("b", "incoming", 2), []);
 assert.deepEqual(
-  policyIndex
-    .objectPairs()
-    .map(({ source, target, relationships }) => [
-      source,
-      target,
-      relationships.map((edge) => edge.id),
-    ]),
+  policyIndex.objectPairs.map(({ source, target, relationships }) => [
+    source,
+    target,
+    relationships.map((edge) => edge.id),
+  ]),
   [
-    ["f", "t", ["reads"]],
+    ["f", "t", ["reads", "more-reads"]],
     ["v", "f", ["calls"]],
     ["policy", "t", ["policy-read"]],
     ["policy", "f", ["policy-call"]],

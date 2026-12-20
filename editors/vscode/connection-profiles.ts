@@ -36,7 +36,6 @@ export class ConnectionProfileStore {
     private readonly workspaceState: WorkspaceStateLike,
     private readonly secrets: SecretStorageLike,
     private readonly workspaceId: string,
-    private readonly legacySecretKey: string | undefined,
     private readonly previousWorkspaceIds: () => string[] = () => [],
   ) {}
 
@@ -45,17 +44,7 @@ export class ConnectionProfileStore {
   }
 
   activeProfile(): ConnectionProfile | undefined {
-    const state = this.state();
-    return state.profiles.find((p) => p.id === state.activeId) ?? sortedProfiles(state.profiles)[0];
-  }
-
-  async activeConnection(): Promise<ActiveConnection | undefined> {
-    const profile = this.activeProfile();
-    if (!profile) {
-      return undefined;
-    }
-    const conn = await this.secrets.get(this.secretKey(profile.id));
-    return conn ? { profile, conn } : undefined;
+    return resolveActiveProfile(this.state());
   }
 
   async connection(profileId: string): Promise<string | undefined> {
@@ -63,7 +52,29 @@ export class ConnectionProfileStore {
   }
 
   async save(name: string, conn: string): Promise<ConnectionProfile> {
-    return this.enqueueMutation(() => this.saveNow(name, conn));
+    return this.enqueueMutation(async () => {
+      const state = this.state();
+      const profile = { id: randomUUID(), name };
+      const profiles = [...state.profiles, profile];
+
+      const key = this.secretKey(profile.id);
+      await this.secrets.store(key, conn);
+      try {
+        await this.writeState({ profiles, activeId: profile.id });
+      } catch (stateError) {
+        try {
+          await this.secrets.delete(key);
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [stateError, rollbackError],
+            "failed to save connection profile and remove its new secret",
+          );
+        }
+        throw stateError;
+      }
+
+      return profile;
+    });
   }
 
   async setActive(profileId: string): Promise<void> {
@@ -83,9 +94,7 @@ export class ConnectionProfileStore {
       const key = this.secretKey(profileId);
       const previousConnection = await this.secrets.get(key);
       await this.secrets.delete(key);
-      const activeId = profiles.some((p) => p.id === state.activeId)
-        ? state.activeId
-        : sortedProfiles(profiles)[0]?.id;
+      const activeId = resolveActiveProfile({ ...state, profiles })?.id;
       try {
         await this.writeState({ profiles, activeId });
       } catch (stateError) {
@@ -104,7 +113,7 @@ export class ConnectionProfileStore {
     });
   }
 
-  async migrateLegacy(): Promise<void> {
+  async migrateWorkspaceCredentials(): Promise<void> {
     return this.enqueueMutation(async () => {
       const previousWorkspaceIds = this.previousWorkspaceIds();
       for (const { id } of this.state().profiles) {
@@ -121,71 +130,7 @@ export class ConnectionProfileStore {
           await this.secrets.delete(oldKey);
         }
       }
-      if (!this.legacySecretKey) {
-        return;
-      }
-      // A saved empty list means the user has forgotten their profiles.
-      const legacy = await this.secrets.get(this.legacySecretKey);
-      if (!legacy) {
-        return;
-      }
-      if (!this.hasSavedProfiles()) {
-        await this.saveNow("Default", legacy);
-      }
-      await this.secrets.delete(this.legacySecretKey);
     });
-  }
-
-  async legacyFolders(folderIds: string[]): Promise<string[]> {
-    if (this.hasSavedProfiles()) {
-      return [];
-    }
-    const available = await Promise.all(
-      folderIds.map(async (id) => ((await this.secrets.get(legacyConnectionKey(id))) ? id : "")),
-    );
-    return available.filter(Boolean);
-  }
-
-  async copyLegacyConnection(folderId: string): Promise<ActiveConnection | undefined> {
-    return this.enqueueMutation(async () => {
-      if (this.hasSavedProfiles()) {
-        return this.activeConnection();
-      }
-      const conn = await this.secrets.get(legacyConnectionKey(folderId));
-      if (!conn) {
-        return undefined;
-      }
-      const profile = await this.saveNow("Default", conn);
-      return { profile, conn };
-    });
-  }
-
-  private hasSavedProfiles(): boolean {
-    return Array.isArray(this.workspaceState.get<Partial<ProfileState>>(STATE_KEY)?.profiles);
-  }
-
-  private async saveNow(name: string, conn: string): Promise<ConnectionProfile> {
-    const state = this.state();
-    const profile = { id: randomUUID(), name };
-    const profiles = [...state.profiles, profile];
-
-    const key = this.secretKey(profile.id);
-    await this.secrets.store(key, conn);
-    try {
-      await this.writeState({ profiles, activeId: profile.id });
-    } catch (stateError) {
-      try {
-        await this.secrets.delete(key);
-      } catch (rollbackError) {
-        throw new AggregateError(
-          [stateError, rollbackError],
-          "failed to save connection profile and remove its new secret",
-        );
-      }
-      throw stateError;
-    }
-
-    return profile;
   }
 
   private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -212,10 +157,6 @@ export class ConnectionProfileStore {
   private secretKey(profileId: string, workspaceId = this.workspaceId): string {
     return `postgresViz.connectionProfile:${workspaceId}:${profileId}`;
   }
-}
-
-export function legacyConnectionKey(folderId: string): string {
-  return "postgresViz.connectionString:" + folderId;
 }
 
 function decodeConnectionComponent(raw: string): string {
@@ -331,6 +272,10 @@ function nonEmptyTrimmedString(value: unknown): string | undefined {
   }
   const trimmed = value.trim();
   return trimmed ? trimmed : undefined;
+}
+
+function resolveActiveProfile({ activeId, profiles }: ProfileState) {
+  return profiles.find((p) => p.id === activeId) ?? sortedProfiles(profiles)[0];
 }
 
 function sortedProfiles(profiles: ConnectionProfile[]): ConnectionProfile[] {

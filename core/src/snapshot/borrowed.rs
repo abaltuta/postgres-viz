@@ -27,11 +27,8 @@ impl<'a> Node<'a> {
             Self::Array(items) => Value::Array(items.iter().map(Self::to_value).collect()),
             Self::Object(record, _) => Value::Object(
                 record
-                    .fields_with_values(self)
-                    .filter_map(|(key, value)| {
-                        let value = value?;
-                        (!record.omit(key, value)).then(|| (key.to_owned(), value.to_value()))
-                    })
+                    .output_fields(self)
+                    .map(|(key, value)| (key.to_owned(), value.to_value()))
                     .collect(),
             ),
         }

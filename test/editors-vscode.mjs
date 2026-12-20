@@ -638,13 +638,14 @@ const configuration = {
   includeFks: false,
 };
 
+const cliSnapshot = JSON.stringify(snapshot, null, 2) + "\n";
 behavior = async (child, output) => {
-  await writeFile(output, JSON.stringify(snapshot));
+  await writeFile(output, cliSnapshot);
   child.emit("close", 0);
 };
 assert.deepEqual(
   await captureSnapshot(executable, connection, configuration, new AbortController().signal),
-  snapshot,
+  Buffer.from(cliSnapshot),
 );
 const first = launches[0];
 const outputPath = first.args[2];
@@ -690,14 +691,23 @@ await assert.rejects(
 );
 await assert.rejects(stat(dirname(launches.at(-1).args[2])), { code: "ENOENT" });
 
-behavior = async (child, output) => {
-  await writeFile(output, "{}");
-  child.emit("close", 0);
-};
-await assert.rejects(
-  captureSnapshot(executable, connection, configuration, new AbortController().signal),
-  /Invalid snapshot/,
-);
+const invalidUtf8 = Buffer.from(cliSnapshot);
+invalidUtf8[invalidUtf8.indexOf("old")] = 0xff;
+for (const [data, error] of [
+  ["{}", /Invalid snapshot/],
+  ["{", SyntaxError],
+  ["\ufeff" + cliSnapshot, SyntaxError],
+  [invalidUtf8, TypeError],
+]) {
+  behavior = async (child, output) => {
+    await writeFile(output, data);
+    child.emit("close", 0);
+  };
+  await assert.rejects(
+    captureSnapshot(executable, connection, configuration, new AbortController().signal),
+    error,
+  );
+}
 
 const cancelled = new AbortController();
 behavior = (child, _output, { signal }) => {
@@ -730,8 +740,11 @@ const exportFile = uri("/space folder/export.pgviz.json");
 const refreshedFile = uri("/space folder/refresh.pgviz.json");
 const importedFile = uri("/space folder/imported.pgviz.json");
 const workspaceFolder = uri("/space folder");
-const workspaceState = new Map();
-const key = "postgresViz.connectionString:" + workspaceFolder.toString();
+const initialProfile = { id: "default", name: "Default" };
+const workspaceState = new Map([
+  ["postgresViz.connectionProfiles", { profiles: [initialProfile], activeId: initialProfile.id }],
+]);
+const key = `postgresViz.connectionProfile:${workspaceFolder.toString()}:${initialProfile.id}`;
 const secrets = new Map([[key, connection]]);
 let output = file;
 let cancellation;
@@ -984,7 +997,7 @@ for (const invalid of ["POSTGRESQL://db/shop", "postgres://db:bad/shop", "not a 
 }
 
 behavior = async (child, destination) => {
-  await writeFile(destination, JSON.stringify(snapshot));
+  await writeFile(destination, cliSnapshot);
   child.emit("close", 0);
 };
 await commands.get("postgresViz.load")();
@@ -998,7 +1011,7 @@ assert.equal(renames.length, 0);
 assert.equal(cancellationDisposed, true);
 const snapshotText = (target) => readFile(target.fsPath, "utf8");
 const capturedBytes = lastWrite;
-assert.equal(await snapshotText(file), JSON.stringify(snapshot) + "\n");
+assert.equal(await snapshotText(file), cliSnapshot);
 
 behavior = (child, _destination, { signal }) => {
   signal.addEventListener("abort", () => child.emit("close", null, "SIGTERM"), { once: true });
@@ -1021,7 +1034,7 @@ output = exportFile;
 await commands.get("postgresViz.exportGraphJson")();
 assert.equal(renames.length, 0);
 assert.equal(lastWrite, capturedBytes, "export reuses the successful capture's bytes");
-assert.equal(await snapshotText(exportFile), JSON.stringify(snapshot) + "\n");
+assert.equal(await snapshotText(exportFile), cliSnapshot);
 await writeFile(file.fsPath, capturedBytes);
 
 const refresh = commands.get("postgresViz.refreshGraph");
@@ -1397,200 +1410,33 @@ await test("empty environment connection opens the connection prompt", async () 
   }
 });
 
-await test("Capture asks which connection to use after saved workspace folders are reordered", async () => {
-  const first = { name: "New first folder", uri: uri("/new-first") };
-  const previous = { name: "Previous first folder", uri: workspaceFolder };
-  const sibling = { name: "Sibling folder", uri: uri("/sibling") };
-  const siblingKey = "postgresViz.connectionString:" + sibling.uri.toString();
-  const savedWorkspaceFile = vscode.workspace.workspaceFile;
+await test("Capture ignores obsolete single-connection secrets", async () => {
+  const savedFile = vscode.workspace.workspaceFile;
   const savedFolders = vscode.workspace.workspaceFolders;
-  const savedQuickPick = vscode.window.showQuickPick;
-  const savedEnvironment = process.env.DATABASE_URL;
-  const stateKey = "postgresViz.connectionProfiles";
+  const environment = process.env.DATABASE_URL;
+  const oldKey = "postgresViz.connectionString:" + workspaceFolder.toString();
   workspaceState.clear();
   secrets.clear();
-  secrets.set(key, connection);
-  secrets.set(siblingKey, otherConnection);
-  const environment = "postgresql://env-host/environment";
-  process.env.DATABASE_URL = environment;
-  vscode.workspace.workspaceFile = uri("/reordered.code-workspace");
-  vscode.workspace.workspaceFolders = [first, previous, sibling];
-  activate(extensionContext);
-  try {
-    let items;
-    vscode.window.showQuickPick = async (options) => {
-      items = options;
-      return undefined;
-    };
-    const before = launches.length;
-    await commands.get("postgresViz.load")();
-    assert.equal(launches.length, before, "dismissal cancels capture");
-    assert.equal(workspaceState.has(stateKey), false);
-    assert.deepEqual(
-      items.map((item) => item.label),
-      [
-        "Use connection from Previous first folder",
-        "Use connection from Sibling folder",
-        "Use DATABASE_URL",
-        "Cancel",
-      ],
-    );
-    assert.ok(!JSON.stringify(items).includes(connection));
-    assert.ok(!JSON.stringify(items).includes(otherConnection));
-    assert.ok(!JSON.stringify(items).includes(environment));
-
-    vscode.window.showQuickPick = savedQuickPick;
-    quickPickLabels = ["Use DATABASE_URL"];
-    await commands.get("postgresViz.load")();
-    assert.equal(launches.at(-1).options.env.DATABASE_URL, environment);
-    assert.equal(workspaceState.has(stateKey), false);
-
-    quickPickLabels = ["Use connection from Previous first folder"];
-    await commands.get("postgresViz.load")();
-    assert.equal(launches.at(-1).options.env.DATABASE_URL, connection);
-    assert.equal(workspaceState.get(stateKey).profiles.length, 1);
-    assert.equal(secrets.get(key), connection);
-    assert.equal(secrets.get(siblingKey), otherConnection);
-
-    vscode.window.showQuickPick = async () => assert.fail("existing profile resolves the choice");
-    await commands.get("postgresViz.load")();
-    assert.equal(launches.at(-1).options.env.DATABASE_URL, connection);
-    workspaceState.set(stateKey, { profiles: [] });
-    await commands.get("postgresViz.load")();
-    assert.equal(launches.at(-1).options.env.DATABASE_URL, environment);
-  } finally {
-    vscode.window.showQuickPick = savedQuickPick;
-    vscode.workspace.workspaceFile = savedWorkspaceFile;
-    vscode.workspace.workspaceFolders = savedFolders;
-    if (savedEnvironment === undefined) delete process.env.DATABASE_URL;
-    else process.env.DATABASE_URL = savedEnvironment;
-  }
-});
-
-await test("Capture recovers legacy connections from live saved workspace folders", async () => {
-  const first = { name: "First", uri: workspaceFolder };
-  const sibling = { name: "Sibling", uri: uri("/live-sibling") };
-  const candidate = { name: "Candidate", uri: uri("/live-candidate") };
-  const saved = {
-    file: vscode.workspace.workspaceFile,
-    folders: vscode.workspace.workspaceFolders,
-    quickPick: vscode.window.showQuickPick,
-    input: vscode.window.showInputBox,
-    environment: process.env.DATABASE_URL,
-  };
-  const stateKey = "postgresViz.connectionProfiles";
-  workspaceState.clear();
-  secrets.clear();
-  secrets.set("postgresViz.connectionString:" + candidate.uri.toString(), otherConnection);
+  secrets.set(oldKey, connection);
   delete process.env.DATABASE_URL;
-  vscode.workspace.workspaceFile = uri("/live.code-workspace");
-  vscode.workspace.workspaceFolders = [first, sibling];
-  activate(extensionContext);
   try {
-    const before = launches.length;
-    let prompts = 0;
-    vscode.window.showInputBox = async () => {
-      prompts++;
-      return undefined;
-    };
-    const observed = [];
-    vscode.window.showQuickPick = async (items) => {
-      observed.push(items.map((item) => item.label));
-      vscode.workspace.workspaceFolders = [first, sibling];
-      return items[0];
-    };
-    vscode.workspace.workspaceFolders = [first, sibling, candidate];
-    await commands.get("postgresViz.load")();
-    assert.deepEqual(observed, [["Use connection from Candidate", "Cancel"]]);
-    assert.equal(prompts, 0);
-    assert.equal(workspaceState.has(stateKey), false);
-    assert.equal(launches.length, before);
-
-    await commands.get("postgresViz.load")();
-    assert.equal(observed.length, 1, "removed folder must stay out of subsequent picks");
-    assert.equal(prompts, 1);
-    workspaceState.set(stateKey, { profiles: [] });
-    vscode.workspace.workspaceFolders = [first, sibling, candidate];
-    await commands.get("postgresViz.load")();
-    assert.equal(observed.length, 1, "saved empty profiles suppress recovery");
-    assert.equal(prompts, 2);
-  } finally {
-    vscode.workspace.workspaceFile = saved.file;
-    vscode.workspace.workspaceFolders = saved.folders;
-    vscode.window.showQuickPick = saved.quickPick;
-    vscode.window.showInputBox = saved.input;
-    if (saved.environment === undefined) delete process.env.DATABASE_URL;
-    else process.env.DATABASE_URL = saved.environment;
-  }
-});
-
-await test("A saved workspace leaves the first folder's legacy connection in its own scope", async () => {
-  const first = { name: "First folder", uri: workspaceFolder };
-  const sibling = { name: "Sibling folder", uri: uri("/sibling") };
-  const workspaceFile = uri("/legacy.code-workspace");
-  const savedWorkspaceFile = vscode.workspace.workspaceFile;
-  const savedFolders = vscode.workspace.workspaceFolders;
-  const savedSaveDialog = vscode.window.showSaveDialog;
-  const stateKey = "postgresViz.connectionProfiles";
-  try {
-    vscode.window.showSaveDialog = async () => undefined;
-    for (const folders of [[first, sibling], [sibling, first], [first]]) {
-      const state = new Map([[stateKey, { profiles: [] }]]);
-      const stored = new Map([[key, connection]]);
-      const context = {
-        ...extensionContext,
-        workspaceState: {
-          get: (id) => state.get(id),
-          update: async (id, value) => state.set(id, value),
-        },
-        secrets: {
-          get: async (id) => stored.get(id),
-          store: async (id, value) => stored.set(id, value),
-          delete: async (id) => stored.delete(id),
-        },
-      };
-      vscode.workspace.workspaceFile = workspaceFile;
-      vscode.workspace.workspaceFolders = folders;
-      activate(context);
-      await commands.get("postgresViz.connectionMenu")();
-      assert.equal(
-        stored.get(key),
-        connection,
-        "opening Manage Connections keeps the folder secret",
-      );
-      assert.deepEqual(state.get(stateKey).profiles, []);
-
-      state.clear();
-      await commands.get("postgresViz.connectionMenu")();
-      assert.equal(state.has(stateKey), false, "Manage Connections leaves the profile state unset");
-      quickPickLabels = ["Use connection from First folder"];
+    vscode.workspace.workspaceFolders = [{ uri: workspaceFolder }];
+    for (const workspace of [undefined, uri("/saved.code-workspace")]) {
+      vscode.workspace.workspaceFile = workspace;
+      activate(extensionContext);
+      const before = launches.length;
+      inputValues = [undefined];
       await commands.get("postgresViz.load")();
-      assert.equal(quickPickLabels.length, 0, "capture offers the first folder for explicit copy");
-      const [copied] = state.get(stateKey).profiles;
-      assert.equal(
-        stored.get(`postgresViz.connectionProfile:${workspaceFile.toString()}:${copied.id}`),
-        connection,
-      );
-      assert.equal(stored.get(key), connection, "copying leaves the folder secret available");
-
-      state.clear();
-      vscode.workspace.workspaceFile = undefined;
-      vscode.workspace.workspaceFolders = [first];
-      activate(context);
-      await commands.get("postgresViz.connectionMenu")();
-      const standaloneProfiles = state.get(stateKey).profiles;
-      assert.equal(standaloneProfiles.length, 1, "the standalone folder migrates its own secret");
-      assert.equal(
-        stored.get(`postgresViz.connectionProfile:${workspaceFolder.toString()}:${standaloneProfiles[0].id}`),
-        connection,
-      );
-      assert.equal(stored.has(key), false);
+      assert.equal(inputValues.length, 0, "capture should prompt for a new connection");
+      assert.equal(launches.length, before);
+      assert.equal(workspaceState.has("postgresViz.connectionProfiles"), false);
+      assert.equal(secrets.get(oldKey), connection);
     }
   } finally {
-    vscode.workspace.workspaceFile = savedWorkspaceFile;
+    vscode.workspace.workspaceFile = savedFile;
     vscode.workspace.workspaceFolders = savedFolders;
-    vscode.window.showSaveDialog = savedSaveDialog;
-    activate(extensionContext);
+    if (environment === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = environment;
   }
 });
 

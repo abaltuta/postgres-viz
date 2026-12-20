@@ -330,10 +330,10 @@ pub fn diff(
     let after_coverage = Coverage::new(&after, after_graph.definitions.len());
     let (before, after) = (before_graph, after_graph);
 
-    let mut report = Report {
-        json_output,
-        json: Vec::new(),
-        text: String::new(),
+    let mut report = if json_output {
+        Report::Json(Vec::new())
+    } else {
+        Report::Text(String::new())
     };
     structural_changes(
         before.objects.iter().copied(),
@@ -393,50 +393,53 @@ pub fn diff(
         }
     }
 
-    if json_output {
-        let changed = !report.json.is_empty();
-        let mut output = json!({
-            "coverage": {
-                "before": before_coverage,
-                "after": after_coverage,
-                "comparedDefinitions": definitions.then_some(compared),
-                "unavailableDefinitions": definitions.then_some(unavailable),
-            },
-        });
-        output["changes"] = Value::Array(report.json);
-        Ok((format!("{output}\n"), changed))
-    } else {
-        let changed = !report.text.is_empty();
-        if !changed {
-            report.text.push_str("No changes.\n");
+    match report {
+        Report::Json(changes) => {
+            let changed = !changes.is_empty();
+            let mut output = json!({
+                "coverage": {
+                    "before": before_coverage,
+                    "after": after_coverage,
+                    "comparedDefinitions": definitions.then_some(compared),
+                    "unavailableDefinitions": definitions.then_some(unavailable),
+                },
+            });
+            output["changes"] = Value::Array(changes);
+            Ok((format!("{output}\n"), changed))
         }
-        writeln!(report.text, "Before: {before_coverage}").unwrap();
-        writeln!(report.text, "After: {after_coverage}").unwrap();
-        if definitions {
-            writeln!(
-                report.text,
-                "Definitions compared: {compared}. Available on only one side: {unavailable}."
-            )
-            .unwrap();
+        Report::Text(mut text) => {
+            let changed = !text.is_empty();
+            if !changed {
+                text.push_str("No changes.\n");
+            }
+            writeln!(text, "Before: {before_coverage}").unwrap();
+            writeln!(text, "After: {after_coverage}").unwrap();
+            if definitions {
+                writeln!(
+                    text,
+                    "Definitions compared: {compared}. Available on only one side: {unavailable}."
+                )
+                .unwrap();
+            }
+            Ok((text, changed))
         }
-        Ok((report.text, changed))
     }
 }
 
-struct Report {
-    json_output: bool,
-    json: Vec<Value>,
-    text: String,
+enum Report {
+    Json(Vec<Value>),
+    Text(String),
 }
 
 impl Report {
     fn push(&mut self, action: &str, kind: &str, key: &str, value: impl Serialize + fmt::Display) {
-        if self.json_output {
-            let mut change = json!({"action": action, "kind": kind});
-            change[key] = json!(value);
-            self.json.push(change);
-        } else {
-            writeln!(self.text, "{action} {kind}: {value}").unwrap();
+        match self {
+            Self::Json(changes) => {
+                let mut change = json!({"action": action, "kind": kind});
+                change[key] = json!(value);
+                changes.push(change);
+            }
+            Self::Text(text) => writeln!(text, "{action} {kind}: {value}").unwrap(),
         }
     }
 }

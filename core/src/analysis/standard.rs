@@ -3,6 +3,9 @@ use super::{Mode, Resolver};
 /// Reclassify an exact catalog dependency as a read or a write. PostgreSQL may
 /// store only column dependencies for a table that also has a table-wide use.
 pub(super) fn origin(a: &mut Resolver, target: &str) -> Option<&'static str> {
+    if a.mode != Mode::Standard {
+        return Some("parsed");
+    }
     if let Some(id) = a.catalog_deps.get(target) {
         a.changes.removed.insert((*id).into());
         Some("catalog")

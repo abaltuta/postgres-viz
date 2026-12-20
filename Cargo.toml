@@ -15,5 +15,14 @@ postgres-native-tls = "0.5.3"
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 tempfile = "3.27"
 
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = 0
+
 [profile.release]
 strip = true

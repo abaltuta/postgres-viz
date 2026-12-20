@@ -395,17 +395,12 @@ impl<'a> Resolver<'a, '_> {
             }
             self.read_fields(&ids, n, &parts, whole, parameter)?;
             // Only DML target bindings supply systemOwner, even when the table is also used in FROM.
-            if let Some(parent) = sys_owner {
-                let origin = if self.mode == Mode::Standard {
-                    super::standard::origin(self, parent)
-                } else {
-                    Some("parsed")
-                };
-                if let Some(origin) = origin {
-                    let edge = self.edge("reads", parent, origin);
-                    if self.mode != Mode::Standard {
-                        self.proof(&edge, n, &parts, false)?;
-                    }
+            if let Some(parent) = sys_owner
+                && let Some(origin) = super::standard::origin(self, parent)
+            {
+                let edge = self.edge("reads", parent, origin);
+                if self.mode != Mode::Standard {
+                    self.proof(&edge, n, &parts, false)?;
                 }
             }
             return Some(ids);

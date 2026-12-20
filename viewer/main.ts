@@ -5,7 +5,7 @@ import {
   type Snapshot,
   type SnapshotObject,
 } from "./snapshot";
-import { SnapshotIndex } from "./snapshot-index";
+import { append, type Pair, SnapshotIndex } from "./snapshot-index";
 import { identifier, objectLabel, referenceLabel } from "./reference-label";
 import { foldCase } from "./case-fold";
 
@@ -21,7 +21,6 @@ const tabs = [
   "Visual neighborhood",
 ] as const;
 type Tab = (typeof tabs)[number];
-type Pair = ReturnType<SnapshotIndex["objectPairs"]>[number];
 type Direction = "incoming" | "outgoing";
 const colors = ["#c18da6", "#a99ccb", "#80aca4", "#c3ac75", "#8da8c2", "#c39985"];
 const $ = <T extends Element>(selector: string) => document.querySelector<T>(selector)!;
@@ -50,7 +49,6 @@ let catalogMatches: ReturnType<typeof searchCatalog> | undefined;
 let explorerView: ReturnType<typeof mountExplorer> | undefined;
 let groups = new Map<string, SnapshotObject[]>();
 const snapshotKinds = new Set<SnapshotObject["kind"]>();
-let pairs: Pair[] = [];
 const hiddenKinds = new Set<SnapshotObject["kind"]>();
 const hiddenObjects = new Set<string>();
 const titles = {
@@ -336,12 +334,9 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   snapshotKinds.clear();
   for (const o of data.objects) {
     snapshotKinds.add(o.kind);
-    if (!groups.has(o.schema)) {
-      groups.set(o.schema, []);
-    }
-    groups.get(o.schema)!.push(o);
+    append(groups, o.schema, o);
   }
-  pairs = index.objectPairs();
+  const pairs = index.objectPairs;
 
   if (!preserve) {
     hiddenObjects.clear();
@@ -540,6 +535,16 @@ function draw(preservePane = false) {
 
   const nav = $("nav");
   if (!nav.childElementCount) {
+    button($("header"), "Find object or column", () => {
+      if (tab !== tabs[5] && tab !== tabs[6]) {
+        tab = tabs[5];
+        selectedPath = undefined;
+        draw();
+      }
+      const search = $<HTMLInputElement>(explorerSearch);
+      search.focus();
+      search.select();
+    });
     for (const title of tabs) {
       button(nav, title, () => {
         tab = title;
@@ -548,6 +553,7 @@ function draw(preservePane = false) {
       });
     }
   }
+  $<HTMLButtonElement>("header button").disabled = !objects.size;
   for (const b of nav.children) {
     if (b.textContent === tab) {
       b.setAttribute("aria-current", "page");
@@ -617,7 +623,7 @@ function catalogSections(
 
 function overview() {
   const shownGroups = visibleGroups();
-  const shownPairs = pairs.filter((p) => crossesOwners(p) && visiblePair(p));
+  const shownPairs = index.objectPairs.filter((p) => crossesOwners(p) && visiblePair(p));
   const [main, aside] = layout();
   let selected: HTMLButtonElement | null;
 
@@ -872,7 +878,7 @@ function svgButton(
 
 function maps() {
   const shownGroups = visibleGroups();
-  const shownPairs = pairs.filter(visiblePair);
+  const shownPairs = index.objectPairs.filter(visiblePair);
   const [main, aside] = layout();
 
   const tools = el(main, "div", undefined, "tools");
@@ -938,12 +944,7 @@ function maps() {
     const board = el(pan, "div", undefined, "board");
     const outgoing = new Map<string, Pair[]>();
     for (const p of shownPairs) {
-      const links = outgoing.get(p.source);
-      if (links) {
-        links.push(p);
-      } else {
-        outgoing.set(p.source, [p]);
-      }
+      append(outgoing, p.source, p);
     }
 
     highlight = () => {
@@ -1024,8 +1025,9 @@ function maps() {
       });
     }
 
+    const nodes = new Map<string, SVGGElement>();
     for (const [i, o] of ordered.entries()) {
-      const { x, y, angle } = point(i),
+      const { x, y } = point(i),
         color = swatch(o.schema),
         active = objectId === o.id;
       const g = svgButton(
@@ -1051,21 +1053,21 @@ function maps() {
           fill: color,
           stroke: active ? "var(--accent)" : "var(--surface)",
         });
-        const flipped = orbit && Math.cos(angle) < 0;
-        const tx = orbit ? x + 12 * Math.cos(angle) : x,
-          ty = orbit ? y + 12 * Math.sin(angle) : y + 175;
-        const degrees = orbit ? (angle * 180) / Math.PI + (flipped ? 180 : 0) : -67;
-        svg(
-          g,
-          "text",
-          {
-            x: tx,
-            y: ty,
-            transform: "rotate(" + degrees + " " + tx + " " + ty + ")",
-            "text-anchor": flipped ? "end" : "start",
-          },
-          name,
-        );
+        if (orbit) {
+          nodes.set(o.id, g);
+          g.onmouseenter = g.onfocus = () => {
+            if (!g.querySelector("text")) {
+              orbitLabels(o.id);
+            }
+          };
+          g.onmouseleave = g.onblur = () => {
+            if (!g.matches(":hover, :focus")) {
+              orbitLabels();
+            }
+          };
+        } else {
+          svg(g, "text", { x, y: y + 175, transform: `rotate(-67 ${x} ${y + 175})` }, name);
+        }
       }
     }
 
@@ -1118,6 +1120,91 @@ function maps() {
       return { p, g, active: touches(p) };
     });
 
+    function orbitLabels(reveal?: string) {
+      marks.querySelectorAll(".caption").forEach((node) => node.remove());
+      const font = width / (60 * Math.max(1, zoom));
+      const gap = font * 1.5;
+      const rows = Math.floor((radius * 1.35) / gap);
+      const used = new Set<number>();
+      // Reserve horizontal rows separately on each side of the ring.
+      function place(i: number, name: string, color: string, node?: SVGGElement) {
+        const { x, y } = point(i);
+        const side = x < cy || (x - cy < font && i === 0) ? -1 : 1;
+        const ideal = Math.round(((y - cy) * (node ? 1.18 : 1.35)) / gap);
+        for (let d = 0; d <= rows * 2; d++) {
+          const row = ideal + (d % 2 ? -(d + 1) / 2 : d / 2);
+          const key = side * (row + rows + 1);
+          if (Math.abs(row) > rows || used.has(key)) {
+            continue;
+          }
+          used.add(key);
+          const offset = row * gap;
+          const dx = Math.sqrt(Math.max(0, (radius * 1.12) ** 2 - offset ** 2));
+          const tx = cy + side * Math.max(font, dx, Math.abs(x - cy) + (node ? font : gap * 2));
+          const ty = cy + offset;
+          const group = svg(node ?? marks, "g", { class: "caption" });
+          if (node) {
+            svg(group, "line", { x1: x, y1: y, x2: tx, y2: ty, stroke: color });
+          }
+          const text = svg(
+            group,
+            "text",
+            {
+              x: tx + side * 5,
+              y: ty,
+              "dominant-baseline": "middle",
+              "text-anchor": side < 0 ? "end" : "start",
+            },
+            name,
+          );
+          text.style.fontSize = font + "px";
+          if (!node) {
+            text.style.fill = color;
+          }
+          if (!node || node === nodes.get(objectId)) {
+            text.style.fontWeight = "bold";
+          }
+          return;
+        }
+      }
+      function labelObject(id: string) {
+        const i = positions.get(id);
+        if (i !== undefined) {
+          const o = ordered[i]!;
+          place(i, objectLabel(o, objects, false), swatch(o.schema), nodes.get(id));
+        }
+      }
+      labelObject(objectId);
+      if (reveal && reveal !== objectId) {
+        labelObject(reveal);
+      }
+      let start = 0;
+      for (const [schema, items] of shownGroups) {
+        place(start + (items.length - 1) / 2, schema, swatch(schema));
+        start += items.length;
+      }
+      const ids = new Set<string>();
+      for (const { source, target } of shownPairs) {
+        if (source === objectId) {
+          ids.add(target);
+        }
+        if (target === objectId) {
+          ids.add(source);
+        }
+      }
+      if (zoom > 1) {
+        const step = Math.ceil(n / (32 * (zoom - 1)));
+        for (let i = 0; i < n; i += step) {
+          ids.add(ordered[i]!.id);
+        }
+      }
+      for (const id of ids) {
+        if (id !== objectId && id !== reveal) {
+          labelObject(id);
+        }
+      }
+    }
+
     let previous = objectId;
 
     function mark(id: string, active: boolean) {
@@ -1130,6 +1217,9 @@ function maps() {
       if (previous !== objectId && !matrix) {
         mark(previous, false);
         mark(objectId, true);
+        if (orbit) {
+          resize();
+        }
       }
       previous = objectId;
 
@@ -1173,7 +1263,10 @@ function maps() {
 
     let fitted: { width: number; height: number } | undefined;
     resize = () => {
-      if (fit && !fitted) {
+      if (orbit) {
+        orbitLabels();
+      }
+      if ((fit && !fitted) || orbit) {
         // Measure at the original scale. Text bounds can round differently after zoom.
         root.removeAttribute("style");
         const bounds = marks.getBBox();
@@ -1186,7 +1279,7 @@ function maps() {
         };
         root.setAttribute("viewBox", `${left} ${top} ${fitted.width} ${fitted.height}`);
       }
-      if (fitted) {
+      if (fit && fitted) {
         const widthAtMaxHeight = (zoom * fitted.width) / fitted.height;
         root.style.width = `min(${zoom * 100}%, calc(var(--pan-max-height) * ${widthAtMaxHeight}))`;
         root.style.minWidth = "0";
@@ -1213,7 +1306,7 @@ function mapDetails(aside: HTMLElement, select: (pair: Pair) => void) {
     button(aside, "Visual neighborhood", () => openEndpoint(objectId, tabs[6]));
     objectVisibility(aside);
     const list = el(aside, "div", undefined, "list");
-    const links = pairs.filter((p) => p.source === objectId || p.target === objectId);
+    const links = index.objectPairs.filter((p) => p.source === objectId || p.target === objectId);
     for (const p of links) {
       button(list, label(p.source) + " → " + label(p.target), () => select(p), "entry");
     }
@@ -1228,6 +1321,10 @@ function objectDetail(parent: Element) {
   if (detail) {
     el(parent, "pre", detail, "object-detail");
   }
+}
+
+function relationshipEndpoints(r: Relationship) {
+  return r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target];
 }
 
 function evidence(
@@ -1260,9 +1357,7 @@ function evidence(
     disclosures.set(JSON.stringify(["definition", context, rel.id, record?.id]), {
       details,
       summary,
-      endpoints: rel.constraintId
-        ? [rel.source, rel.target, rel.constraintId]
-        : [rel.source, rel.target],
+      endpoints: relationshipEndpoints(rel),
       signature: [
         rel.source,
         rel.target,
@@ -1555,6 +1650,15 @@ function explorer(main: HTMLElement) {
   if (visual && !columnId) {
     objectVisibility(tools);
   }
+  function changeDirection(value: string) {
+    if (visual) {
+      visualDirection = value as typeof visualDirection;
+    } else {
+      direction = value as Direction;
+    }
+    selectedPath = undefined;
+    draw(true);
+  }
   options(
     tools,
     "Direction",
@@ -1564,15 +1668,7 @@ function explorer(main: HTMLElement) {
       ["outgoing", "Depends on"],
     ],
     visual ? visualDirection : direction,
-    (v) => {
-      if (visual) {
-        visualDirection = v as typeof visualDirection;
-      } else {
-        direction = v as typeof direction;
-      }
-      selectedPath = undefined;
-      draw(true);
-    },
+    changeDirection,
   );
 
   options(
@@ -1609,26 +1705,25 @@ function explorer(main: HTMLElement) {
   const selectedDirection = visual ? visualDirection : direction;
   const directions: Direction[] =
     selectedDirection === "both" ? ["incoming", "outgoing"] : [selectedDirection];
+  const pathsFor = (direction: Direction) =>
+    (columnId ? [root] : members).flatMap((id) => referencePaths(id, direction, depth));
   const neighborhoods = selectionHidden
     ? []
     : directions.map((direction) => ({
         direction,
-        paths: (columnId ? [root] : members).flatMap((id) => referencePaths(id, direction, depth)),
+        paths: pathsFor(direction),
       }));
+
+  const edgeFields = ["id", "source", "target", "kind", "constraintId", "position"] as const;
+  const pathKey = (value: Relationship[]) =>
+    value.map((edge) => edgeFields.map((field) => edge[field]));
 
   if (selectedPath) {
     const { direction, hops } = selectedPath;
     const matches = (candidate: Relationship[]) =>
       hops.every((old, i) => {
         const current = candidate[i];
-        return (
-          current?.id === old.id &&
-          current.source === old.source &&
-          current.target === old.target &&
-          current.kind === old.kind &&
-          current.constraintId === old.constraintId &&
-          current.position === old.position
-        );
+        return current && edgeFields.every((field) => current[field] === old[field]);
       });
     const current = neighborhoods.find((n) => n.direction === direction)?.paths.find(matches);
     selectedPath = current ? { direction, hops: current.slice(0, hops.length) } : undefined;
@@ -1637,12 +1732,6 @@ function explorer(main: HTMLElement) {
   const path = selectedPath?.hops ?? [];
   const endpoint = (rel: Relationship, direction: Direction) =>
     direction === "incoming" ? rel.source : rel.target;
-  const pathKey = (value: Relationship[]) =>
-    value.map((r) => [r.id, r.source, r.target, r.kind, r.constraintId, r.position]);
-  const pathEndpoints = (value: Relationship[]) =>
-    value.flatMap((r) =>
-      r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target],
-    );
 
   function renderDirection(direction: Direction, paths: Relationship[][]) {
     const selectedHops = selectedPath?.direction === direction ? path : [];
@@ -1723,7 +1812,7 @@ function explorer(main: HTMLElement) {
           },
           inactive || (path.length && !active) ? "dim" : "",
           JSON.stringify([inactive ? "context" : "node", root, direction, id, ...pathKey(value)]),
-          [root, id, ...pathEndpoints(value)],
+          [root, id, ...value.flatMap(relationshipEndpoints)],
         );
         svg(g, "rect", {
           x,
@@ -1774,7 +1863,7 @@ function explorer(main: HTMLElement) {
           () => choose(value),
           "",
           JSON.stringify(["wire", root, direction, ...pathKey(value)]),
-          [root, ...pathEndpoints(value)],
+          [root, ...value.flatMap(relationshipEndpoints)],
         );
         const active = value.every((r, i) => selectedHops[i]?.id === r.id);
         svg(g, "path", {
@@ -1804,6 +1893,7 @@ function explorer(main: HTMLElement) {
     } else {
       for (const p of paths) {
         const row = el(main, "div", undefined, "path");
+        row.classList.toggle("selected", same(selectedHops, p));
         p.forEach((rel, i) => {
           if (i) {
             el(row, "span", direction === "incoming" ? "←" : "→");
@@ -1819,13 +1909,21 @@ function explorer(main: HTMLElement) {
           );
           bindWorkspaceControl(control, JSON.stringify(["path", root, direction, pathKey(p), i]), [
             root,
-            ...pathEndpoints(p),
+            ...p.flatMap(relationshipEndpoints),
           ]);
         });
       }
     }
     if (!paths.length) {
       el(main, "p", "No " + direction + " reference paths.", "muted");
+      const reverse = direction === "incoming" ? "outgoing" : "incoming";
+      const count = pathsFor(reverse).length;
+      if (count) {
+        button(main, `View ${count} ${reverse} path${count === 1 ? "" : "s"}`, () => {
+          changeDirection(reverse);
+          $<HTMLButtonElement>(".path button").focus();
+        });
+      }
     } else if (!path.length) {
       el(main, "p", "Select a reference to inspect its evidence.", "muted");
     }
@@ -1841,15 +1939,22 @@ function explorer(main: HTMLElement) {
   if (selectedPath) {
     const { direction, hops } = selectedPath;
     el(main, "h3", "Selected path");
+    const trail = el(main, "div", label(root), "trail");
     for (const [i, rel] of hops.entries()) {
       const actions = el(main, "div", undefined, "hop-actions");
+      actions.tabIndex = -1;
       el(actions, "small", "Hop " + (i + 1));
       const id = endpoint(rel, direction);
+      el(trail, "span", direction === "incoming" ? "←" : "→");
+      button(trail, `Hop ${i + 1}: ${label(id)}`, () => {
+        actions.focus();
+        actions.scrollIntoView({ block: "start" });
+      });
       const action = button(actions, "Explore " + label(id), () => exploreHop(id), "explore-hop");
       bindWorkspaceControl(
         action,
         JSON.stringify(["explore-hop", root, direction, pathKey(hops), i]),
-        [root, ...pathEndpoints(hops)],
+        [root, ...hops.flatMap(relationshipEndpoints)],
       );
       evidence(main, rel, "hop " + i);
     }
@@ -1906,12 +2011,7 @@ function explorer(main: HTMLElement) {
     disclosures.set(JSON.stringify(["same object", root]), {
       details,
       summary,
-      endpoints: [
-        root,
-        ...locals.flatMap((r) =>
-          r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target],
-        ),
-      ],
+      endpoints: [root, ...locals.flatMap(relationshipEndpoints)],
       signature: [details.innerHTML, ...locals.map((r) => r.id), ...occurrenceOffsets],
     });
   }

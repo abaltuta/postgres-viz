@@ -115,7 +115,18 @@ impl Record {
         })
     }
 
-    pub(crate) fn omit(self, key: &str, v: &impl JsonValue) -> bool {
+    pub(crate) fn output_fields<V: JsonValue>(
+        self,
+        row: &V,
+    ) -> impl Iterator<Item = (&'static str, &V)> {
+        self.fields_with_values(row)
+            .filter_map(move |(key, value)| {
+                let value = value?;
+                (!self.omit(key, value)).then_some((key, value))
+            })
+    }
+
+    fn omit(self, key: &str, v: &impl JsonValue) -> bool {
         match key {
             "databaseIdentity" | "parentId" | "detail" | "constraintId" | "definition" => {
                 v.as_str().is_none_or(str::is_empty)
@@ -130,11 +141,7 @@ impl Record {
     fn write<W: Write>(self, w: &mut W, row: &impl JsonValue) -> io::Result<()> {
         w.write_all(b"{")?;
         let mut first = true;
-        for (key, field) in self.fields_with_values(row) {
-            let Some(v) = field else { continue };
-            if self.omit(key, v) {
-                continue;
-            }
+        for (key, v) in self.output_fields(row) {
             w.write_all(if first { b"\"" } else { b",\"" })?;
             first = false;
             w.write_all(key.as_bytes())?;

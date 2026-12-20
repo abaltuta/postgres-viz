@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readSnapshot, type Snapshot } from "../../viewer/snapshot";
+import { readSnapshot } from "../../viewer/snapshot";
 
 export interface CaptureConfiguration {
   schemas: readonly string[];
@@ -15,7 +15,7 @@ export async function captureSnapshot(
   connection: string,
   config: CaptureConfiguration,
   signal: AbortSignal,
-): Promise<Snapshot> {
+): Promise<Uint8Array> {
   signal.throwIfAborted();
   const directory = await mkdtemp(join(tmpdir(), "postgres-viz-"));
   try {
@@ -66,9 +66,11 @@ export async function captureSnapshot(
       });
     });
 
-    const data = await readFile(output, { encoding: "utf8", signal });
+    const bytes = await readFile(output, { signal });
     signal.throwIfAborted();
-    return readSnapshot(JSON.parse(data));
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    readSnapshot(JSON.parse(text));
+    return bytes;
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
