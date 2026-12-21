@@ -1,0 +1,17 @@
+{
+  "worktree": {
+    "setup": "mise install && mise exec -- pnpm install --frozen-lockfile"
+  },
+  "scripts": {
+    "check": { "command": "mise run check" },
+    "build": { "command": "mise exec -- pnpm build" },
+    "test:db": { "command": "mise exec -- pnpm test:db" },
+    "test:ui": {
+      "command": "if [ -z \"$CHROME_BIN\" ] && ! command -v chromium >/dev/null; then\n  for browser in \"$HOME\"/Library/Caches/ms-playwright/chromium-*/chrome-mac-*/'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'; do\n    if [ -x \"$browser\" ]; then export CHROME_BIN=\"$browser\"; fi\n  done\nfi\nmise exec -- pnpm build && mise exec -- pnpm test:ui"
+    },
+    "docs": {
+      "type": "service",
+      "command": "python3 -m http.server $PASEO_PORT --bind 127.0.0.1 --directory docs"
+    }
+  }
+}
