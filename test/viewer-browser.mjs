@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -19,6 +19,13 @@ const assets = new Map([
   ["/dist/viewer/style.css", "text/css"],
 ]);
 const server = createServer(async (req, res) => {
+  if(req.method==="POST" && req.url==="/dist/viewer/review"){
+    const chunks=[];
+    for await(const chunk of req)chunks.push(chunk);
+    const bin=join(root,"dist",process.platform==="win32"?"postgres-viz.exe":"postgres-viz");
+    const run=spawnSync(bin,["review","--file",join(root,"examples/commerce/commerce.pgviz.json"),"--json","-"],{input:Buffer.concat(chunks),timeout:5000});
+    return res.writeHead(run.status===0?200:400).end(run.status===0?run.stdout:run.stderr);
+  }
   const path = req.url === "/dist/viewer/snapshot.json"
     ? "/examples/commerce/commerce.pgviz.json"
     : req.url.split("?")[0];

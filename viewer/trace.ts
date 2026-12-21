@@ -1,0 +1,477 @@
+import { el, button } from "./dom";
+import type { Snapshot, Relationship } from "./snapshot";
+import { append, type SnapshotIndex } from "./snapshot-index";
+
+type Settings = { incoming: boolean; depth: number; exact: boolean };
+type Parents = Map<string, Map<string, Relationship[]>>;
+
+function relationshipKinds(groups: Iterable<Relationship[]>) {
+  const kinds = new Set<string>();
+  for (const edges of groups) {
+    for (const edge of edges) {
+      kinds.add(edge.kind);
+    }
+  }
+  return [...kinds].join(", ");
+}
+
+function graph(data: Snapshot, index: SnapshotIndex, root: string, settings: Settings) {
+  const { incoming, exact, depth } = settings;
+  const owner = (id: string) => index.columns.get(id)?.objectId ?? id;
+  const layers = [[root]];
+  const parents: Parents = new Map([[root, new Map()]]);
+  const distance = new Map([[root, 0]]);
+  for (let hop = 1; hop <= depth; hop++) {
+    const next: string[] = [];
+    const matchExact = exact || (hop === 1 && owner(root) !== root);
+    for (const edge of data.relationships) {
+      const from = incoming ? edge.target : edge.source;
+      const a = matchExact ? from : owner(from);
+      if (distance.get(a) !== hop - 1) {
+        continue;
+      }
+      const to = incoming ? edge.source : edge.target;
+      const b = exact ? to : owner(to);
+      if (!distance.has(b)) {
+        distance.set(b, hop);
+        next.push(b);
+        parents.set(b, new Map());
+      }
+      if (distance.get(b) === hop) {
+        append(parents.get(b)!, a, edge);
+      }
+    }
+    if (!next.length) {
+      break;
+    }
+    layers.push(next);
+  }
+  return { layers, parents };
+}
+
+export function traceView(
+  host: Element,
+  data: Snapshot,
+  index: SnapshotIndex,
+  root: string,
+  routes: boolean,
+  settings: Settings,
+  label: (id: string) => string,
+  go: (id: string) => void,
+  search: () => void,
+) {
+  const { layers, parents } = graph(data, index, root, settings);
+  const panel = el(host, "section", undefined, "trace-panel");
+  const redraw = () => {
+    panel.remove();
+    traceView(host, data, index, root, routes, settings, label, go, search);
+  };
+  const heading = el(panel, "div", undefined, "tools");
+  el(heading, "h2", label(root), "mono");
+  button(heading, "Change object", search);
+  const tools = el(panel, "div", undefined, "tools");
+  for (const incoming of [true, false]) {
+    button(
+      tools,
+      incoming ? "Who uses this?" : "What does it need?",
+      () => {
+        settings.incoming = incoming;
+        redraw();
+      },
+      undefined,
+      settings.incoming === incoming,
+    );
+  }
+  const depth = el(tools, "select");
+  depth.setAttribute("aria-label", "Hop depth");
+  for (let i = 1; i <= 6; i++) {
+    depth.add(
+      new Option(i + " hop" + (i === 1 ? "" : "s"), String(i), false, i === settings.depth),
+    );
+  }
+  depth.onchange = () => {
+    settings.depth = Number(depth.value);
+    redraw();
+  };
+  const scope = el(tools, "select");
+  scope.setAttribute("aria-label", "Endpoint grouping");
+  scope.add(new Option("Group by object", "grouped"));
+  scope.add(new Option("Exact endpoints", "exact", false, settings.exact));
+  scope.onchange = () => {
+    settings.exact = scope.value === "exact";
+    redraw();
+  };
+  const intro = settings.exact
+    ? "Columns stay separate."
+    : index.columns.has(root)
+      ? "First hop matches this column. Later hops group columns by object."
+      : "Columns are grouped by object.";
+  el(
+    panel,
+    "p",
+    parents.size -
+      1 +
+      " reached · " +
+      intro +
+      " Select an item to inspect its shortest route and SQL.",
+    "muted",
+  );
+  const board = el(panel, "div", undefined, routes ? "routes" : "trace-map pan");
+  const detail = el(panel, "section", undefined, "trace-detail");
+  const buttons = new Map<string, HTMLButtonElement>();
+  let active: string[] = [];
+  function pick(id: string, tail: string[] = []) {
+    const path = [id, ...tail];
+    while (path[0] !== root) {
+      path.unshift(parents.get(path[0]!)!.keys().next().value!);
+    }
+    const selected = path.at(-1)!;
+    detail.replaceChildren();
+    const trail = el(detail, "div", undefined, "tools");
+    for (const [i, key] of path.entries()) {
+      const via = parents.get(key)!;
+      if (i) {
+        const previous = path[i - 1]!;
+        const kinds = relationshipKinds([via.get(previous)!]);
+        el(trail, "small", settings.incoming ? "← " + kinds : kinds + " →");
+        if (via.size > 1) {
+          const s = el(trail, "select");
+          s.setAttribute("aria-label", "Route via");
+          for (const a of via.keys()) {
+            s.add(new Option("via " + label(a), a, false, a === previous));
+          }
+          s.onchange = () => pick(s.value, path.slice(i));
+        }
+      }
+      button(trail, label(key), () => pick(key), "mono");
+    }
+    for (const key of active) {
+      buttons.get(key)?.setAttribute("aria-pressed", "false");
+    }
+    for (const key of path) {
+      buttons.get(key)?.setAttribute("aria-pressed", "true");
+    }
+    active = path;
+    if (selected !== root) {
+      for (const r of parents.get(selected)!.get(path.at(-2)!)!) {
+        el(
+          detail,
+          "p",
+          label(r.source) + " " + r.kind + " " + label(r.target) + " · " + r.provenance,
+          "muted",
+        );
+      }
+      button(detail, "Start from " + label(selected), () => go(selected));
+    }
+    const owner = index.columns.get(selected)?.objectId ?? selected;
+    const sql = index.definition(owner)?.sql;
+    if (sql) {
+      el(detail, "pre", sql);
+    }
+  }
+  function node(p: Element, id: string) {
+    const b = button(p, "", () => pick(id), "trace-node", false);
+    b.title = label(id);
+    buttons.set(id, b);
+    const col = index.columns.get(id);
+    const o = index.objects.get(col?.objectId ?? id)!;
+    el(b, "small", o.schema + " / " + (col ? "column" : o.kind));
+    el(b, "strong", col ? o.name + "." + col.name : o.name);
+    el(b, "small", id === root ? "Starting point" : relationshipKinds(parents.get(id)!.values()));
+    return b;
+  }
+  if (layers.length === 1) {
+    el(board, "p", "No recorded paths in this direction.");
+    button(board, "Reverse direction", () => {
+      settings.incoming = !settings.incoming;
+      redraw();
+    });
+  } else if (routes) {
+    for (const [i, ids] of layers.entries()) {
+      if (!i) {
+        continue;
+      }
+      const row = el(board, "div", undefined, "tools");
+      el(row, "strong", "Hop " + i + " · " + ids.length);
+      for (const id of ids) {
+        node(row, id);
+      }
+    }
+  } else {
+    const canvas = el(board, "div", undefined, "trace-canvas");
+    const h = Math.max(...layers.map((l) => l.length)) * 116;
+    canvas.style.width = layers.length * 270 + "px";
+    canvas.style.height = h + 42 + "px";
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    canvas.append(svg);
+    const positions = new Map<string, [number, number]>();
+    const lines: Array<[SVGPathElement, string]> = [];
+    function highlight(id: string) {
+      const seen = new Set([id]);
+      for (const key of seen) {
+        for (const a of parents.get(key)!.keys()) {
+          seen.add(a);
+        }
+      }
+      for (const [k, b] of buttons) {
+        b.classList.toggle("dim", id !== root && !seen.has(k));
+      }
+      for (const [line, k] of lines) {
+        line.classList.toggle("dim", id !== root && !seen.has(k));
+      }
+    }
+    layers.forEach((ids, i) => {
+      const x = 18 + i * 270;
+      const title = el(canvas, "strong", i ? "Hop " + i + " · " + ids.length : "Start");
+      title.style.left = x + "px";
+      ids.forEach((id, j) => {
+        const y = 36 + (h / ids.length) * (j + 0.5);
+        const b = node(canvas, id);
+        b.style.left = x + "px";
+        b.style.top = y - 46 + "px";
+        b.onfocus = b.onmouseenter = () => highlight(id);
+        b.onblur = b.onmouseleave = () => highlight(active.at(-1) ?? root);
+        positions.set(id, [x, y]);
+        for (const prev of parents.get(id)!.keys()) {
+          const [px, py] = positions.get(prev)!;
+          const line = document.createElementNS(ns, "path");
+          line.setAttribute(
+            "d",
+            `M${px + 220} ${py} C${x - 25} ${py} ${x - 25} ${y} ${x} ${y} m-7 -4 l6 4 -6 4`,
+          );
+          svg.append(line);
+          lines.push([line, id]);
+        }
+      });
+    });
+  }
+  pick(routes ? layers.at(-1)![0]! : root);
+}
+
+type Endpoint = { id: string; name: string; kind: string };
+type Affected = Endpoint & {
+  viaId: string;
+  depth: number;
+  reason: string;
+  possible: boolean;
+  effect: string;
+  relationship: Relationship & { targetName: string };
+};
+interface Report {
+  scope: string;
+  partial: boolean;
+  issues: { statement?: number; message: string }[];
+  changes: {
+    target: Endpoint;
+    statement: number;
+    operation: string;
+    before?: string;
+    after?: string;
+    affected: Affected[];
+  }[];
+}
+export interface ReviewState {
+  sql: string;
+  available: boolean;
+  report?: Report;
+}
+
+export function migrationReview(
+  host: Element,
+  state: ReviewState,
+  commerce: boolean,
+  go: (id: string) => void,
+) {
+  const panel = el(host, "section", undefined, "trace-panel");
+  el(panel, "h2", "Migration review");
+  if (!state.available) {
+    el(
+      panel,
+      "p",
+      "Open this snapshot with the local CLI to review migration SQL. This keeps parsing inside the PostgreSQL worker.",
+    );
+    el(panel, "pre", "postgres-viz open snapshot.pgviz.json");
+    return;
+  }
+  el(
+    panel,
+    "p",
+    "Paste a migration to find existing consumers. SQL stays on this machine and is never executed.",
+    "muted",
+  );
+  const input = el(panel, "textarea");
+  input.setAttribute("aria-label", "Migration SQL");
+  input.spellcheck = false;
+  input.placeholder = "ALTER TABLE schema_name.table_name ALTER COLUMN column_name TYPE integer;";
+  input.value = state.sql;
+  const actions = el(panel, "div", undefined, "tools");
+  const result = el(panel, "div");
+  function show(report: Report) {
+    result.replaceChildren();
+    el(result, "p", report.scope, "muted");
+    if (report.partial) {
+      el(result, "strong", "Partial review · Some dependencies or actions could not be resolved.");
+    }
+    for (const issue of report.issues) {
+      el(
+        result,
+        "p",
+        (issue.statement ? "Statement " + issue.statement + " · " : "") + issue.message,
+      );
+    }
+    for (const c of report.changes) {
+      const group = el(result, "section", undefined, "change");
+      el(group, "small", "Statement " + c.statement + " / " + c.operation.replaceAll("_", " "));
+      const row = el(group, "div", undefined, "tools");
+      el(row, "h3", c.target.name + (c.after ? " · " + c.before + " → " + c.after : ""));
+      button(row, "Trace users", () => go(c.target.id));
+      if (!c.affected.length) {
+        el(group, "p", "No recorded dependents. This does not establish safety.");
+        continue;
+      }
+      const lookup = new Map(c.affected.map((a) => [a.id, a]));
+      const direct = c.affected.filter((a) => a.depth === 1).length;
+      el(
+        group,
+        "p",
+        direct +
+          " direct · " +
+          (c.affected.length - direct) +
+          " downstream · Expand an item to see its recorded path.",
+      );
+      const list = el(group, "div", undefined, "review-list");
+      for (const item of c.affected) {
+        const d = el(list, "details");
+        const summary = el(d, "summary");
+        el(
+          summary,
+          "small",
+          "Hop " + item.depth + " · " + item.kind + (item.possible ? " · possible" : ""),
+        );
+        el(summary, "strong", item.name);
+        const note = el(summary, "span");
+        if (item.effect === "potential_blocker") {
+          el(note, "b", "Potential blocker · ");
+        }
+        note.append(item.reason);
+        d.ontoggle = () => {
+          if (!d.open || d.childElementCount > 1) {
+            return;
+          }
+          const path = [item];
+          while (path.at(-1)!.viaId !== c.target.id) {
+            path.push(lookup.get(path.at(-1)!.viaId)!);
+          }
+          const trail = el(d, "div", undefined, "tools");
+          button(trail, c.target.name, () => go(c.target.id));
+          for (const step of path.reverse()) {
+            el(
+              trail,
+              "small",
+              "← " + step.relationship.kind + " · " + step.relationship.provenance,
+            );
+            button(trail, step.name, () => go(step.id));
+            if (step.viaId !== step.relationship.target) {
+              el(
+                d,
+                "p",
+                step.name +
+                  " " +
+                  step.relationship.kind +
+                  " " +
+                  step.relationship.targetName +
+                  ". This step uses object-level scope.",
+                "muted",
+              );
+            }
+          }
+        };
+      }
+    }
+  }
+  let version = 0;
+  const run = button(actions, "Review migration", async () => {
+    const ticket = ++version;
+    run.disabled = true;
+    result.textContent = "Reviewing dependencies…";
+    try {
+      const response = await fetch("./review", {
+        method: "POST",
+        headers: { "Content-Type": "application/sql" },
+        body: input.value,
+      });
+      if (!response.ok) {
+        throw Error(await response.text());
+      }
+      const report: Report = await response.json();
+      if (ticket === version && panel.isConnected) {
+        state.report = report;
+        show(report);
+      }
+    } catch (e) {
+      if (ticket === version) {
+        result.textContent = String(e);
+      }
+    } finally {
+      if (ticket === version) {
+        run.disabled = false;
+      }
+    }
+  });
+  const example = commerce
+    ? button(actions, "Try Commerce example", () => {
+        setSql(
+          "ALTER TABLE billing.invoices\n  ALTER COLUMN total TYPE integer USING total::integer;",
+        );
+        input.focus();
+      })
+    : undefined;
+  if (example) {
+    example.hidden = !!state.sql;
+  }
+  const file = el(actions, "input");
+  file.type = "file";
+  file.accept = ".sql";
+  file.setAttribute("aria-label", "Load SQL file");
+  file.onchange = async () => {
+    const selected = file.files?.[0];
+    if (!selected) {
+      return;
+    }
+    if (selected.size > 1048576) {
+      result.textContent = "Choose a SQL file up to 1 MiB.";
+      return;
+    }
+    const ticket = ++version;
+    run.disabled = true;
+    try {
+      const sql = await selected.text();
+      if (ticket === version && panel.isConnected) {
+        setSql(sql);
+      }
+    } catch {
+      if (ticket === version) {
+        result.textContent = "Unable to read the SQL file.";
+        run.disabled = false;
+      }
+    }
+  };
+  function setSql(sql?: string) {
+    version++;
+    if (sql !== undefined) {
+      input.value = sql;
+    }
+    state.sql = input.value;
+    if (example) {
+      example.hidden = !!state.sql;
+    }
+    state.report = undefined;
+    run.disabled = false;
+    result.replaceChildren();
+  }
+  input.oninput = () => setSql();
+  if (state.report) {
+    show(state.report);
+  }
+}

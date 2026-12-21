@@ -51,6 +51,8 @@ The demo needs no database. In **Object explorer**, search for `billing.invoices
 
 To keep tracing a dependency, select a path in **Object explorer** or **Visual neighborhood**. Each hop shows its evidence and an **Explore** button. For example, search for `reporting.receivables.outstanding`, select **outstanding**, choose **Depends on** and **2 hops**, then select the path to `billing.invoices.id`. Use **Explore reporting.open_invoices.amount** to continue from the intermediate column, or **Explore billing.invoices.id** to start from the invoice ID.
 
+Press **Cmd+K** or **Ctrl+K** to switch views or find an object or column. Try `billing.net(numeric)` in **Map**, then switch to **Routes** to follow a shortest path to `reporting.receivables`. Choose up to six hops. Grouping by object includes dependencies on its columns. Choose **Exact endpoints** to keep column references separate.
+
 ## Scan and query your database
 
 Set `DATABASE_URL` to a PostgreSQL connection URI, then save, open, or query the snapshot.
@@ -109,6 +111,42 @@ postgres-viz impact --file examples/commerce/commerce.pgviz.json \
 ```
 
 The routine has a recorded caller, `reporting.open_invoices`. Its consumers reference individual columns. `--object-scope` also explores the columns of reached views and materialized views at the same depth, surfacing `reporting.receivables` at hop two. This is a conservative review of possible impact. It cannot establish which column uses the routine. JSON lists the extra starting points in `scopeExpansions`, separately from recorded `links`. Scope expansion cannot be combined with a path destination.
+
+### Review a migration before running it
+
+Open **Migration review** in the viewer launched by `postgres-viz demo` or `postgres-viz open FILE`. Paste SQL or choose a migration file. Expand an affected item to see how it depends on the changed object. With Commerce, try the following statement.
+
+```sql
+ALTER TABLE billing.invoices ALTER COLUMN total TYPE integer USING total::integer;
+```
+
+The generated balance column and the SQL function that reads the total are potential blockers. The reporting views are downstream consumers. The review identifies what to inspect without executing SQL or accessing the database.
+
+```sh
+postgres-viz review --file database.pgviz.json migration.sql
+postgres-viz review --file database.pgviz.json --json - < migration.sql
+```
+
+The version 1 JSON report includes the snapshot SHA-256, ordered changes with zero-based UTF-8 byte ranges, and affected endpoints sorted by hop count and ID. Follow `viaId` to the changed target for one shortest dependency path. Each step includes the actual recorded relationship and its provenance. A `possible` step may rely on object-level grouping or fallback provenance. An `effect` such as `potential_blocker` or `check_index` is a review prompt. Actual errors, expression results, row counts and data conversions require separate verification.
+
+Use schema-qualified targets. Supported operations include changing a column type, dropping a column, dropping tables or views (including materialized views), and replacing existing views and functions with supported built-in argument types. All statements are evaluated against the original snapshot. The analyzer does not simulate earlier statements, resolve new dependencies, or run function bodies. Check `partial` and `issues` for unsupported actions, unmatched targets and snapshot diagnostics. An empty list cannot establish safety. Invalid SQL or exceeding the limits of 1 MiB of SQL, 256 actions or 5,000 affected endpoints fails the request.
+
+### Connect an MCP client
+
+Configure a stdio server with a fixed local snapshot. Use absolute paths when the client has a different working directory.
+
+```json
+{
+  "mcpServers": {
+    "postgres-viz": {
+      "command": "postgres-viz",
+      "args": ["mcp", "--file", "/path/to/database.pgviz.json"]
+    }
+  }
+}
+```
+
+Call `review_migration` with `{"sql":"ALTER TABLE billing.invoices ALTER COLUMN total TYPE integer;"}`. The tool returns the CLI JSON in `structuredContent` and as text. It accepts only SQL text and never opens a database connection. Restart the server to load a different snapshot. Reports include database and object names, so use a snapshot appropriate for your agent.
 
 ### Compare two saved snapshots
 

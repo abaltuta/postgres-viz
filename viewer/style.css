@@ -223,6 +223,7 @@ nav {
   & button {
     border-color: transparent;
     background: transparent;
+    padding-inline: var(--space-sm);
   }
 }
 
@@ -618,4 +619,81 @@ svg {
   nav button {
     min-block-size: var(--touch-target);
   }
+}
+
+.palette {
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  width: min(94vw, 600px);
+  margin: 10vh auto;
+  padding: var(--space-md);
+  &::backdrop { background: #21172666; backdrop-filter: blur(4px); }
+  & input { width: 100%; padding: 14px; }
+  & > div { max-height: 55vh; overflow: auto; margin-top: 8px; }
+  & .current { background: var(--active); }
+}
+
+.trace-panel {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: clamp(10px, 2vw, 24px);
+  overflow-wrap: anywhere;
+  & :is(button,input,select) { max-width: 100%; }
+  & h2 { margin: 0 auto 0 0; }
+  & textarea {
+    display: block;
+    background: var(--tint);
+    color: inherit;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    width: 100%;
+    min-height: 9em;
+    resize: vertical;
+    font: 14px/1.6 var(--mono);
+    padding: var(--space-md);
+    margin-bottom: var(--space-md);
+  }
+}
+.trace-map, .routes {
+  background: radial-gradient(var(--rule) 0.8px, transparent 1px) 0 0 / 16px 16px, var(--tint);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+.trace-canvas {
+  position: relative;
+  margin: auto;
+  & > * { position: absolute; }
+  & > strong { top: 12px; color: var(--sub); }
+  & svg { inset: 0; min-inline-size: 0; width: 100%; height: 100%; pointer-events: none; }
+  & path { stroke: var(--wire); stroke-width: 2; fill: none; }
+}
+.trace-node {
+  width: 220px;
+  height: 92px;
+  text-align: left;
+  border-inline-start: 4px solid var(--wire);
+  & > * { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  & strong { margin-block: 4px; }
+}
+.routes { padding: 12px; overflow: auto; max-height: var(--pan-max-height); }
+.routes .tools > strong { width: 96px; }
+.trace-detail, .change { margin-top: 20px; border-top: 1px solid var(--rule); padding-top: 14px; }
+.review-list details { padding: 12px; border-top: 1px solid var(--rule); }
+.review-list summary {
+  display: grid;
+  grid-template-columns: minmax(155px, 1fr) 1.7fr 2.5fr;
+  align-items: baseline;
+  gap: 8px;
+  & small::before { content: "+ "; color: var(--accent); }
+}
+.review-list details[open] {
+  background: var(--tint);
+  & small::before { content: none; }
+  & summary small::before { content: "− "; }
+}
+@media (width < 760px) {
+  .review-list summary { grid-template-columns: 1fr; }
 }

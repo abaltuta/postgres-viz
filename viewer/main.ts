@@ -8,6 +8,8 @@ import {
 import { append, type Pair, SnapshotIndex } from "./snapshot-index";
 import { identifier, objectLabel, referenceLabel } from "./reference-label";
 import { foldCase } from "./case-fold";
+import { el, button } from "./dom";
+import { migrationReview, type ReviewState, traceView } from "./trace";
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(value: unknown): void });
 const host = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : undefined;
@@ -19,6 +21,9 @@ const tabs = [
   "Reference index",
   "Object explorer",
   "Visual neighborhood",
+  "Map",
+  "Routes",
+  "Migration review",
 ] as const;
 type Tab = (typeof tabs)[number];
 type Direction = "incoming" | "outgoing";
@@ -42,6 +47,8 @@ type Disclosure = {
 };
 let disclosures = new Map<string, Disclosure>();
 let data: Snapshot;
+let reviewState: ReviewState = { sql: "", available: false };
+let traceSettings = { incoming: true, depth: 3, exact: false };
 let index: SnapshotIndex;
 let objects: ReadonlyMap<string, SnapshotObject> = new Map();
 let columns: SnapshotIndex["columns"] = new Map();
@@ -68,9 +75,12 @@ function endpointObject(id: string) {
   return objects.get(columns.get(id)?.objectId ?? id)!;
 }
 
-function visibleEndpoint(id: string) {
-  const object = endpointObject(id);
+function visibleObject(object: SnapshotObject) {
   return !hiddenObjects.has(object.id) && !hiddenKinds.has(object.kind);
+}
+
+function visibleEndpoint(id: string) {
+  return visibleObject(endpointObject(id));
 }
 
 function crossesOwners(p: Pair) {
@@ -86,9 +96,12 @@ function linksSchemas(p: Pair, source: string, target: string) {
 }
 
 function visibleGroups() {
+  if (!hiddenObjects.size && !hiddenKinds.size) {
+    return groups;
+  }
   const result = new Map<string, SnapshotObject[]>();
   for (const [schema, items] of groups) {
-    const visible = items.filter((o) => visibleEndpoint(o.id));
+    const visible = items.filter(visibleObject);
     if (visible.length) {
       result.set(schema, visible);
     }
@@ -184,38 +197,6 @@ let filter = "",
   revision = 0,
   hostedRevision: number | undefined;
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  parent: Element,
-  tag: K,
-  text?: string,
-  cls?: string,
-) {
-  const node = document.createElement(tag);
-  if (text !== undefined) {
-    node.textContent = text;
-  }
-  if (cls) {
-    node.className = cls;
-  }
-  parent.append(node);
-  return node;
-}
-
-function button(
-  parent: Element,
-  label: string,
-  fn: (event: MouseEvent) => void,
-  cls?: string,
-  active?: boolean,
-) {
-  const node = el(parent, "button", label, cls);
-  node.onclick = fn;
-  if (active !== undefined) {
-    node.setAttribute("aria-pressed", String(active));
-  }
-  return node;
-}
-
 function options(
   parent: Element,
   label: string,
@@ -267,7 +248,7 @@ function error(message: string) {
   node.hidden = !message;
 }
 
-function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
+function load(value: unknown, preserve: boolean, nextHostedRevision?: number, fromServer = false) {
   const next = readSnapshot(value);
   const nextIndex = new SnapshotIndex(next);
   preserve = preserve && data.database === next.database;
@@ -298,6 +279,8 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   const previousColumns = columns;
 
   data = next;
+  reviewState = { sql: "", available: fromServer };
+  palette.close();
   index = nextIndex;
   hostedRevision = nextHostedRevision;
   objects = index.objects;
@@ -339,6 +322,7 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number) {
   const pairs = index.objectPairs;
 
   if (!preserve) {
+    traceSettings = { incoming: true, depth: 3, exact: false };
     hiddenObjects.clear();
     hiddenKinds.clear();
     tab = tabs[0];
@@ -494,6 +478,95 @@ picker.onchange = async () => {
 $<HTMLSelectElement>("#mode").onchange = (event) => {
   document.documentElement.dataset.mode = (event.target as HTMLSelectElement).value;
 };
+const palette = el(document.body, "dialog", undefined, "palette");
+const termInput = el(palette, "input");
+termInput.placeholder = "Search objects, columns and commands";
+termInput.setAttribute("aria-label", termInput.placeholder);
+const results = el(palette, "div");
+let choice = 0;
+function selectTab(title: Tab) {
+  tab = title;
+  selectedPath = undefined;
+  draw();
+}
+
+function showResults() {
+  results.replaceChildren();
+  choice = 0;
+  const term = foldCase(termInput.value.trim());
+  function add(text: string, run: () => void) {
+    button(
+      results,
+      text,
+      () => {
+        palette.close();
+        run();
+      },
+      "entry",
+    );
+  }
+  for (const title of tabs) {
+    if (foldCase(title).includes(term)) {
+      add(title, () => selectTab(title));
+    }
+  }
+  if (term) {
+    const matches = searchCatalog(term);
+    for (const o of matches.visible) {
+      if (foldCase(label(o.id)).includes(term)) {
+        add(label(o.id), () => openEndpoint(o.id, tabs[7]));
+      }
+      for (const c of matches.matches.get(o.id) ?? []) {
+        if (results.childElementCount >= 80) {
+          break;
+        }
+        add(label(c.id), () => openEndpoint(c.id, tabs[7]));
+      }
+      if (results.childElementCount >= 80) {
+        break;
+      }
+    }
+  }
+  results.firstElementChild?.classList.add("current");
+  if (!results.childElementCount) {
+    el(results, "p", "No matches.");
+  }
+  results.scrollTop = 0;
+}
+function openPalette() {
+  termInput.value = "";
+  showResults();
+  palette.showModal();
+  termInput.focus();
+}
+termInput.oninput = showResults;
+termInput.onkeydown = (e) => {
+  const items = results.querySelectorAll("button");
+  if (!items.length) {
+    return;
+  }
+  if (e.key === "Enter") {
+    e.preventDefault();
+    items[choice]?.click();
+  }
+  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    e.preventDefault();
+    items[choice]?.classList.remove("current");
+    choice = (choice + items.length + (e.key === "ArrowUp" ? -1 : 1)) % items.length;
+    items[choice]?.classList.add("current");
+    items[choice]?.scrollIntoView({ block: "nearest" });
+  }
+};
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && objects.size) {
+    e.preventDefault();
+    if (palette.open) {
+      palette.close();
+    } else {
+      openPalette();
+    }
+  }
+});
 if (host) {
   window.addEventListener("message", ({ data: msg }) => {
     if (msg?.type === "snapshot" && typeof msg.revision === "number") {
@@ -518,7 +591,7 @@ if (host) {
       }
       const text = await response.text();
       if (ticket === revision) {
-        load(JSON.parse(text), false);
+        load(JSON.parse(text), false, undefined, true);
       }
     })
     .catch((err) => {
@@ -537,23 +610,19 @@ function draw(preservePane = false) {
   if (!nav.childElementCount) {
     button($("header"), "Find object or column", () => {
       if (tab !== tabs[5] && tab !== tabs[6]) {
-        tab = tabs[5];
-        selectedPath = undefined;
-        draw();
+        selectTab(tabs[5]);
       }
       const search = $<HTMLInputElement>(explorerSearch);
       search.focus();
       search.select();
     });
+    button($("header"), "Commands  ⌘/Ctrl K", openPalette, "command-trigger");
     for (const title of tabs) {
-      button(nav, title, () => {
-        tab = title;
-        selectedPath = undefined;
-        draw();
-      });
+      button(nav, title, () => selectTab(title));
     }
   }
   $<HTMLButtonElement>("header button").disabled = !objects.size;
+  $<HTMLButtonElement>(".command-trigger").disabled = !objects.size;
   for (const b of nav.children) {
     if (b.textContent === tab) {
       b.setAttribute("aria-current", "page");
@@ -570,7 +639,8 @@ function draw(preservePane = false) {
     workspace.replaceChildren();
   }
   disclosures = new Map();
-  $<HTMLDetailsElement>("#visibility").hidden = !objects.size || tab === tabs[5];
+  $<HTMLDetailsElement>("#visibility").hidden =
+    !objects.size || tab === tabs[5] || tabs.indexOf(tab) >= 7;
 
   if (!objects.size) {
     el(workspace, "p", "This snapshot contains no objects.", "muted");
@@ -579,6 +649,23 @@ function draw(preservePane = false) {
 
   if (tab === tabs[0]) {
     overview();
+  } else if (tab === tabs[9]) {
+    migrationReview(workspace, reviewState, data.database === "commerce", (id) => {
+      traceSettings = { incoming: true, depth: 3, exact: false };
+      openEndpoint(id, tabs[7]);
+    });
+  } else if (tab === tabs[7] || tab === tabs[8]) {
+    traceView(
+      workspace,
+      data,
+      index,
+      columnId || objectId,
+      tab === tabs[8],
+      traceSettings,
+      label,
+      (id) => openEndpoint(id, tab),
+      openPalette,
+    );
   } else if (pane === ".catalog") {
     if (explorerView) {
       explorerView.update();
@@ -608,9 +695,13 @@ function catalogSections(
   items: SnapshotObject[],
   render: (group: HTMLElement, item: SnapshotObject) => void,
 ) {
+  const byKind = new Map<string, SnapshotObject[]>();
+  for (const item of items) {
+    append(byKind, item.kind, item);
+  }
   for (const [kind, title] of Object.entries(titles)) {
-    const members = items.filter((o) => o.kind === kind);
-    if (!members.length) {
+    const members = byKind.get(kind);
+    if (!members) {
       continue;
     }
     const group = el(parent, "section", undefined, "catalog-section");
@@ -1053,8 +1144,8 @@ function maps() {
           fill: color,
           stroke: active ? "var(--accent)" : "var(--surface)",
         });
+        nodes.set(o.id, g);
         if (orbit) {
-          nodes.set(o.id, g);
           g.onmouseenter = g.onfocus = () => {
             if (!g.querySelector("text")) {
               orbitLabels(o.id);
@@ -1073,17 +1164,21 @@ function maps() {
 
     const touches = (p: Pair) =>
       pair ? p === pair : p.source === objectId || p.target === objectId;
-    const directed = new Set(
-      orbit ? shownPairs.map((p) => JSON.stringify([p.source, p.target])) : [],
-    );
+    const directed = new Set<number>();
+    if (orbit) {
+      for (const p of shownPairs) {
+        directed.add(positions.get(p.source)! * n + positions.get(p.target)!);
+      }
+    }
     const links = shownPairs.map((p) => {
+      const active = touches(p);
       const a = positions.get(p.source)!,
         b = positions.get(p.target)!;
       const g = svgButton(
         wires,
         label(p.source) + " → " + label(p.target),
         () => inspectPair(p),
-        touches(p) ? "" : "dim",
+        active ? "" : "dim",
         JSON.stringify(["pair", p.source, p.target]),
         [p.source, p.target],
       );
@@ -1095,29 +1190,30 @@ function maps() {
           width: size - 2,
           height: size - 2,
           rx: 2,
-          fill: touches(p) ? "var(--accent)" : swatch(objects.get(p.source)!.schema),
+          fill: active ? "var(--accent)" : swatch(objects.get(p.source)!.schema),
         });
       } else {
         const start = point(a),
           end = point(b);
-        const bow = Math.min(220, 20 + Math.sqrt(Math.abs(start.x - end.x)) * 7) * (a < b ? -1 : 1);
-        let control = start.x + " " + (cy + bow) + " " + end.x + " " + (cy + bow);
+        let control;
         if (orbit) {
           const dx = end.x - start.x,
             dy = end.y - start.y;
           // The perpendicular offset changes sign for the reverse edge.
-          const spread = directed.has(JSON.stringify([p.target, p.source]))
-            ? 24 / Math.hypot(dx, dy)
-            : 0;
+          const spread = directed.has(b * n + a) ? 24 / Math.hypot(dx, dy) : 0;
           const center = `${width / 2 - dy * spread} ${cy + dx * spread}`;
           control = center + " " + center;
+        } else {
+          const bow =
+            Math.min(220, 20 + Math.sqrt(Math.abs(start.x - end.x)) * 7) * (a < b ? -1 : 1);
+          control = start.x + " " + (cy + bow) + " " + end.x + " " + (cy + bow);
         }
 
         const d = "M" + start.x + " " + start.y + " C" + control + " " + end.x + " " + end.y;
-        svg(g, "path", { d, class: "wire" + (touches(p) ? " selected" : "") });
+        svg(g, "path", { d, class: "wire" + (active ? " selected" : "") });
         svg(g, "path", { d, class: "hit" });
       }
-      return { p, g, active: touches(p) };
+      return { p, g, active };
     });
 
     function orbitLabels(reveal?: string) {
@@ -1208,7 +1304,7 @@ function maps() {
     let previous = objectId;
 
     function mark(id: string, active: boolean) {
-      const circle = workspaceControl(JSON.stringify(["object", id]))?.querySelector("circle");
+      const circle = nodes.get(id)?.querySelector("circle");
       circle?.setAttribute("r", active ? "6" : "4");
       circle?.setAttribute("stroke", active ? "var(--accent)" : "var(--surface)");
     }
@@ -1306,11 +1402,12 @@ function mapDetails(aside: HTMLElement, select: (pair: Pair) => void) {
     button(aside, "Visual neighborhood", () => openEndpoint(objectId, tabs[6]));
     objectVisibility(aside);
     const list = el(aside, "div", undefined, "list");
-    const links = index.objectPairs.filter((p) => p.source === objectId || p.target === objectId);
-    for (const p of links) {
-      button(list, label(p.source) + " → " + label(p.target), () => select(p), "entry");
+    for (const p of index.objectPairs) {
+      if (p.source === objectId || p.target === objectId) {
+        button(list, label(p.source) + " → " + label(p.target), () => select(p), "entry");
+      }
     }
-    if (!links.length) {
+    if (!list.childElementCount) {
       el(list, "p", "No object links.", "muted");
     }
   }
