@@ -1,9 +1,10 @@
 mod args;
+mod mcp;
 mod web;
 
 use args::Args;
 use postgres_viz_core::{self as viz, snapshot};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -64,6 +65,31 @@ fn run() -> Result<ExitCode, String> {
         "help" => {
             println!("{}", args::USAGE);
             Ok(())
+        }
+        command @ ("review" | "mcp") => {
+            let file = args.get("file").ok_or("expected --file SNAPSHOT")?;
+            let bytes = read(file)?;
+            let worker = std::env::current_exe().map_err(|e| e.to_string())?;
+            let query = snapshot::read_query(&bytes, &worker)?;
+            match (command, pos) {
+                ("mcp", []) => mcp::serve(&query).map_err(|e| e.to_string()),
+                ("review", [path]) => {
+                    let sql = if path == "-" {
+                        read_sql(io::stdin())?
+                    } else {
+                        read_sql(
+                            std::fs::File::open(path).map_err(|e| path_error("open", path, e))?,
+                        )?
+                    };
+                    let report = query.review(&sql)?;
+                    print_output(if args.enabled("json") {
+                        format!("{report}\n")
+                    } else {
+                        review_text(&report)
+                    })
+                }
+                _ => Err(format!("invalid arguments for {command}; see --help")),
+            }
         }
         "diff" => {
             let [before, after] = pos else {
@@ -201,6 +227,65 @@ fn run() -> Result<ExitCode, String> {
         _ => unreachable!(),
     };
     result.map(|()| ExitCode::SUCCESS)
+}
+
+fn read_sql(source: impl Read) -> Result<String, String> {
+    // Keep an extra byte so the analyzer can reject oversized input.
+    io::read_to_string(source.take(snapshot::MAX_MIGRATION_BYTES as u64 + 1))
+        .map_err(|e| e.to_string())
+}
+
+fn review_text(report: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "{} · {}\n",
+        report["database"],
+        report["scope"].as_str().unwrap()
+    );
+    if report["partial"] == true {
+        out.push_str("Partial review. Check coverage before relying on these results.\n");
+    }
+    for issue in report["issues"].as_array().unwrap() {
+        writeln!(out, "! {}", issue["message"]).unwrap();
+    }
+    for c in report["changes"].as_array().unwrap() {
+        write!(
+            out,
+            "\n{}  {} {}",
+            c["statement"],
+            c["operation"].as_str().unwrap(),
+            c["target"]["name"]
+        )
+        .unwrap();
+        if !c["after"].is_null() {
+            write!(out, "  {} -> {}", c["before"], c["after"]).unwrap();
+        }
+        out.push('\n');
+        let rows = c["affected"].as_array().unwrap();
+        if rows.is_empty() {
+            out.push_str("  No recorded dependents.\n");
+        }
+        for r in rows {
+            writeln!(
+                out,
+                "  Hop {}  {}{} via {} ({})  {}",
+                r["depth"],
+                if r["possible"] == true {
+                    "[possible] "
+                } else if r["effect"] == "potential_blocker" {
+                    "[potential blocker] "
+                } else {
+                    ""
+                },
+                r["name"],
+                r["via"],
+                r["relationship"]["kind"],
+                r["reason"].as_str().unwrap()
+            )
+            .unwrap();
+        }
+    }
+    out
 }
 
 fn path_error(operation: &str, path: &str, error: std::io::Error) -> String {

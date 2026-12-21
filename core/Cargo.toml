@@ -18,6 +18,7 @@ rand = "0.10.5"
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json.workspace = true
+sha2 = "0.11"
 sqlparser = "0.64"
 whoami = "2.1.3"
 

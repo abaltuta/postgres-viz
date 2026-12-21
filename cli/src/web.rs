@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::Arc;
@@ -12,27 +12,31 @@ fn respond(mut stream: TcpStream, host: &str, data: &[u8]) -> std::io::Result<()
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(&stream);
     let mut request = Vec::new();
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() || request.len() + buffer.len() > 32768 {
+    let mut head = reader.by_ref().take(32 * 1024);
+    while !request.ends_with(b"\r\n\r\n") {
+        if head.read_until(b'\n', &mut request)? == 0 {
             return Ok(());
-        }
-        request.extend_from_slice(buffer);
-        let n = buffer.len();
-        reader.consume(n);
-        if request.windows(4).any(|s| s == b"\r\n\r\n") {
-            break;
         }
     }
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut message = httparse::Request::new(&mut headers);
-    if !matches!(message.parse(&request), Ok(httparse::Status::Complete(_))) {
+    let Ok(httparse::Status::Complete(start)) = message.parse(&request) else {
+        return Ok(());
+    };
+    if start != request.len() {
         return Ok(());
     }
-    let mut hosts = message
-        .headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("host"));
+    let header = |name: &str| {
+        let mut values = message
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(name));
+        let value = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        std::str::from_utf8(value.value).ok()
+    };
     let method = message.method.unwrap_or_default();
     let path = message
         .path
@@ -40,32 +44,70 @@ fn respond(mut stream: TcpStream, host: &str, data: &[u8]) -> std::io::Result<()
         .split('?')
         .next()
         .unwrap_or_default();
-    let (status, mime, body): (&str, &str, &[u8]) =
-        if hosts.next().map(|h| h.value) != Some(host.as_bytes()) || hosts.next().is_some() {
-            ("403 Forbidden", "text/plain", b"Invalid host\n")
-        } else if !matches!(method, "GET" | "HEAD") {
-            ("405 Method Not Allowed", "text/plain", b"")
-        } else {
-            match path {
-                "/" | "/index.html" => (
-                    "200 OK",
-                    "text/html",
-                    include_bytes!("../../dist/viewer/index.html"),
-                ),
-                "/main.js" => (
-                    "200 OK",
-                    "text/javascript",
-                    include_bytes!("../../dist/viewer/main.js"),
-                ),
-                "/style.css" => (
-                    "200 OK",
-                    "text/css",
-                    include_bytes!("../../dist/viewer/style.css"),
-                ),
-                "/snapshot.json" => ("200 OK", "application/json", data),
-                _ => ("404 Not Found", "text/plain", b"404 page not found\n"),
+    let review;
+    let (status, mime, body): (&str, &str, &[u8]) = if header("host") != Some(host) {
+        ("403 Forbidden", "text/plain", b"Invalid host\n")
+    } else if method == "POST" && path == "/review" {
+        if header("origin") != Some(format!("http://{host}").as_str())
+            || header("content-type") != Some("application/sql")
+        {
+            (
+                "403 Forbidden",
+                "text/plain",
+                b"Invalid review origin or content type",
+            )
+        } else if let Some(size) = header("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n <= postgres_viz_core::snapshot::MAX_MIGRATION_BYTES)
+        {
+            let mut sql = vec![0; size];
+            reader.read_exact(&mut sql)?;
+            let worker = std::env::current_exe()?;
+            let report = std::str::from_utf8(&sql)
+                .map_err(|_| "Expected UTF-8 SQL".to_string())
+                .and_then(|sql| {
+                    postgres_viz_core::snapshot::read_query(data, &worker)?.review(sql)
+                });
+            match report {
+                Ok(value) => {
+                    review = value.to_string();
+                    ("200 OK", "application/json", review.as_bytes())
+                }
+                Err(message) => {
+                    review = message;
+                    ("400 Bad Request", "text/plain", review.as_bytes())
+                }
             }
-        };
+        } else {
+            (
+                "413 Content Too Large",
+                "text/plain",
+                b"Expected at most 1 MiB of SQL",
+            )
+        }
+    } else if !matches!(method, "GET" | "HEAD") {
+        ("405 Method Not Allowed", "text/plain", b"")
+    } else {
+        match path {
+            "/" | "/index.html" => (
+                "200 OK",
+                "text/html",
+                include_bytes!("../../dist/viewer/index.html"),
+            ),
+            "/main.js" => (
+                "200 OK",
+                "text/javascript",
+                include_bytes!("../../dist/viewer/main.js"),
+            ),
+            "/style.css" => (
+                "200 OK",
+                "text/css",
+                include_bytes!("../../dist/viewer/style.css"),
+            ),
+            "/snapshot.json" => ("200 OK", "application/json", data),
+            _ => ("404 Not Found", "text/plain", b"404 page not found\n"),
+        }
+    };
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CSP}\r\nConnection: close\r\n",

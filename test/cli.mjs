@@ -535,6 +535,15 @@ try {
     const payload = await response.text();
     assert.equal(JSON.parse(payload).database, database);
     if (snapshot) assert.equal(payload, await readFile(snapshot, "utf8"));
+    if (database === "commerce") {
+      const body = "ALTER TABLE billing.invoices ALTER COLUMN total TYPE integer;";
+      const endpoint = new URL("/review", url);
+      const analyze = (origin) => fetch(endpoint, {method: "POST", headers: {origin, "content-type":"application/sql"}, body});
+      assert.equal((await analyze("https://example.org")).status, 403);
+      const review = await analyze(endpoint.origin);
+      assert.equal(review.status, 200);
+      assert.equal((await review.json()).changes[0].target.name, "billing.invoices.total");
+    }
     for (const [asset, status] of [["main.js", 200], ["style.css", 200], ["/package.json", 404]]) {
       const assetResponse = await fetch(new URL(asset, url));
       assert.equal(assetResponse.status, status);

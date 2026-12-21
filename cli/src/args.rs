@@ -7,6 +7,8 @@ pub const USAGE: &str = "Usage:
   postgres-viz export-structure FILE --out FILE
   postgres-viz diff BEFORE AFTER [--definitions | --require-definitions] [--json] [--check]
   postgres-viz find --file FILE TERM
+  postgres-viz review --file FILE MIGRATION.sql|- [--json]
+  postgres-viz mcp --file FILE
   postgres-viz refs --file FILE (--column SCHEMA.TABLE.COLUMN | --object SELECTOR) [--direction incoming|outgoing] [--depth 1|2] [--json]
   postgres-viz impact --file FILE (--column SCHEMA.TABLE.COLUMN | --object SELECTOR) [--to-column SCHEMA.TABLE.COLUMN | --to-object SELECTOR | --object-scope] [--direction incoming|outgoing] [--depth N] [--json]
   postgres-viz demo [--no-browser]
@@ -37,7 +39,8 @@ impl Args {
                 });
             }
             Some(
-                "scan" | "open" | "export-structure" | "find" | "refs" | "impact" | "diff" | "demo",
+                "scan" | "open" | "export-structure" | "find" | "refs" | "impact" | "diff" | "demo"
+                | "review" | "mcp",
             ) => args.next().unwrap(),
             _ => "view".into(),
         };
@@ -67,10 +70,10 @@ impl Args {
                 | ("no-fks", "scan" | "view")
                 | ("definitions" | "require-definitions" | "check", "diff")
                 | ("object-scope", "impact")
-                | ("json", "refs" | "impact" | "diff") => true,
+                | ("json", "refs" | "impact" | "diff" | "review") => true,
                 ("schema" | "exclude-schema", "scan" | "view")
                 | ("out", "scan" | "export-structure")
-                | ("file", "refs" | "impact" | "find")
+                | ("file", "refs" | "impact" | "find" | "mcp" | "review")
                 | ("to-column" | "to-object", "impact")
                 | ("column" | "object" | "depth" | "direction", "refs" | "impact") => false,
                 _ => return Err("unknown option; see --help".into()),

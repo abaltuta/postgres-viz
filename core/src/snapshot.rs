@@ -13,10 +13,12 @@ mod borrowed;
 mod diff;
 mod impact;
 mod query;
+mod review;
 mod selectors;
 
 pub use diff::diff;
 pub use impact::ImpactOptions;
+pub const MAX_MIGRATION_BYTES: usize = 1024 * 1024;
 
 type Check = Result<(), String>;
 
@@ -411,9 +413,13 @@ pub fn read(bytes: &[u8]) -> Result<Value, String> {
     Ok(read_validated(bytes, SnapshotContent::Full)?.to_value())
 }
 
-pub struct Query<'a>(Node<'a>, &'a std::path::Path);
+pub struct Query<'a>(Node<'a>, &'a std::path::Path, &'a [u8]);
 
 impl Query<'_> {
+    pub fn review(&self, sql: &str) -> Result<Value, String> {
+        review::analyze(&self.0, self.1, self.2, sql)
+    }
+
     pub fn find(&self, term: &str) -> Result<String, String> {
         query::find(&self.0, term)
     }
@@ -459,7 +465,11 @@ impl Query<'_> {
 }
 
 pub fn read_query<'a>(bytes: &'a [u8], worker: &'a std::path::Path) -> Result<Query<'a>, String> {
-    Ok(Query(read_validated(bytes, SnapshotContent::Full)?, worker))
+    Ok(Query(
+        read_validated(bytes, SnapshotContent::Full)?,
+        worker,
+        bytes,
+    ))
 }
 
 pub struct Structure<'a>(Node<'a>);

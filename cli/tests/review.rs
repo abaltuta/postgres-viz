@@ -1,0 +1,179 @@
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Stdio};
+const FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../examples/commerce/commerce.pgviz.json"
+);
+const SQL:&str="ALTER TABLE billing.invoices ALTER COLUMN total TYPE integer USING total::integer;
+CREATE OR REPLACE FUNCTION billing.net(numeric) RETURNS numeric LANGUAGE sql IMMUTABLE RETURN round($1, 0);";
+fn run(args: &[&str], input: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_postgres-viz"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+fn review(sql: &str) -> Value {
+    let out = run(&["review", "--file", FILE, "--json", "-"], sql);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+#[test]
+fn affected_paths_and_coverage() {
+    let report = review(SQL);
+    assert_eq!(report, review(SQL));
+    assert_eq!(report["partial"], false);
+    let changes = &report["changes"];
+    assert_eq!(changes[0]["target"]["name"], "billing.invoices.total");
+    assert_eq!(changes[0]["before"], "numeric");
+    assert_eq!(changes[0]["after"], "integer");
+    assert_eq!(changes[1]["target"]["name"], "billing.net(numeric)");
+    for i in [0, 1] {
+        let rows = changes[i]["affected"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "billing.invoice_open_amount" && r["depth"] == 1)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "reporting.receivables" && r["depth"] == 3)
+        );
+        assert!(!rows.iter().any(|r| r["name"] == "billing.net(integer)"));
+    }
+    let mixed = review(
+        r#"ALTER TABLE billing.invoices ALTER COLUMN "Internal.Note" TYPE bigint, DROP COLUMN paid; SELECT 1; ALTER TABLE invoices ALTER COLUMN total TYPE text;"#,
+    );
+    assert_eq!(mixed["partial"], true);
+    assert_eq!(mixed["changes"][0]["before"], "text");
+    assert_eq!(mixed["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(mixed["issues"].as_array().unwrap().len(), 2);
+    assert!(
+        !run(&["review", "--file", FILE, "-"], "ALTER TABLE")
+            .status
+            .success()
+    );
+}
+#[test]
+fn review_distinguishes_blockers_and_conservative_paths() {
+    let report = review(SQL);
+    let rows = report["changes"][0]["affected"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+    assert_eq!(
+        row("billing.invoices.balance")["effect"],
+        "potential_blocker"
+    );
+    assert_eq!(
+        row("billing.invoice_total(bigint, bigint)")["effect"],
+        "potential_blocker"
+    );
+    assert_eq!(row("reporting.receivables")["possible"], true);
+    assert!(
+        row("reporting.receivables")["relationship"]["targetName"]
+            .as_str()
+            .unwrap()
+            .starts_with("reporting.open_invoices.")
+    );
+    let report = review(
+        "CREATE OR REPLACE FUNCTION billing.net(x integer) RETURNS integer LANGUAGE sql AS $$SELECT x;$$; DROP VIEW reporting.open_invoices; DROP TABLE billing.invoices;",
+    );
+    assert_eq!(
+        report["changes"][0]["target"]["name"],
+        "billing.net(integer)"
+    );
+    assert_eq!(report["changes"][0]["affected"], json!([]));
+    assert_eq!(report["changes"][1]["operation"], "drop_view");
+    assert_eq!(report["changes"][2]["operation"], "drop_table");
+    assert_eq!(
+        review("CREATE OR REPLACE FUNCTION billing.net(text) RETURNS text LANGUAGE sql RETURN $1;")
+            ["partial"],
+        true
+    );
+}
+
+#[test]
+fn cycles_and_row_order_do_not_change_shortest_paths() {
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(FILE).unwrap()).unwrap();
+    let sql = "CREATE OR REPLACE FUNCTION billing.net(numeric) RETURNS numeric LANGUAGE sql RETURN round($1, 0);";
+    let original = review(sql);
+    let root = &original["changes"][0]["target"]["id"];
+    let caller = &original["changes"][0]["affected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "function")
+        .unwrap()["id"];
+    snapshot["relationships"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"call-cycle","source":root,"target":caller,"kind":"calls","provenance":"catalog"
+        }));
+    for key in ["objects", "columns", "relationships"] {
+        snapshot[key].as_array_mut().unwrap().reverse();
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), snapshot.to_string()).unwrap();
+    let out = run(
+        &[
+            "review",
+            "--file",
+            file.path().to_str().unwrap(),
+            "--json",
+            "-",
+        ],
+        sql,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reversed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(original["snapshotSha256"], reversed["snapshotSha256"]);
+    assert_eq!(original["changes"], reversed["changes"]);
+}
+
+#[test]
+fn mcp_matches_cli() {
+    let messages = [
+        json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"method":"notifications/initialized"}),
+        json!({"id":2,"method":"tools/list"}),
+        json!({"id":3,"method":"tools/call","params":{"name":"review_migration","arguments":{"sql":SQL}}}),
+        json!({"id":4,"method":"tools/call","params":{"name":"review_migration","arguments":{"sql":SQL,"file":"/other"}}}),
+    ];
+    let input = messages
+        .into_iter()
+        .map(|mut m| {
+            m["jsonrpc"] = json!("2.0");
+            format!("{m}\n")
+        })
+        .collect::<String>();
+    let out = run(&["mcp", "--file", FILE], &input);
+    assert!(out.status.success());
+    let responses: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(responses.len(), 4);
+    assert_eq!(
+        responses[1]["result"]["tools"][0]["name"],
+        "review_migration"
+    );
+    assert_eq!(responses[2]["result"]["structuredContent"], review(SQL));
+    assert!(responses[3]["error"].is_object() || responses[3]["result"]["isError"] == true);
+}
