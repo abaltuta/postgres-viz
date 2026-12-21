@@ -50,46 +50,38 @@ pub(super) fn impact(
             return Err("impact requires a non-empty destination".into());
         }
         let row = endpoint(snapshot, &labels, &selector, column, worker)?;
-        let kind = if column { "column" } else { field(row, "kind") };
-        Some((field(row, "id"), kind))
+        Some(field(row, "id"))
     } else {
         None
     };
     let columns = rows(snapshot, "columns");
     let column_lookup = columns.iter().map(|c| (field(c, "id"), c)).collect();
     let label = |id: &str| labels.endpoint(id, &column_lookup);
-    let named_endpoint = |id, kind| json!({"id": id, "name": label(id), "kind": kind});
-    let (subject, kind) = if column {
-        ("column", "column")
-    } else {
-        ("object", field(selected, "kind"))
-    };
-    let mut seeds = vec![(id, kind)];
+    let named_endpoint = |id: &str| json!({"id": id, "name": label(id), "kind": labels.kind(id)});
+    let subject = if column { "column" } else { "object" };
+    let mut seeds = vec![id];
     if !column {
         seeds.extend(
             columns
                 .iter()
                 .filter(|c| field(*c, "objectId") == id)
-                .map(|c| (field(c, "id"), "column")),
+                .map(|c| field(c, "id")),
         );
         seeds.extend(
             rows(snapshot, "objects")
                 .iter()
                 .filter(|o| field(*o, "parentId") == id)
-                .map(|o| (field(o, "id"), field(o, "kind"))),
+                .map(|o| field(o, "id")),
         );
     }
-    let scope: Vec<_> = seeds
-        .iter()
-        .map(|&(id, kind)| named_endpoint(id, kind))
-        .collect();
+    let scope: Vec<_> = seeds.iter().copied().map(named_endpoint).collect();
 
     let mut adjacency: HashMap<_, Vec<_>> = HashMap::new();
     for edge in rows(snapshot, "relationships") {
         adjacency.entry(field(edge, from)).or_default().push(edge);
     }
-    let mut queue: VecDeque<_> = seeds.iter().map(|&(id, _)| (id, 0)).collect();
-    let roots: HashSet<_> = seeds.into_iter().map(|(id, _)| id).collect();
+    let mut queue: VecDeque<_> = seeds.iter().map(|&id| (id, 0)).collect();
+    let roots: HashSet<_> = seeds.into_iter().collect();
 
     let warning_count = rows(&snapshot["diagnostics"], "warnings").len();
     let unresolved: Vec<_> = rows(&snapshot["diagnostics"], "unresolved")
@@ -135,13 +127,13 @@ pub(super) fn impact(
 
     let named_link = |edge: &Node<'_>, distance| {
         let mut link = edge.to_value();
-        link["sourceName"] = json!(label(field(edge, "source")));
-        link["targetName"] = json!(label(field(edge, "target")));
+        link["sourceName"] = Value::String(label(field(edge, "source")));
+        link["targetName"] = Value::String(label(field(edge, "target")));
         link["distance"] = json!(distance);
         link
     };
     let mut scope_expansions = Vec::new();
-    let (links, truncated, found) = if let Some((id, _)) = destination {
+    let (links, truncated, found) = if let Some(id) = destination {
         let (path, truncated) = shortest_path(queue, &adjacency, from, to, id, depth);
         let found = path.is_some();
         let links = path
@@ -189,7 +181,7 @@ pub(super) fn impact(
                     for &column in columns {
                         if visited.insert(column) {
                             queue.push_back((column, distance));
-                            included.push(named_endpoint(column, "column"));
+                            included.push(named_endpoint(column));
                         }
                     }
                     if !included.is_empty() {
@@ -215,8 +207,8 @@ pub(super) fn impact(
     report["scope"] = Value::Array(scope);
     report["links"] = Value::Array(links);
     report["diagnostics"] = diagnostics;
-    if let Some((id, kind)) = destination {
-        report["destination"] = named_endpoint(id, kind);
+    if let Some(id) = destination {
+        report["destination"] = named_endpoint(id);
         report["found"] = json!(found);
     }
     if options.object_scope {

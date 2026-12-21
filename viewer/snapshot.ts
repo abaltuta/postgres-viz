@@ -285,12 +285,14 @@ export function readSnapshot(value: unknown): Snapshot {
       assertValid(objects.get(constraint) === "constraint", "invalid FK constraint");
       // Each edge represents one column pair. Its position preserves the order of a composite key.
       const { position } = r;
-      const hasPosition = isValidPosition(position);
-      const connectsColumns = columns.has(sourceId) && columns.has(targetId);
-      assertValid(hasPosition && connectsColumns, "FK requires ordered column endpoints");
-      const target = columns.get(targetId)!;
+      const source = columns.get(sourceId);
+      const target = columns.get(targetId);
       assertValid(
-        parents.get(constraint) === columns.get(sourceId),
+        isValidPosition(position) && source !== undefined && target !== undefined,
+        "FK requires ordered column endpoints",
+      );
+      assertValid(
+        parents.get(constraint) === source,
         "FK source and constraint have different owners",
       );
       const group = fks.get(constraint) ?? { target, positions: new Set<number>() };

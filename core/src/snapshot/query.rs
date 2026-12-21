@@ -42,6 +42,10 @@ impl<'a, V: JsonValue> Labels<'a, V> {
         }
     }
 
+    pub(super) fn kind(&self, id: &str) -> &str {
+        self.objects.get(id).map_or("column", |o| field(*o, "kind"))
+    }
+
     fn object(&self, row: &V) -> String {
         let kind = field(row, "kind");
         let name = field(row, "name");
@@ -91,7 +95,7 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
         .iter()
         .map(|(&id, &row)| (id, labels.object(row)))
         .collect();
-    let mut duplicates = HashMap::new();
+    let mut duplicates = HashMap::with_capacity(names.len());
     for label in names.values() {
         *duplicates.entry(label.as_str()).or_insert(0) += 1;
     }
@@ -303,27 +307,23 @@ pub(super) fn refs(
     let selected = endpoint(s, &labels, &selector, column, worker)?;
     let id = field(selected, "id");
     let relationships = rows(s, "relationships");
-    let first_edges: Vec<_> = relationships
-        .iter()
-        .filter(|edge| field(*edge, from) == id)
-        .collect();
+    let mut first_edges = Vec::new();
     let mut second_edges: HashMap<_, Vec<_>> = HashMap::new();
-    if depth == 2 {
-        second_edges.extend(
-            first_edges
-                .iter()
-                .map(|&edge| field(edge, to))
-                .filter(|&next| next != id)
-                .map(|next| (next, Vec::new())),
-        );
-        if !second_edges.is_empty() {
-            for edge in relationships {
-                let next = field(edge, from);
+    for edge in relationships {
+        if field(edge, from) != id {
+            continue;
+        }
+        first_edges.push(edge);
+        if depth == 2 && field(edge, to) != id {
+            second_edges.entry(field(edge, to)).or_default();
+        }
+    }
+    if !second_edges.is_empty() {
+        for edge in relationships {
+            let next = field(edge, from);
+            if let Some(edges) = second_edges.get_mut(next) {
                 let target = field(edge, to);
-                if target != next
-                    && target != id
-                    && let Some(edges) = second_edges.get_mut(next)
-                {
+                if target != next && target != id {
                     edges.push(edge);
                 }
             }

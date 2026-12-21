@@ -178,25 +178,23 @@ struct Graph<'a> {
 
 impl<'a> Graph<'a> {
     fn new(snapshot: &'a Node<'_>, side: &str) -> Result<Self, String> {
-        let objects = rows(snapshot, "objects");
-        let names: HashMap<_, _> = objects
-            .iter()
-            .map(|row| (field(row, "id"), ObjectName::new(row)))
-            .collect();
-        let objects_by_id: HashMap<_, _> = objects
+        let object_rows = rows(snapshot, "objects");
+        let mut objects_by_id: HashMap<_, _> = object_rows
             .iter()
             .map(|row| {
-                let id = field(row, "id");
-                let parent = row["parentId"].as_str().map(|id| names[id]);
-                (
-                    id,
-                    Object {
-                        name: names[id],
-                        parent,
-                    },
-                )
+                let object = Object {
+                    name: ObjectName::new(row),
+                    parent: None,
+                };
+                (field(row, "id"), object)
             })
             .collect();
+        for row in object_rows {
+            if let Some(parent_id) = row["parentId"].as_str() {
+                let parent = objects_by_id[parent_id].name;
+                objects_by_id.get_mut(field(row, "id")).unwrap().parent = Some(parent);
+            }
+        }
         let objects: BTreeSet<_> = objects_by_id.values().copied().collect();
         if objects.len() != objects_by_id.len() {
             return Err(format!("{side} snapshot has ambiguous object identities"));
@@ -250,7 +248,7 @@ impl<'a> Graph<'a> {
             .map(|row| (objects_by_id[field(row, "ownerId")], field(row, "sql")))
             .collect();
         // The catalog stores pg_get_constraintdef in detail instead of sql.
-        for row in rows(snapshot, "objects") {
+        for row in object_rows {
             let detail = field(row, "detail");
             if field(row, "kind") == "constraint" && !matches!(detail, "" | "FOREIGN KEY") {
                 definitions
