@@ -113,6 +113,11 @@ fn malformed_json_is_rejected_and_valid_unicode_extensions_are_ignored() {
         );
     }
     let base = std::str::from_utf8(COMMERCE).unwrap();
+    let escaped_key = base.replace(r#""id""#, r#""\u0069d""#);
+    assert_eq!(
+        read(escaped_key.as_bytes()).unwrap(),
+        read(COMMERCE).unwrap()
+    );
     let input = base.replace(
         r#""commerce""#,
         r#""\ud83d\udca1東京","ignored":{"ok":[true,42]}"#,

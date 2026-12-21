@@ -122,8 +122,8 @@ impl<'de> Visitor<'de> for Seed {
             .ok_or_else(|| de::Error::custom("unexpected object"))?;
         let mut values = Vec::new();
         values.resize_with(record.fields().len(), || None);
-        while let Some(field) = map.next_key_seed(Field(record))? {
-            let Some(i) = field else {
+        while let Some(Field(key)) = map.next_key::<Field<'de>>()? {
+            let Some(i) = field_index(record, &key) else {
                 // Extensions still use Serde's UTF-8, numeric, and depth checks.
                 map.next_value::<Value>()?;
                 continue;
@@ -176,24 +176,6 @@ impl<'de> Visitor<'de> for Seed {
     }
 }
 
-struct Field(Record);
-
-impl<'de> DeserializeSeed<'de> for Field {
-    type Value = Option<usize>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_identifier(self)
-    }
-}
-
-impl Visitor<'_> for Field {
-    type Value = Option<usize>;
-
-    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("a snapshot field name")
-    }
-
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
-        Ok(field_index(self.0, text))
-    }
-}
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct Field<'a>(#[serde(borrow)] Cow<'a, str>);
