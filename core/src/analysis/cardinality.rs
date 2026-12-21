@@ -138,17 +138,20 @@ fn accepts_positional(routine: &Value, count: usize) -> bool {
 
 fn shadowed_pinned_set(a: &Resolver, call: &Value, qualified: bool, name: &str) -> bool {
     let count = list(&call["args"]).len();
-    a.capture.metadata.iter().any(|(kind, row)| {
-        kind == "scalar_range_shadow"
-            && row["id"] == a.id()
-            && row["name"] == name
-            && (if qualified {
-                row["schema"] == "pg_catalog"
-            } else {
-                row["visible"] == true
-            })
-            && accepts_positional(row, count)
-    })
+    a.calls
+        .view_functions
+        .get(&("scalar_range_shadow", a.id()))
+        .into_iter()
+        .flatten()
+        .any(|row| {
+            row["name"] == name
+                && (if qualified {
+                    row["schema"] == "pg_catalog"
+                } else {
+                    row["visible"] == true
+                })
+                && accepts_positional(row, count)
+        })
 }
 
 fn proven_series(a: &Resolver, call: &Value) -> bool {
@@ -161,12 +164,16 @@ fn proven_series(a: &Resolver, call: &Value) -> bool {
     }
     let count = list(&call["args"]).len();
     (2..=4).contains(&count)
-        && !a.capture.metadata.iter().any(|(kind, row)| {
-            kind == "series_overload_view"
-                && row["id"] == a.id()
-                && (parts.len() == 1 || row["schema"] == "pg_catalog")
-                && accepts_positional(row, count)
-        })
+        && !a
+            .calls
+            .view_functions
+            .get(&("series_overload_view", a.id()))
+            .into_iter()
+            .flatten()
+            .any(|row| {
+                (parts.len() == 1 || row["schema"] == "pg_catalog")
+                    && accepts_positional(row, count)
+            })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -199,27 +206,24 @@ fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
         if shadowed_pinned_set(a, call, parts.len() == 2, name) {
             return FunctionShape::Scalar;
         }
-        if a.capture
-            .inventory("pinned_set_function")
-            .any(|row| row == *name)
-        {
+        if a.calls.builtins.contains(&("pinned_set_function", *name)) {
             return FunctionShape::Set;
         }
         let mut candidates = a
-            .capture
-            .inventory("catalog_overload")
-            .filter(|row| {
-                row["name"] == *name
+            .calls
+            .routines_named(name)
+            .filter(|(hidden, row)| {
+                *hidden
                     && row["schema"] == "pg_catalog"
                     && accepts_positional(row, list(&call["args"]).len())
             })
             .peekable();
-        if candidates.peek().is_some() && candidates.all(|row| row["aggregate"] == true) {
+        if candidates.peek().is_some() && candidates.all(|(_, row)| row["aggregate"] == true) {
             return FunctionShape::Aggregate;
         }
-        if a.capture
-            .inventory("scalar_builtin_function")
-            .any(|row| row == *name)
+        if a.calls
+            .builtins
+            .contains(&("scalar_builtin_function", *name))
         {
             return FunctionShape::Scalar;
         }
@@ -274,9 +278,10 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
                 && (name == "generate_series" && a.mode != Mode::View
                     || name == "unnest" && literal_scalar_array(call))
                 && (names(&call["funcname"]).len() > 1
-                    || !a.capture.metadata.iter().any(|(kind, row)| {
-                        kind == "routine" && row["name"] == name && row["schema"] != "pg_catalog"
-                    }))
+                    || !a
+                        .calls
+                        .routines_named(&name)
+                        .any(|(hidden, row)| !hidden && row["schema"] != "pg_catalog"))
         {
             if unknown_width {
                 return None;
@@ -561,10 +566,9 @@ fn can_expand(a: &Resolver, scope: &Scope, value: &Value) -> bool {
         return true;
     }
     if let Some(operator) = names(&value["A_Expr"]["name"]).last()
-        && a.capture
-            .metadata
-            .iter()
-            .any(|(kind, name)| kind == "set_returning_operator" && name == *operator)
+        && a.calls
+            .builtins
+            .contains(&("set_returning_operator", *operator))
     {
         return true;
     }

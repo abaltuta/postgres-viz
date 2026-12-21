@@ -1,6 +1,5 @@
-use super::{Capture, Parser, Value, array, text};
-use std::cell::OnceCell;
-use std::collections::HashMap;
+use super::{Parser, Value, array, text};
+use crate::analysis::query::Catalog;
 use std::ops::Range;
 
 pub(super) struct Declaration {
@@ -121,88 +120,40 @@ pub(super) fn scan(body: &str, spans: &[[usize; 2]]) -> Option<Vec<Declaration>>
     Some(out)
 }
 
-pub(super) struct RowTypes<'c> {
-    capture: &'c Capture,
-    all: OnceCell<HashMap<&'c str, Candidates<'c>>>,
-}
-
-#[derive(Default)]
-struct Candidates<'c> {
-    rows: Vec<&'c Value>,
-    shadowed: bool,
-}
-
-impl<'c> RowTypes<'c> {
-    pub(super) fn new(c: &'c Capture) -> Self {
-        Self {
-            capture: c,
-            all: OnceCell::new(),
-        }
+pub(super) fn resolve(catalog: &Catalog, r: &Value, d: &Declaration) -> Option<String> {
+    let name = d.typ.last()?.as_str();
+    let relations = catalog.relations();
+    if d.percent
+        && d.typ.len() == 1
+        && (relations.hidden.contains(name) || relations.catalog.contains(name))
+    {
+        return None;
     }
-
-    fn entries(&self) -> impl Iterator<Item = (&'c str, Option<&'c Value>)> {
-        self.capture
-            .metadata
-            .iter()
-            .filter_map(|(kind, row)| match kind.as_str() {
-                "rowtype_relation" => Some((row["name"].as_str()?, Some(row))),
-                "hidden_relation" | "catalog_relation" => Some((row.as_str()?, None)),
-                _ => None,
-            })
-    }
-
-    fn candidates(&self, name: &str) -> Option<&Candidates<'c>> {
-        self.all
-            .get_or_init(|| {
-                let mut index = HashMap::<_, Candidates>::new();
-                for (key, row) in self.entries() {
-                    index.entry(key).or_default().add(row);
-                }
-                index
-            })
-            .get(name)
-    }
-
-    pub(super) fn resolve(&self, r: &Value, d: &Declaration) -> Option<String> {
-        let name = d.typ.last()?.as_str();
-        let candidates = self.candidates(name)?;
-        let mut rows = candidates
-            .rows
-            .iter()
-            .copied()
-            .filter(|v| d.typ.len() == 1 || v["schema"] == d.typ[0]);
-        if d.percent && d.typ.len() == 1 && candidates.shadowed {
-            return None;
-        }
-        if d.typ.len() == 1
-            && let Some(path) = crate::analysis::query::search_path(r)
-        {
-            for schema in path {
-                if matches!(schema, "$user" | "pg_temp") {
-                    return None;
-                }
-                if let Some(v) = rows.clone().find(|row| row["schema"] == schema) {
-                    return v["relation"]
-                        .as_str()
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_owned);
-                }
+    let mut rows = relations
+        .row_types
+        .get(name)?
+        .iter()
+        .copied()
+        .filter(|v| d.typ.len() == 1 || v["schema"] == d.typ[0]);
+    if d.typ.len() == 1
+        && let Some(path) = crate::analysis::query::search_path(r)
+    {
+        for schema in path {
+            if matches!(schema, "$user" | "pg_temp") {
+                return None;
             }
-            return None;
+            if let Some(v) = rows.clone().find(|row| row["schema"] == schema) {
+                return v["relation"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+            }
         }
-        let row = rows.next()?;
-        let rel = text(row, "relation");
-        (rows.next().is_none() && !rel.is_empty()).then(|| rel.to_owned())
+        return None;
     }
-}
-
-impl<'c> Candidates<'c> {
-    fn add(&mut self, row: Option<&'c Value>) {
-        match row {
-            Some(row) => self.rows.push(row),
-            None => self.shadowed = true,
-        }
-    }
+    let row = rows.next()?;
+    let rel = text(row, "relation");
+    (rows.next().is_none() && !rel.is_empty()).then(|| rel.to_owned())
 }
 
 #[test]
@@ -217,30 +168,40 @@ fn row_types_respect_schema_visibility_and_ambiguity() {
     let body = "DECLARE a events%ROWTYPE; b s.events%ROWTYPE; c bigint; BEGIN NULL; END";
     let decls = scan(body, &Parser::new().scan(body).unwrap()).unwrap();
     let mut routine = cap.metadata[0].1.clone();
-    let types = RowTypes::new(&cap);
-    assert!(types.all.get().is_none());
-    assert_eq!(types.resolve(&routine, &decls[2]), None);
-    assert!(types.all.get().unwrap().contains_key("events"));
-    assert_eq!(types.resolve(&routine, &decls[0]), None);
+    let catalog = Catalog::new(&cap);
+    assert_eq!(resolve(&catalog, &routine, &decls[2]), None);
+    assert_eq!(resolve(&catalog, &routine, &decls[0]), None);
     routine["searchPath"] = serde_json::json!([]);
-    assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r3"));
+    assert_eq!(
+        resolve(&catalog, &routine, &decls[0]).as_deref(),
+        Some("r3")
+    );
     routine["searchPath"] = serde_json::json!(["other", "s"]);
-    assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r3"));
+    assert_eq!(
+        resolve(&catalog, &routine, &decls[0]).as_deref(),
+        Some("r3")
+    );
     routine["searchPath"] = serde_json::json!(["other", "pg_catalog", "s"]);
-    assert_eq!(types.resolve(&routine, &decls[0]).as_deref(), Some("r2"));
+    assert_eq!(
+        resolve(&catalog, &routine, &decls[0]).as_deref(),
+        Some("r2")
+    );
     routine["searchPath"] = serde_json::json!(["$user", "s", "pg_catalog"]);
-    assert_eq!(types.resolve(&routine, &decls[0]), None);
+    assert_eq!(resolve(&catalog, &routine, &decls[0]), None);
     cap.metadata
         .push(("hidden_relation".into(), "events".into()));
     routine["searchPath"] = serde_json::json!(["s"]);
-    let types = RowTypes::new(&cap);
-    assert_eq!(types.resolve(&routine, &decls[0]), None);
-    assert_eq!(types.resolve(&routine, &decls[1]).as_deref(), Some("r1"));
+    let catalog = Catalog::new(&cap);
+    assert_eq!(resolve(&catalog, &routine, &decls[0]), None);
+    assert_eq!(
+        resolve(&catalog, &routine, &decls[1]).as_deref(),
+        Some("r1")
+    );
 }
 
-pub(super) fn parse<'c>(
-    c: &'c Capture,
-    types: &RowTypes<'c>,
+pub(super) fn parse(
+    catalog: &Catalog,
+    indexes: &super::Indexes,
     r: &Value,
     parser: &mut Parser,
     decls: &[Declaration],
@@ -267,8 +228,8 @@ pub(super) fn parse<'c>(
                         .filter_map(|v| v.get("PLpgSQL_recfield"))
                         .filter(|f| f["recparentno"].as_u64().unwrap_or(0) == no)
                     {
-                        if !array(&c.snapshot["columns"]).iter().any(|col| {
-                            col["objectId"] == relation && col["name"] == field["fieldname"]
+                        if !indexes.columns.get(relation.as_str()).is_some_and(|cols| {
+                            cols.iter().any(|col| col["name"] == field["fieldname"])
                         }) {
                             return Some(Err(()));
                         }
@@ -303,7 +264,7 @@ pub(super) fn parse<'c>(
                     if !suffix.starts_with(&format!("{}.", d.name)) {
                         continue;
                     }
-                    if let Some(id) = types.resolve(r, d) {
+                    if let Some(id) = resolve(catalog, r, d) {
                         edits.push((d, id));
                     }
                 }

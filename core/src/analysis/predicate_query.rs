@@ -16,7 +16,7 @@ impl Resolver<'_, '_> {
             return;
         }
         for id in ids {
-            if self.parents.get(id.as_str()) == Some(&rows.parent.as_str())
+            if self.indexes.parents.get(id.as_str()) == Some(&rows.parent.as_str())
                 && !rows.ids.contains(id)
             {
                 rows.ids.push(id.clone());
@@ -51,7 +51,12 @@ pub(in crate::analysis) fn whole_predicate(
     let range = Range {
         schema: field(parent, "schema").into(),
         name: field(parent, "name").into(),
-        slots: resolver.base.get(parent_id).cloned().unwrap_or_default(),
+        slots: resolver
+            .indexes
+            .base
+            .get(parent_id)
+            .cloned()
+            .unwrap_or_default(),
         ..Range::default()
     };
     let scope = Scope {

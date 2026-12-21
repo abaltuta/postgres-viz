@@ -41,7 +41,7 @@ pub(super) fn choose(
             let mut candidates = Vec::new();
             for row in rows {
                 let id = row.as_str()?;
-                let slots = a.base.get(id)?;
+                let slots = a.indexes.base.get(id)?;
                 let mut found = false;
                 for slot in slots.iter().filter(|s| s.name == name || name == "*") {
                     merge(&mut ids, slot.ids.clone());
@@ -85,7 +85,7 @@ pub(super) fn choose(
         if current == 0 || policy == "use_variable" {
             let mut ids = Vec::new();
             for row in list(rows) {
-                for slot in a.base.get(row.as_str()?)?.iter() {
+                for slot in a.indexes.base.get(row.as_str()?)?.iter() {
                     merge(&mut ids, slot.ids.clone());
                 }
             }

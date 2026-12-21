@@ -55,7 +55,7 @@ impl Resolver<'_, '_> {
         if let Some(name) = infer["conname"].as_str() {
             let mut ids = Vec::new();
             let objects = &self.catalog.relations().by_id;
-            for e in list(&self.capture.snapshot["relationships"]) {
+            for e in list(&self.catalog.capture.snapshot["relationships"]) {
                 if !matches!(field(e, "kind"), "reads" | "constrains") {
                     continue;
                 }
@@ -124,7 +124,7 @@ impl Resolver<'_, '_> {
             } else {
                 "".into()
             },
-            slots: self.base.get(rel).cloned().unwrap_or_default(),
+            slots: self.indexes.base.get(rel).cloned().unwrap_or_default(),
             system: obj
                 .is_some_and(|o| matches!(field(o, "kind"), "table" | "matview" | "foreign")),
             unknown: obj.is_none(),
@@ -243,7 +243,7 @@ impl Resolver<'_, '_> {
                 self.children(n, &s)?;
             }
         }
-        if !list(&n["returningList"]).is_empty() && self.capture.version >= 180000 {
+        if !list(&n["returningList"]).is_empty() && self.catalog.capture.version >= 180000 {
             for role in ["old", "new"] {
                 let alias = n["returningAliases"][role].as_str().unwrap_or(role);
                 if n["returningAliases"][role].as_str().is_some()

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 pub(in crate::analysis) struct Relations<'c> {
     pub(in crate::analysis) by_id: HashMap<&'c str, &'c Value>,
     pub(in crate::analysis) by_name: HashMap<&'c str, Vec<&'c Value>>,
+    pub(in crate::analysis) row_types: HashMap<&'c str, Vec<&'c Value>>,
     visible: HashMap<&'c str, &'c Value>,
     pub(in crate::analysis) hidden: HashSet<&'c str>,
     pub(in crate::analysis) catalog: HashSet<&'c str>,
@@ -29,6 +30,11 @@ impl<'c> Relations<'c> {
         }
         for (kind, row) in &capture.metadata {
             match kind.as_str() {
+                "rowtype_relation" => {
+                    if let Some(name) = row["name"].as_str() {
+                        result.row_types.entry(name).or_default().push(row);
+                    }
+                }
                 "visible_relation" => {
                     if let Some(name) = row["name"].as_str() {
                         result.visible.entry(name).or_insert(row);
@@ -230,7 +236,7 @@ impl<'a> Resolver<'a, '_> {
         }
         let catalog = relations.catalog.contains(name);
         if let Some(path) = super::search_path(self.owner) {
-            let filters = &self.capture.snapshot["schemas"];
+            let filters = &self.catalog.capture.snapshot["schemas"];
             for schema in path {
                 if schema == "$user" || schema == "pg_catalog" && catalog {
                     break;
@@ -351,7 +357,7 @@ impl<'a> Resolver<'a, '_> {
                 }
                 if hits == 0 {
                     for id in r.slots.iter().flat_map(|c| &c.ids) {
-                        if let Some(p) = self.parents.get(id.as_str()) {
+                        if let Some(p) = self.indexes.parents.get(id.as_str()) {
                             merge(&mut candidates, vec![(*p).into()]);
                         }
                     }
@@ -421,6 +427,7 @@ impl<'a> Resolver<'a, '_> {
         if self.mode == Mode::Routine {
             for id in candidates {
                 let target = self
+                    .indexes
                     .parents
                     .get(id.as_str())
                     .copied()

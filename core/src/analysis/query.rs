@@ -249,17 +249,14 @@ struct Resolver<'a, 'c> {
     calls: &'a calls::Catalog<'c>,
     predicate_rows: Option<predicate_query::Rows>,
     catalog: &'a Catalog<'c>,
-    capture: &'a Capture,
     owner: &'a Value,
     mode: Mode,
     changes: &'a mut Changes,
     source: EvidenceSource<'a>,
     tokens: Vec<[usize; 2]>,
-    base: &'a HashMap<&'c str, Rc<Vec<Slot>>>,
-    parents: &'a HashMap<&'c str, &'c str>,
+    indexes: &'a Indexes<'c>,
     catalog_deps: HashMap<&'a str, &'a str>,
     catalog_relations: HashSet<&'a str>,
-    snapshot_edges: &'a HashSet<&'c str>,
     existing: &'a mut AddedEdges,
     tables: BTreeSet<(String, String)>,
     precise: HashSet<(String, String)>,
@@ -319,15 +316,12 @@ impl<'a, 'c> Resolver<'a, 'c> {
             predicate_rows: None,
             calls: catalog.calls(),
             catalog,
-            capture: catalog.capture,
             owner,
             mode,
             changes,
             source: EvidenceSource::new(src, field(owner, "definition")),
             tokens,
-            base: &indexes.base,
-            parents: &indexes.parents,
-            snapshot_edges: &indexes.existing,
+            indexes,
             catalog_deps,
             catalog_relations,
             existing,
@@ -346,7 +340,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
 
     fn edge_from(&mut self, source: &str, kind: &str, target: &str, origin: &str) -> String {
         let id = format!("{kind}|{source}|{target}");
-        if !self.snapshot_edges.contains(id.as_str()) && self.existing.insert(id.clone()) {
+        if !self.indexes.existing.contains(id.as_str()) && self.existing.insert(id.clone()) {
             self.changes.edges.push(
                 json!({"id":id,"kind":kind,"source":source,"target":target,"provenance":origin}),
             );
@@ -371,7 +365,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             self.whole_events.extend(ids.iter().cloned());
         }
         for target in ids {
-            let parent = *self.parents.get(target.as_str())?;
+            let parent = *self.indexes.parents.get(target.as_str())?;
             let kind = if self.mode == Mode::View {
                 "selects"
             } else {
@@ -411,7 +405,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
         if rel.is_empty() {
             return field_name.is_none().then(Vec::new);
         }
-        let cols = self.base.get(rel)?;
+        let cols = self.indexes.base.get(rel)?;
         if let Some(col) = field_name {
             return cols.iter().find(|c| c.name == col).map(|c| c.ids.clone());
         }
@@ -571,7 +565,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
                     Range {
                         schema: obj.map_or("", |o| field(o, "schema")).into(),
                         name: name.into(),
-                        slots: self.base.get(id).cloned().unwrap_or_default(),
+                        slots: self.indexes.base.get(id).cloned().unwrap_or_default(),
                         unknown: obj.is_none(),
                         row_type: self
                             .calls
@@ -862,6 +856,7 @@ fn analyze_view(
     let mut a = Resolver::with_tokens(catalog, &r, Mode::View, sql, tokens, changes, existing);
     let slots = a.select(&stmt["stmt"]["SelectStmt"], &Scope::default())?;
     let outputs = a
+        .indexes
         .base
         .get(owner)
         .map(|slots| slots.as_slice())
@@ -874,7 +869,8 @@ fn analyze_view(
         for target in slot.ids {
             let corroborated = a.catalog_deps.contains_key(target.as_str())
                 || slot.whole.contains(&target)
-                    && a.parents
+                    && a.indexes
+                        .parents
                         .get(target.as_str())
                         .is_some_and(|parent| a.catalog_relations.contains(parent));
             if source == &target || !corroborated {

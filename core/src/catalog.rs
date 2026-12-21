@@ -19,13 +19,6 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn inventory<'a>(&'a self, category: &'a str) -> impl Iterator<Item = &'a Value> {
-        self.metadata
-            .iter()
-            .filter(move |(kind, _)| kind == category)
-            .map(|(_, row)| row)
-    }
-
     pub fn column_types(&self) -> impl Iterator<Item = (&str, &str)> {
         self.snapshot["columns"]
             .as_array()
@@ -420,11 +413,11 @@ mod tests {
             rows.add_json("call_type", row).unwrap();
         }
         let capture = rows.finish("db", "stamp", None, &None, &[], 160000);
-        let types: Vec<_> = capture.inventory("call_type").collect();
-        assert_eq!(types.len(), 2);
-        assert_eq!(types[0]["oid"], "23");
-        assert_eq!(types[1]["name"], "quote\"type");
-        assert_eq!(types[1]["schema"], "test\u{2028}schema");
+        assert_eq!(capture.metadata.len(), 2);
+        assert!(capture.metadata.iter().all(|(kind, _)| kind == "call_type"));
+        assert_eq!(capture.metadata[0].1["oid"], "23");
+        assert_eq!(capture.metadata[1].1["name"], "quote\"type");
+        assert_eq!(capture.metadata[1].1["schema"], "test\u{2028}schema");
     }
 
     #[test]

@@ -90,6 +90,8 @@ struct Routine<'a> {
 #[derive(Default)]
 pub(in crate::analysis) struct Catalog<'a> {
     routines: HashMap<&'a str, Vec<Routine<'a>>>,
+    pub(super) builtins: HashSet<(&'a str, &'a str)>,
+    pub(super) view_functions: HashMap<(&'a str, &'a str), Vec<&'a Value>>,
     types: HashMap<&'a str, Vec<NamedType<'a>>>,
     flags: HashMap<&'a str, TypeFlags>,
     pub(super) shapes: HashMap<&'a str, &'a Value>,
@@ -120,6 +122,18 @@ impl<'a> Catalog<'a> {
         };
         for (category, row) in &c.metadata {
             match category.as_str() {
+                "scalar_builtin_function" | "pinned_set_function" | "set_returning_operator" => {
+                    if let Some(name) = row.as_str() {
+                        result.builtins.insert((category, name));
+                    }
+                }
+                "scalar_range_shadow" | "series_overload_view" => {
+                    result
+                        .view_functions
+                        .entry((category, field(row, "id")))
+                        .or_default()
+                        .push(row);
+                }
                 "type_shape" => {
                     let oid = field(row, "oid");
                     result.shapes.insert(oid, row);
@@ -225,10 +239,10 @@ impl<'a, 'c> From<&'a Resolver<'_, 'c>> for Lookup<'a, 'c> {
     fn from(a: &'a Resolver<'_, 'c>) -> Self {
         Self {
             calls: a.calls,
-            capture: a.capture,
+            capture: a.catalog.capture,
             owner: a.owner,
             mode: a.mode,
-            existing: Some((a.snapshot_edges, a.existing)),
+            existing: Some((&a.indexes.existing, a.existing)),
         }
     }
 }
@@ -873,7 +887,7 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     let catalog_shape = a.calls.shapes.get(a.calls.base(&shape.oid));
     let stored = catalog_shape
         .and_then(|sh| sh["relation"].as_str())
-        .and_then(|id| a.base.get(id))
+        .and_then(|id| a.indexes.base.get(id))
         .map(|slots| slots.as_slice());
     // The form name(row) can name either a cast, a routine or a projected field.
     let lookup = Lookup::from(&*a);

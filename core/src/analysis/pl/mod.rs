@@ -177,7 +177,6 @@ fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
 
 #[derive(Default)]
 pub(super) struct Batch<'c> {
-    row_types: OnceCell<declarations::RowTypes<'c>>,
     indexes: Option<Indexes<'c>>,
 }
 
@@ -225,7 +224,6 @@ impl<'c> Indexes<'c> {
 
 struct State<'a, 'c> {
     capture: &'a Capture,
-    row_types: &'a declarations::RowTypes<'c>,
     catalog: &'a super::query::Catalog<'c>,
     routine: &'a Value,
     changes: &'a mut Changes,
@@ -804,8 +802,7 @@ impl State<'_, '_> {
                     self.walk(parser, &value["cursor_explicit_expr"], false)?;
                     self.variables = vars;
                 }
-                self.row_types
-                    .resolve(self.routine, &d)
+                declarations::resolve(self.catalog, self.routine, &d)
                     .into_iter()
                     .collect()
             };
@@ -858,22 +855,18 @@ pub(super) fn analyze<'c>(
             _ => return None,
         },
     };
-    let row_types = batch
-        .row_types
-        .get_or_init(|| declarations::RowTypes::new(capture));
-    let tree = match declarations::parse(capture, row_types, r, parser, &decls)? {
-        Ok(tree) => tree,
-        Err(()) => return super::fallback::analyze(catalog, r, changes, seen),
-    };
-    let f = &tree.as_array()?.first()?["PLpgSQL_function"];
     let indexes = match &mut batch.indexes {
         Some(indexes) => indexes,
         None => batch.indexes.insert(Indexes::new(&capture.snapshot)?),
     };
+    let tree = match declarations::parse(catalog, indexes, r, parser, &decls)? {
+        Ok(tree) => tree,
+        Err(()) => return super::fallback::analyze(catalog, r, changes, seen),
+    };
+    let f = &tree.as_array()?.first()?["PLpgSQL_function"];
     let tables = indexes.trigger_tables(catalog, &r["id"])?;
     let mut s = State {
         capture,
-        row_types,
         catalog,
         routine: r,
         changes,

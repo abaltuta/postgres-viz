@@ -51,7 +51,7 @@ fn catalog_shape<'a>(a: &'a Resolver, oid: &str) -> Option<&'a Value> {
 fn declared_fields(a: &Resolver, oid: &str) -> Option<Vec<Slot>> {
     let shape = catalog_shape(a, oid)?;
     if let Some(relation) = shape["relation"].as_str()
-        && let Some(slots) = a.base.get(relation)
+        && let Some(slots) = a.indexes.base.get(relation)
     {
         return Some(slots.as_ref().clone());
     }
