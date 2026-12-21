@@ -1,12 +1,4 @@
 use crate::analysis::parser::Parser;
-use std::sync::LazyLock;
-// Preserve Unicode 15 case folding for snapshot searches.
-pub(super) fn assigned(c: char) -> bool {
-    static AGE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\p{Age:15.0}").unwrap());
-    c.is_ascii() || AGE.is_match(c.encode_utf8(&mut [0; 4]))
-}
-
 pub(super) fn push_identifier(out: &mut String, name: &str) {
     if !name.is_empty()
         && name.bytes().enumerate().all(|(i, c)| {

@@ -1,10 +1,10 @@
 use super::{Node, field, rows, selectors::*};
 use crate::wire::{Record, json_string, value::JsonValue};
-use caseless::Caseless;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::sync::LazyLock;
 
 fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
     if s.is_ascii() {
@@ -17,12 +17,13 @@ fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
         return out;
     }
     out.clear();
-    out.reserve(s.len());
+    // Unicode 15 default case folding, shared with the viewer.
+    static FOLDS: LazyLock<HashMap<char, &'static str>> =
+        LazyLock::new(|| serde_json::from_str(include_str!("case-fold.json")).unwrap());
     for c in s.chars() {
-        if !assigned(c) {
-            out.push(c);
-        } else {
-            out.extend(std::iter::once(c).default_case_fold());
+        match FOLDS.get(&c) {
+            Some(mapping) => out.push_str(mapping),
+            None => out.push(c),
         }
     }
     out
