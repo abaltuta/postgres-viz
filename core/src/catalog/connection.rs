@@ -193,16 +193,13 @@ fn resolve_settings(uri: &str, mut settings: Settings) -> Result<Settings, Strin
             .rsplit('@')
             .next()
             .unwrap_or_default();
-        let port_count = authority
-            .split(',')
-            .filter(|entry| {
-                entry
-                    .rsplit_once(']')
-                    .map_or(*entry, |(_, tail)| tail)
-                    .contains(':')
-            })
-            .count();
-        if port_count > 0 || hosts.len() > 1 {
+        let has_port = authority.split(',').any(|entry| {
+            entry
+                .rsplit_once(']')
+                .map_or(entry, |(_, tail)| tail)
+                .contains(':')
+        });
+        if has_port || hosts.len() > 1 {
             put(
                 &mut explicit,
                 "port",
@@ -260,6 +257,7 @@ fn driver_configs(settings: &Settings) -> Result<Vec<Config>, String> {
         "host",
         "hostaddr",
         "port",
+        "options",
         "sslmode",
         "sslrootcert",
         "sslcert",
@@ -294,7 +292,7 @@ fn driver_configs(settings: &Settings) -> Result<Vec<Config>, String> {
     ];
     let mut startup = settings.get("options").cloned().unwrap_or_default();
     for (name, value) in settings {
-        if local_options.contains(&name.as_str()) || name == "options" {
+        if local_options.contains(&name.as_str()) {
             continue;
         }
         if matches!(
@@ -302,14 +300,12 @@ fn driver_configs(settings: &Settings) -> Result<Vec<Config>, String> {
             (
                 "target_session_attrs",
                 "" | "primary" | "standby" | "prefer-standby"
-            ) | ("channel_binding" | "sslnegotiation", "")
+            ) | ("channel_binding" | "sslnegotiation" | "dbname", "")
         ) {
             continue;
         }
         if driver_options.contains(&name.as_str()) {
-            if name != "dbname" || !value.is_empty() {
-                query.append_pair(name, value);
-            }
+            query.append_pair(name, value);
         } else {
             if name.is_empty()
                 || !name

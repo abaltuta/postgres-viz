@@ -1,4 +1,4 @@
-import type { Snapshot, SnapshotObject } from "./snapshot";
+import type { SnapshotColumn, SnapshotObject } from "./snapshot";
 
 export function identifier(name: string): string {
   return /^[a-z_][a-z0-9_$]*$/.test(name) ? name : '"' + name.replaceAll('"', '""') + '"';
@@ -50,12 +50,11 @@ export function objectLabel(
 export function referenceLabel(
   id: string,
   objects: ReadonlyMap<string, SnapshotObject>,
-  columns: ReadonlyMap<string, Snapshot["columns"][number]>,
+  columns: ReadonlyMap<string, SnapshotColumn>,
 ): string {
   const col = columns.get(id);
-  if (col) {
-    return referenceLabel(col.objectId, objects, columns) + "." + identifier(col.name);
-  }
-  const obj = objects.get(id);
-  return obj ? objectLabel(obj, objects, true) : id;
+  const objectId = col?.objectId ?? id;
+  const obj = objects.get(objectId);
+  const label = obj ? objectLabel(obj, objects, true) : objectId;
+  return col ? label + "." + identifier(col.name) : label;
 }

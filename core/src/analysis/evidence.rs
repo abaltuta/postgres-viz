@@ -10,16 +10,15 @@ fn snippet(line: &str) -> Cow<'_, str> {
         }
         if ch.is_whitespace() {
             if ch != ' ' || space {
-                let mut words = line.split_whitespace();
                 let mut normalized = String::with_capacity(line.len().min(240));
-                normalized.extend(
-                    words
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
-                        .take(240),
-                );
+                normalized.push_str(&line[..offset]);
+                let suffix = line[offset..].chars().filter_map(|ch| {
+                    let whitespace = ch.is_whitespace();
+                    let duplicate = space && whitespace;
+                    space = whitespace;
+                    (!duplicate).then_some(if whitespace { ' ' } else { ch })
+                });
+                normalized.extend(suffix.take(240 - index));
                 return Cow::Owned(normalized);
             }
             space = true;

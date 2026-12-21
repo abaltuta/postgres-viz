@@ -97,21 +97,18 @@ fn infer_locations(infer: &mut Value, sql: &str, start: usize, end: usize) -> Op
         return Some(());
     };
     let mut depth = 0usize;
-    let mut idx = 0;
-    let mut next = false;
+    let mut elems = elems.iter_mut();
+    let mut pending: Option<&mut Value> = None;
     for (r, _) in scan(sql.get(start..end)?)? {
-        if next {
-            if let Some(elem) = elems.get_mut(idx)
-                && elem["IndexElem"]["name"].is_string()
-            {
-                elem["IndexElem"]["location"] = (start + r.start).into();
-            }
-            next = false;
+        if let Some(elem) = pending.take()
+            && elem["IndexElem"]["name"].is_string()
+        {
+            elem["IndexElem"]["location"] = (start + r.start).into();
         }
         match &sql[start + r.start..start + r.end] {
             "(" | "[" => {
                 if depth == 0 {
-                    next = true;
+                    pending = elems.next();
                 }
                 depth += 1;
             }
@@ -122,8 +119,7 @@ fn infer_locations(infer: &mut Value, sql: &str, start: usize, end: usize) -> Op
                 }
             }
             "," if depth == 1 => {
-                idx += 1;
-                next = true;
+                pending = elems.next();
             }
             _ => {}
         }

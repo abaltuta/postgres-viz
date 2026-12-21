@@ -118,7 +118,11 @@ export class SnapshotIndex {
   }
 
   columnReferences(id: string): Relationship[] {
-    return [...new Set([...(this.incoming.get(id) ?? []), ...(this.outgoing.get(id) ?? [])])];
+    const references = new Set(this.incoming.get(id));
+    for (const edge of this.outgoing.get(id) ?? []) {
+      references.add(edge);
+    }
+    return [...references];
   }
 
   neighborhood(id: string, direction: "incoming" | "outgoing", depth: 1 | 2): Relationship[][] {
