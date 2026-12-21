@@ -40,7 +40,8 @@ impl Capture {
         }
     }
 
-    pub fn has_inventory(&self, category: &str) -> bool {
+    #[cfg(test)]
+    fn has_inventory(&self, category: &str) -> bool {
         self.metadata.iter().any(|(kind, _)| kind == category)
     }
 }

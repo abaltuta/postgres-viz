@@ -101,17 +101,15 @@ impl State<'_, '_> {
     fn relation(&self, n: &Value) -> Option<String> {
         let name = n["relname"].as_str()?;
         let schema = n["schemaname"].as_str();
+        let relations = self.catalog.relations();
         if schema.is_none()
             && self.routine["searchPath"].is_null()
-            && self.capture.metadata.iter().any(|(k, r)| {
-                matches!(k.as_str(), "hidden_relation" | "catalog_relation") && r == name
-            })
+            && (relations.hidden.contains(name) || relations.catalog.contains(name))
         {
             return None;
         }
-        let mut rows = self
-            .indexes
-            .relations
+        let mut rows = relations
+            .by_name
             .get(name)?
             .iter()
             .filter(|r| schema.is_none_or(|s| r["schema"] == s));
@@ -460,24 +458,14 @@ impl State<'_, '_> {
                 } else if let Some(binding) = self.range(rv) {
                     binding
                 } else if rv["schemaname"].is_null() && self.routine["searchPath"].is_null() {
-                    let ids: Vec<_> = array(&self.capture.snapshot["objects"])
-                        .iter()
-                        .filter(|o| {
-                            o["name"] == name
-                                && matches!(
-                                    text(o, "kind"),
-                                    "table" | "view" | "matview" | "foreign"
-                                )
-                        })
-                        .map(|o| o["id"].clone())
-                        .collect();
-                    if ids.len() > 1
-                        && !self
-                            .capture
-                            .metadata
-                            .iter()
-                            .any(|(k, r)| k == "catalog_relation" && r == name)
-                    {
+                    let relations = self.catalog.relations();
+                    let rows = relations
+                        .by_name
+                        .get(name)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if rows.len() > 1 && !relations.catalog.contains(name) {
+                        let ids: Vec<_> = rows.iter().map(|row| &row["id"]).collect();
                         self.changes.diagnostics.push(
                             serde_json::json!({"ownerId":self.routine["id"],"identifier":name,
                             "reason":"ambiguous","snippet":name,"candidateIds":ids}),
@@ -507,9 +495,8 @@ impl State<'_, '_> {
                 let output = names(&rf["alias"]["colnames"])?;
                 // A captured composite-returning function can carry table-column origins.
                 let parts = names(&call["funcname"])?;
-                for (key, r) in &self.capture.metadata {
-                    if key == "routine"
-                        && r["name"] == *parts.last()?
+                for (hidden, r) in self.catalog.calls().routines_named(parts.last()?) {
+                    if !hidden
                         && (parts.len() == 1 || r["schema"] == parts[0])
                         && r["returnType"] != "2249"
                     {

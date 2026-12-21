@@ -180,7 +180,9 @@ impl Resolver<'_, '_> {
             Some(())
         })();
         std::mem::swap(self.changes, &mut discarded);
-        self.existing.discard(&discarded.edges);
+        for edge in discarded.edges {
+            self.existing.remove(field(&edge, "id"));
+        }
         self.tables = tables;
         self.precise = precise;
         self.uncertain = uncertain;

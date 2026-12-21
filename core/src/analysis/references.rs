@@ -4,12 +4,12 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
-pub(super) struct Relations<'c> {
-    pub(super) by_id: HashMap<&'c str, &'c Value>,
-    by_name: HashMap<&'c str, Vec<&'c Value>>,
+pub(in crate::analysis) struct Relations<'c> {
+    pub(in crate::analysis) by_id: HashMap<&'c str, &'c Value>,
+    pub(in crate::analysis) by_name: HashMap<&'c str, Vec<&'c Value>>,
     visible: HashMap<&'c str, &'c Value>,
-    hidden: HashSet<&'c str>,
-    catalog: HashSet<&'c str>,
+    pub(in crate::analysis) hidden: HashSet<&'c str>,
+    pub(in crate::analysis) catalog: HashSet<&'c str>,
 }
 
 impl<'c> Relations<'c> {

@@ -1,4 +1,4 @@
-use super::{Capture, Changes, Parser, Value, json};
+use super::{Changes, Value, json};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -97,117 +97,90 @@ fn folded(s: &str) -> String {
         .map_or_else(|| s.to_owned(), |s| s.replace("\"\"", "\""))
 }
 
-struct Lookup<'a> {
-    capture: &'a Capture,
-    routine: &'a Value,
-    routines: Vec<(bool, &'a Value)>,
-}
-
-impl<'a> Lookup<'a> {
-    fn new(c: &'a Capture, r: &'a Value) -> Self {
-        let mut routines: Vec<_> = c
-            .metadata
-            .iter()
-            .filter(|(k, _)| k == "routine")
-            .map(|(_, r)| (false, r))
-            .collect();
-        routines.sort_by_key(|(_, r)| r["id"].as_str());
-        routines.extend(c.inventory("catalog_overload").map(|r| (true, r)));
-        Self {
-            capture: c,
-            routine: r,
-            routines,
-        }
+fn candidates<'c>(
+    catalog: &super::query::Catalog<'c>,
+    owner: &Value,
+    parts: &[String],
+    routine: bool,
+) -> Option<Vec<(bool, &'c Value)>> {
+    let name = parts.last()?.as_str();
+    let rows: Vec<_> = if routine {
+        catalog.calls().routines_named(name).collect()
+    } else {
+        catalog
+            .relations()
+            .by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&row| (false, row))
+            .collect()
+    };
+    if parts.len() == 2 {
+        return Some(
+            rows.into_iter()
+                .filter(|(_, r)| r["schema"] == parts[0])
+                .collect(),
+        );
     }
-
-    fn candidates(&self, parts: &[String], routine: bool) -> Option<Vec<(bool, &Value)>> {
-        let name = parts.last()?;
-        let c = self.capture;
-        let rows: Vec<_> = if routine {
-            self.routines
-                .iter()
-                .copied()
-                .filter(|(_, r)| r["name"] == *name)
-                .collect()
-        } else {
-            c.snapshot["objects"]
-                .as_array()?
-                .iter()
-                .filter(|o| {
-                    o["name"] == *name
-                        && matches!(
-                            o["kind"].as_str(),
-                            Some("table" | "view" | "matview" | "foreign")
-                        )
-                })
-                .map(|o| (false, o))
-                .collect()
-        };
-        if parts.len() == 2 {
-            return Some(
-                rows.into_iter()
-                    .filter(|(_, r)| r["schema"] == parts[0])
-                    .collect(),
-            );
+    let Some(schemas) = super::query::search_path(owner) else {
+        if !routine
+            && (catalog.relations().catalog.contains(name)
+                || rows.len() == 1 && catalog.relations().hidden.contains(name))
+        {
+            return Some(vec![]);
         }
-        let inventory = |key: &str| c.metadata.iter().any(|(k, r)| k == key && r == name);
-        let Some(schemas) = super::query::search_path(self.routine) else {
-            if !routine
-                && (inventory("catalog_relation")
-                    || rows.len() == 1 && inventory("hidden_relation"))
-            {
-                return Some(vec![]);
-            }
-            return Some(rows);
+        return Some(rows);
+    };
+    let mut selected = Vec::new();
+    let mut visible = HashSet::new();
+    let filters = &catalog.capture.snapshot["schemas"];
+    let include = filters["include"].as_array();
+    let exclude = filters["exclude"].as_array();
+    for s in schemas {
+        if routine && s == "pg_temp" {
+            continue;
+        }
+        let filtered = if let Some(include) = include {
+            !include.iter().any(|v| v == s)
+        } else {
+            s.starts_with("pg_")
+                || s == "information_schema"
+                || exclude.is_some_and(|xs| xs.iter().any(|v| v == s))
         };
-        let mut selected = Vec::new();
-        let mut visible = HashSet::new();
-        let include = c.snapshot["schemas"]["include"].as_array();
-        let exclude = c.snapshot["schemas"]["exclude"].as_array();
-        let has_overloads = self.routines.iter().any(|(hidden, _)| *hidden);
-        for s in schemas {
-            if routine && s == "pg_temp" {
+        if s == "$user"
+            || !routine && s == "pg_catalog" && catalog.relations().catalog.contains(name)
+            || (!routine || !catalog.calls().has_overloads)
+                && s != "pg_catalog"
+                && (s == "pg_temp" || filtered)
+        {
+            return Some(vec![]);
+        }
+        for &(hidden, r) in &rows {
+            if r["schema"] != s {
                 continue;
             }
-            let filtered = if let Some(include) = include {
-                !include.iter().any(|v| v == s)
-            } else {
-                s.starts_with("pg_")
-                    || s == "information_schema"
-                    || exclude.is_some_and(|xs| xs.iter().any(|v| v == s))
-            };
-            if s == "$user"
-                || !routine && s == "pg_catalog" && inventory("catalog_relation")
-                || (!routine || !has_overloads) && s != "pg_catalog" && (s == "pg_temp" || filtered)
-            {
-                return Some(vec![]);
+            if !routine {
+                return Some(vec![(hidden, r)]);
             }
-            for &(hidden, r) in &rows {
-                if r["schema"] != s {
-                    continue;
-                }
-                if !routine {
-                    return Some(vec![(hidden, r)]);
-                }
-                if let Some(signature) = r["inputTypes"].as_str()
-                    && !visible.insert((r["kind"] == "p", signature))
-                {
-                    continue;
-                }
-                if !selected.contains(&(hidden, r)) {
-                    selected.push((hidden, r));
-                }
+            if let Some(signature) = r["inputTypes"].as_str()
+                && !visible.insert((r["kind"] == "p", signature))
+            {
+                continue;
+            }
+            if !selected.contains(&(hidden, r)) {
+                selected.push((hidden, r));
             }
         }
-        Some(selected)
     }
+    Some(selected)
 }
 
 pub(super) fn analyze(
-    c: &Capture,
-    _p: &mut Parser,
+    catalog: &super::query::Catalog,
     r: &Value,
     changes: &mut Changes,
+    seen: &mut HashSet<String>,
 ) -> Option<()> {
     let body = mask(r["body"].as_str()?);
     let tokens: Vec<_> = TOKENS
@@ -221,14 +194,7 @@ pub(super) fn analyze(
             }
         })
         .collect();
-    let lookup = Lookup::new(c, r);
     let owner = r["id"].as_str()?;
-    let mut seen: HashSet<_> = c.snapshot["relationships"]
-        .as_array()?
-        .iter()
-        .chain(&changes.edges)
-        .filter_map(|row| row["id"].as_str().map(str::to_owned))
-        .collect();
     let mut edge = |kind: &str, target: &str| {
         let id = format!("{kind}|{owner}|{target}");
         if seen.insert(id.clone()) {
@@ -255,12 +221,12 @@ pub(super) fn analyze(
         let transition = parts.len() == 1 && r["transitionRelations"].get(&parts[0]).is_some();
         if let Some(kind) = kind
             && !(kind == "reads" && transition)
-            && let [(_, row)] = lookup.candidates(&parts, false)?.as_slice()
+            && let [(_, row)] = candidates(catalog, r, &parts, false)?.as_slice()
         {
             edge(kind, row["id"].as_str()?);
         }
         if matches!(kind, None | Some("reads")) && tokens.get(i + 1).is_some_and(|v| v == "(") {
-            let rows = lookup.candidates(&parts, true)?;
+            let rows = candidates(catalog, r, &parts, true)?;
             if !rows.iter().any(|(hidden, _)| *hidden) {
                 if let [(_, r)] = rows.as_slice() {
                     let id = r["id"].as_str()?;
@@ -289,7 +255,7 @@ mod tests {
     use serde_json::json;
 
     fn run(body: &str, routines: Vec<(String, Value)>, transition: Value) -> Changes {
-        let c = Capture {
+        let c = crate::catalog::Capture {
             snapshot: json!({"relationships":[],"objects":[
                 {"id":"O","name":"orders","schema":"public","kind":"table"},
                 {"id":"C","name":"customers","schema":"public","kind":"table"},
@@ -301,7 +267,13 @@ mod tests {
         };
         let owner = json!({"id":"subject","body":body,"transitionRelations":transition});
         let mut ch = Changes::default();
-        analyze(&c, &mut Parser::new(), &owner, &mut ch).unwrap();
+        analyze(
+            &crate::analysis::query::Catalog::new(&c),
+            &owner,
+            &mut ch,
+            &mut HashSet::new(),
+        )
+        .unwrap();
         ch
     }
 

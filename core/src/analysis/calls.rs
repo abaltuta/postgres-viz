@@ -1,7 +1,6 @@
 use super::{Mode, Resolver, Scope, field, list, names};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 struct Parameter<'a> {
@@ -88,26 +87,18 @@ struct Routine<'a> {
     hidden: bool,
     params: Vec<Parameter<'a>>,
 }
+#[derive(Default)]
 pub(in crate::analysis) struct Catalog<'a> {
-    capture: &'a Capture,
-    names: OnceCell<RoutineNames<'a>>,
-    types: OnceCell<CallTypes<'a>>,
+    routines: HashMap<&'a str, Vec<Routine<'a>>>,
+    types: HashMap<&'a str, Vec<NamedType<'a>>>,
+    flags: HashMap<&'a str, TypeFlags>,
     pub(super) shapes: HashMap<&'a str, &'a Value>,
     pub(in crate::analysis) columns: HashMap<&'a str, &'a str>,
     pub(in crate::analysis) relation_types: HashMap<&'a str, &'a str>,
-    casts: OnceCell<CastMap<'a>>,
+    casts: HashMap<(&'a str, &'a str), &'a str>,
     ancestors: HashSet<(&'a str, &'a str)>,
     implicit: HashSet<(&'a str, &'a str)>,
-    has_overloads: bool,
-}
-
-type RoutineNames<'a> = HashMap<&'a str, Vec<Routine<'a>>>;
-type CastMap<'a> = HashMap<(&'a str, &'a str), &'a str>;
-
-#[derive(Default)]
-struct CallTypes<'a> {
-    names: HashMap<&'a str, Vec<NamedType<'a>>>,
-    by_oid: HashMap<&'a str, TypeFlags>,
+    pub(in crate::analysis) has_overloads: bool,
 }
 
 struct NamedType<'a> {
@@ -124,91 +115,89 @@ struct TypeFlags {
 impl<'a> Catalog<'a> {
     pub(in crate::analysis) fn new(c: &'a Capture) -> Self {
         let mut result = Self {
-            capture: c,
-            names: OnceCell::new(),
-            types: OnceCell::new(),
-            shapes: HashMap::new(),
             columns: c.column_types().collect(),
-            relation_types: HashMap::new(),
-            casts: OnceCell::new(),
-            ancestors: HashSet::new(),
-            implicit: HashSet::new(),
-            has_overloads: c.has_inventory("catalog_overload"),
+            ..Self::default()
         };
-        for r in c.inventory("type_shape") {
-            result.shapes.insert(field(r, "oid"), r);
-            if let Some(rel) = r["relation"].as_str() {
-                result.relation_types.insert(rel, field(r, "oid"));
+        for (category, row) in &c.metadata {
+            match category.as_str() {
+                "type_shape" => {
+                    let oid = field(row, "oid");
+                    result.shapes.insert(oid, row);
+                    if let Some(rel) = row["relation"].as_str() {
+                        result.relation_types.insert(rel, oid);
+                    }
+                }
+                "inherited_row_type" => {
+                    result
+                        .ancestors
+                        .insert((field(row, "child"), field(row, "parent")));
+                }
+                "implicit_row_cast" => {
+                    result
+                        .implicit
+                        .insert((field(row, "source"), field(row, "target")));
+                }
+                "explicit_cast" => {
+                    result.casts.insert(
+                        (field(row, "source"), field(row, "target")),
+                        field(row, "method"),
+                    );
+                }
+                "routine" | "catalog_overload" => {
+                    let hidden = category == "catalog_overload";
+                    result.has_overloads |= hidden;
+                    result
+                        .routines
+                        .entry(field(row, "name"))
+                        .or_default()
+                        .push(Routine {
+                            row,
+                            hidden,
+                            params: parameters(row),
+                        });
+                }
+                "call_type" => {
+                    let oid = field(row, "oid");
+                    result.flags.insert(
+                        oid,
+                        TypeFlags {
+                            string_type: row["stringType"] == true,
+                            cast_target: row["castTarget"] == true,
+                        },
+                    );
+                    result
+                        .types
+                        .entry(field(row, "name"))
+                        .or_default()
+                        .push(NamedType {
+                            schema: field(row, "schema"),
+                            oid,
+                            visible: row["visible"] == true,
+                        });
+                }
+                _ => {}
             }
         }
-        result.ancestors.extend(
-            c.inventory("inherited_row_type")
-                .map(|r| (field(r, "child"), field(r, "parent"))),
-        );
-        result.implicit.extend(
-            c.inventory("implicit_row_cast")
-                .map(|r| (field(r, "source"), field(r, "target"))),
-        );
+        // Keep hidden overloads in capture order after the sorted visible routines.
+        for group in result.routines.values_mut() {
+            group.sort_by_key(|r| (r.hidden, if r.hidden { "" } else { field(r.row, "id") }));
+        }
         result
     }
 
-    fn names(&self) -> &RoutineNames<'a> {
-        self.names.get_or_init(|| {
-            let mut names = RoutineNames::new();
-            for (category, hidden) in [("routine", false), ("catalog_overload", true)] {
-                for r in self.capture.inventory(category) {
-                    names.entry(field(r, "name")).or_default().push(Routine {
-                        row: r,
-                        hidden,
-                        params: parameters(r),
-                    });
-                }
-            }
-            for group in names.values_mut() {
-                // Go appends sorted captured routines, then hidden catalog rows in capture order.
-                group.sort_by_key(|r| (r.hidden, if r.hidden { "" } else { field(r.row, "id") }));
-            }
-            names
-        })
-    }
-
-    fn types(&self) -> &CallTypes<'a> {
-        self.types.get_or_init(|| {
-            let mut types = CallTypes::default();
-            for row in self.capture.inventory("call_type") {
-                let oid = field(row, "oid");
-                types.by_oid.insert(
-                    oid,
-                    TypeFlags {
-                        string_type: row["stringType"] == true,
-                        cast_target: row["castTarget"] == true,
-                    },
-                );
-                types
-                    .names
-                    .entry(field(row, "name"))
-                    .or_default()
-                    .push(NamedType {
-                        schema: field(row, "schema"),
-                        oid,
-                        visible: row["visible"] == true,
-                    });
-            }
-            types
-        })
+    pub(in crate::analysis) fn routines_named(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = (bool, &'a Value)> {
+        self.routines
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|r| (r.hidden, r.row))
     }
 
     pub(in crate::analysis) fn has_type(&self, name: &str) -> bool {
-        self.types().names.contains_key(name)
-    }
-
-    fn casts(&self) -> &CastMap<'a> {
-        self.casts.get_or_init(|| {
-            self.capture
-                .inventory("explicit_cast")
-                .map(|r| ((field(r, "source"), field(r, "target")), field(r, "method")))
-                .collect()
-        })
+        self.types.contains_key(name)
     }
 
     pub(super) fn base<'b>(&'b self, mut oid: &'b str) -> &'b str {
@@ -239,7 +228,7 @@ impl<'a, 'c> From<&'a Resolver<'_, 'c>> for Lookup<'a, 'c> {
             capture: a.capture,
             owner: a.owner,
             mode: a.mode,
-            existing: Some((a.snapshot_edges, &a.existing.ids)),
+            existing: Some((a.snapshot_edges, a.existing)),
         }
     }
 }
@@ -313,7 +302,7 @@ fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<
     if function && parts.len() == 3 && a.capture.snapshot["database"] == parts[0] {
         parts = &parts[1..];
     }
-    let group = a.calls.types().names.get(*parts.last()?)?;
+    let group = a.calls.types.get(*parts.last()?)?;
     let by_schema = |s: &str| group.iter().find(|r| r.schema == s).map(|r| r.oid);
     match parts {
         [schema, _] => by_schema(schema),
@@ -377,7 +366,7 @@ fn routine_candidates<'a>(
     parts: &[&str],
     procedure: bool,
 ) -> Vec<&'a Routine<'a>> {
-    let Some(group) = parts.last().and_then(|name| a.calls.names().get(*name)) else {
+    let Some(group) = parts.last().and_then(|name| a.calls.routines.get(*name)) else {
         return Vec::new();
     };
     let accepted = group
@@ -454,7 +443,7 @@ fn type_or_exact<'a>(
     arg_type: Option<&str>,
 ) -> Option<Vec<&'a Routine<'a>>> {
     let target = named_type(a, parts, true)?;
-    if !a.calls.types().by_oid.get(target)?.cast_target {
+    if !a.calls.flags.get(target)?.cast_target {
         return None;
     }
     let Some(oid) = arg_type.or_else(|| raw(a, arg)) else {
@@ -482,14 +471,8 @@ fn type_or_exact<'a>(
     if source == base {
         return Some(vec![]);
     }
-    let string_type = |id: &str| {
-        a.calls
-            .types()
-            .by_oid
-            .get(id)
-            .is_some_and(|t| t.string_type)
-    };
-    match a.calls.casts().get(&(source, base)).copied() {
+    let string_type = |id: &str| a.calls.flags.get(id).is_some_and(|t| t.string_type);
+    match a.calls.casts.get(&(source, base)).copied() {
         Some("b") => return Some(vec![]),
         Some("f") => return None,
         None if !string_type(source) && !string_type(base) => return None,
@@ -507,7 +490,7 @@ fn composite<'a>(a: &Lookup<'a, '_>, parts: &[&str], oid: &str) -> Vec<&'a Routi
     if oid.is_empty() {
         return Vec::new();
     }
-    let Some(group) = parts.last().and_then(|name| a.calls.names().get(*name)) else {
+    let Some(group) = parts.last().and_then(|name| a.calls.routines.get(*name)) else {
         return Vec::new();
     };
     let base = a.calls.base(oid);
@@ -988,7 +971,7 @@ mod tests {
         lookup.owner = &owner;
         assert_eq!(named_type(&lookup, &["t"], false), None);
         assert_eq!(named_type(&lookup, &["alias"], false), Some("501"));
-        let flags = &calls.types().by_oid["501"];
+        let flags = &calls.flags["501"];
         assert!(flags.string_type && !flags.cast_target);
     }
 

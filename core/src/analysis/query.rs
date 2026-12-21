@@ -134,8 +134,6 @@ pub(super) type InsertColumns<'a> = HashMap<(&'a str, &'a str, &'a str), &'a str
 
 pub(super) struct Catalog<'c> {
     pub(super) capture: &'c Capture,
-    #[cfg(test)]
-    pub(super) prior_edges_scanned: std::cell::Cell<usize>,
     calls: OnceCell<calls::Catalog<'c>>,
     indexes: OnceCell<Indexes<'c>>,
     relations: OnceCell<references::Relations<'c>>,
@@ -153,8 +151,6 @@ impl<'c> Catalog<'c> {
     pub(super) fn new(capture: &'c Capture) -> Self {
         Self {
             capture,
-            #[cfg(test)]
-            prior_edges_scanned: Default::default(),
             calls: OnceCell::new(),
             indexes: OnceCell::new(),
             relations: OnceCell::new(),
@@ -165,7 +161,7 @@ impl<'c> Catalog<'c> {
         self.calls.get_or_init(|| calls::Catalog::new(self.capture))
     }
 
-    fn relations(&self) -> &references::Relations<'c> {
+    pub(super) fn relations(&self) -> &references::Relations<'c> {
         self.relations
             .get_or_init(|| references::Relations::new(self.capture))
     }
@@ -245,29 +241,7 @@ impl<'c> Catalog<'c> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct AddedEdges {
-    ids: HashSet<String>,
-    indexed: usize,
-}
-
-impl AddedEdges {
-    fn insert(&mut self, id: String) -> bool {
-        if self.ids.insert(id) {
-            self.indexed += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn discard(&mut self, edges: &[Value]) {
-        for edge in edges {
-            self.ids.remove(field(edge, "id"));
-        }
-        self.indexed -= edges.len();
-    }
-}
+pub(super) type AddedEdges = HashSet<String>;
 
 struct Resolver<'a, 'c> {
     whole_events: Vec<String>,
@@ -321,14 +295,6 @@ impl<'a, 'c> Resolver<'a, 'c> {
         let indexes = catalog.indexes();
         let mut catalog_deps = HashMap::new();
         let mut catalog_relations = HashSet::new();
-        // Other analyzers can append edges between SQL owners.
-        let appended = &changes.edges[existing.indexed..];
-        #[cfg(test)]
-        catalog.prior_edges_scanned.update(|n| n + appended.len());
-        existing
-            .ids
-            .extend(appended.iter().map(|edge| field(edge, "id").to_owned()));
-        existing.indexed = changes.edges.len();
         let kind = if mode == Mode::View {
             "selects"
         } else {
@@ -863,7 +829,11 @@ pub(super) fn routine_tree(
 mod view_tests;
 
 pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) -> Option<()> {
-    let mut existing = AddedEdges::default();
+    let mut existing = changes
+        .edges
+        .iter()
+        .map(|edge| field(edge, "id").to_owned())
+        .collect();
     for def in list(&catalog.capture.snapshot["definitions"]) {
         analyze_view(catalog, p, changes, def, &mut existing)?;
     }

@@ -193,7 +193,6 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
         return Some(Changes::default());
     }
     let mut pl_batch = pl::Batch::default();
-    let mut sql_edges = query::AddedEdges::default();
     routines.sort_by_key(|r| r["id"].as_str());
     let inserts = std::cell::LazyCell::new(|| catalog.insert_columns());
     let mut standard_dependencies = HashSet::new();
@@ -215,17 +214,17 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
             if standard_dependencies.contains(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
-                query::standard(catalog, parser, r, &mut changes, &mut sql_edges)?;
+                query::standard(catalog, parser, r, &mut changes, &mut seen)?;
             }
         } else if simple(r, || inserts.as_ref(), &mut changes, &mut seen).is_some() {
             continue;
         } else if r["language"] == "plpgsql" {
-            pl::analyze(catalog, parser, r, &mut changes, &mut pl_batch, &seen)?;
-        } else if query::routine(catalog, parser, r, &mut changes, &mut sql_edges).is_none() {
+            pl::analyze(catalog, parser, r, &mut changes, &mut pl_batch, &mut seen)?;
+        } else if query::routine(catalog, parser, r, &mut changes, &mut seen).is_none() {
             if !parser.sql_rejected(r["body"].as_str()?)? {
                 return None;
             }
-            fallback::analyze(capture, parser, r, &mut changes)?;
+            fallback::analyze(catalog, r, &mut changes, &mut seen)?;
         }
     }
     Some(changes)
@@ -539,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn sql_routines_index_only_edges_from_intervening_analysis() {
+    fn sql_and_pl_routines_share_edges_without_rescanning() {
         let mut capture = fixture("sql", "SELECT actor FROM s.events");
         let mut intervening = capture.metadata[0].clone();
         intervening.1["id"] = "f3".into();
@@ -557,7 +556,6 @@ mod tests {
             ["reads|f2|c2", "reads|f3|c2", "reads|f4|c2"]
         );
         assert_eq!(changes.proofs.len(), 4);
-        assert_eq!(catalog.prior_edges_scanned.get(), 1);
     }
 
     #[test]
@@ -632,7 +630,7 @@ mod tests {
         let mut parser = Parser::new();
         let mut batch = pl::Batch::default();
         let mut changes = Changes::default();
-        let known = HashSet::from(["reads|f2|c2".to_owned()]);
+        let mut known = HashSet::from(["reads|f2|c2".to_owned()]);
         let mut routine = capture.metadata[0].1.clone();
         pl::analyze(
             &catalog,
@@ -640,27 +638,31 @@ mod tests {
             &routine,
             &mut changes,
             &mut batch,
-            &known,
+            &mut known,
         )
         .unwrap();
         assert!(changes.edges.is_empty());
 
-        let prior = json!({"id":"reads|f3|c2","provenance":"fallback"});
-        changes.edges.push(prior.clone());
         routine["id"] = "f3".into();
+        let sql =
+            json!({"id":"f3","body":"SELECT actor FROM s.events","schema":"s","language":"sql"});
+        query::routine(&catalog, &mut parser, &sql, &mut changes, &mut known).unwrap();
+        assert_eq!(changes.edges.len(), 1);
+        assert_eq!(changes.edges[0]["id"], "reads|f3|c2");
         pl::analyze(
             &catalog,
             &mut parser,
             &routine,
             &mut changes,
             &mut batch,
-            &known,
+            &mut known,
         )
         .unwrap();
-        assert_eq!(changes.edges, [prior]);
-        assert_eq!(changes.proofs.len(), 2);
+        assert_eq!(changes.edges.len(), 1);
+        assert_eq!(changes.proofs.len(), 3);
         assert_eq!(changes.proofs[0]["relationshipId"], "reads|f2|c2");
         assert_eq!(changes.proofs[1]["relationshipId"], "reads|f3|c2");
+        assert_eq!(changes.proofs[2]["relationshipId"], "reads|f3|c2");
     }
 
     #[test]

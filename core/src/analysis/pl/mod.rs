@@ -179,33 +179,15 @@ fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
 pub(super) struct Batch<'c> {
     row_types: OnceCell<declarations::RowTypes<'c>>,
     indexes: Option<Indexes<'c>>,
-    added: HashSet<String>,
-    indexed_edges: usize,
 }
 
 struct Indexes<'c> {
-    objects: HashMap<&'c str, &'c Value>,
-    relations: HashMap<&'c str, Vec<&'c Value>>,
     columns: HashMap<&'c str, Vec<&'c Value>>,
     triggers: HashMap<&'c str, Vec<&'c Value>>,
 }
 
 impl<'c> Indexes<'c> {
     fn new(snapshot: &'c Value) -> Option<Self> {
-        let mut objects = HashMap::new();
-        for object in array(&snapshot["objects"]) {
-            objects.insert(object["id"].as_str()?, object);
-        }
-        let mut relations = HashMap::<_, Vec<_>>::new();
-        for &object in objects.values() {
-            if matches!(
-                text(object, "kind"),
-                "table" | "foreign" | "matview" | "view"
-            ) && let Some(name) = object["name"].as_str()
-            {
-                relations.entry(name).or_default().push(object);
-            }
-        }
         let mut columns = HashMap::<_, Vec<_>>::new();
         for column in array(&snapshot["columns"]) {
             columns
@@ -221,18 +203,18 @@ impl<'c> Indexes<'c> {
                 triggers.entry(target).or_default().push(edge);
             }
         }
-        Some(Self {
-            objects,
-            relations,
-            columns,
-            triggers,
-        })
+        Some(Self { columns, triggers })
     }
 
-    fn trigger_tables(&self, owner: &Value) -> Option<Vec<String>> {
+    fn trigger_tables(
+        &self,
+        catalog: &super::query::Catalog,
+        owner: &Value,
+    ) -> Option<Vec<String>> {
         let mut tables = Vec::new();
         for edge in self.triggers.get(owner.as_str()?).into_iter().flatten() {
-            let parent = self.objects.get(edge["source"].as_str()?)?["parentId"].as_str()?;
+            let parent =
+                catalog.relations().by_id.get(edge["source"].as_str()?)?["parentId"].as_str()?;
             if !tables.iter().any(|table| table == parent) {
                 tables.push(parent.to_owned());
             }
@@ -250,8 +232,7 @@ struct State<'a, 'c> {
     variables: HashMap<String, Vec<String>>,
     indexes: &'a Indexes<'c>,
     trigger_tables: Vec<String>,
-    known: &'a HashSet<String>,
-    added: &'a mut HashSet<String>,
+    seen: &'a mut HashSet<String>,
     whole: BTreeSet<(String, String)>,
     precise: HashSet<(String, String)>,
     uncertain: HashSet<String>,
@@ -277,10 +258,24 @@ fn trigger_tables_preserve_catalog_order_and_validate_only_matching_triggers() {
             {"kind":"executes","source":"missing","target":"g"}
         ]
     });
-    let indexes = Indexes::new(&snapshot).unwrap();
-    assert_eq!(indexes.trigger_tables(&json!("f")).unwrap(), ["x", "y"]);
-    assert_eq!(indexes.trigger_tables(&json!("h")).unwrap().len(), 0);
-    assert!(indexes.trigger_tables(&json!("g")).is_none());
+    let capture = Capture {
+        snapshot,
+        metadata: vec![],
+        version: 160000,
+    };
+    let catalog = super::query::Catalog::new(&capture);
+    let indexes = Indexes::new(&capture.snapshot).unwrap();
+    assert_eq!(
+        indexes.trigger_tables(&catalog, &json!("f")).unwrap(),
+        ["x", "y"]
+    );
+    assert!(
+        indexes
+            .trigger_tables(&catalog, &json!("h"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(indexes.trigger_tables(&catalog, &json!("g")).is_none());
 }
 
 #[test]
@@ -299,7 +294,7 @@ impl State<'_, '_> {
     fn edge(&mut self, kind: &str, target: &str, provenance: &str) -> String {
         let owner = text(self.routine, "id");
         let id = format!("{kind}|{owner}|{target}");
-        if !self.known.contains(&id) && self.added.insert(id.clone()) {
+        if self.seen.insert(id.clone()) {
             self.changes.edges.push(
                 json!({"id":id,"kind":kind,"source":owner,"target":target,"provenance":provenance}),
             );
@@ -634,7 +629,7 @@ impl State<'_, '_> {
         for edge in result.edges {
             let kind = edge["kind"].as_str()?;
             let target = edge["target"].as_str()?;
-            if kind == "reads" && self.indexes.objects.contains_key(target) {
+            if kind == "reads" && self.catalog.relations().by_id.contains_key(target) {
                 self.whole.insert((kind.into(), target.into()));
                 if edge["provenance"] == "fallback" {
                     self.uncertain.insert(target.into());
@@ -843,7 +838,7 @@ pub(super) fn analyze<'c>(
     r: &Value,
     changes: &mut Changes,
     batch: &mut Batch<'c>,
-    known: &HashSet<String>,
+    seen: &mut HashSet<String>,
 ) -> Option<()> {
     let capture = catalog.capture;
     let body = text(r, "body");
@@ -858,7 +853,7 @@ pub(super) fn analyze<'c>(
                 if error != "native parser unavailable"
                     && !error.ends_with("is not a known variable") =>
             {
-                return super::fallback::analyze(capture, parser, r, changes);
+                return super::fallback::analyze(catalog, r, changes, seen);
             }
             _ => return None,
         },
@@ -868,22 +863,14 @@ pub(super) fn analyze<'c>(
         .get_or_init(|| declarations::RowTypes::new(capture));
     let tree = match declarations::parse(capture, row_types, r, parser, &decls)? {
         Ok(tree) => tree,
-        Err(()) => return super::fallback::analyze(capture, parser, r, changes),
+        Err(()) => return super::fallback::analyze(catalog, r, changes, seen),
     };
     let f = &tree.as_array()?.first()?["PLpgSQL_function"];
     let indexes = match &mut batch.indexes {
         Some(indexes) => indexes,
         None => batch.indexes.insert(Indexes::new(&capture.snapshot)?),
     };
-    let tables = indexes.trigger_tables(&r["id"])?;
-    // Include edges appended by intervening SQL or fallback analysis.
-    for edge in &changes.edges[batch.indexed_edges..] {
-        if let Some(id) = edge["id"].as_str()
-            && !known.contains(id)
-        {
-            batch.added.insert(id.to_owned());
-        }
-    }
+    let tables = indexes.trigger_tables(catalog, &r["id"])?;
     let mut s = State {
         capture,
         row_types,
@@ -893,8 +880,7 @@ pub(super) fn analyze<'c>(
         variables: HashMap::new(),
         indexes,
         trigger_tables: tables,
-        known,
-        added: &mut batch.added,
+        seen,
         whole: BTreeSet::new(),
         precise: HashSet::new(),
         uncertain: HashSet::new(),
@@ -975,6 +961,5 @@ pub(super) fn analyze<'c>(
             s.edge(&kind, &rel, "parsed");
         }
     }
-    batch.indexed_edges = s.changes.edges.len();
     Some(())
 }
