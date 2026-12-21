@@ -919,7 +919,6 @@ fn analyze_view(
 #[test]
 fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
     let capture = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: Vec::new(),
         snapshot: json!({
@@ -962,7 +961,6 @@ fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
 #[test]
 fn set_operations_distinguish_column_lineage_from_row_dependencies() {
     let capture = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: Vec::new(),
         snapshot: json!({
@@ -1021,7 +1019,6 @@ fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
         })
         .collect();
     let capture = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: vec![(
             "catalog_overload".into(),
@@ -1069,7 +1066,6 @@ fn quantified_subquery_reads_inner_then_outer_columns() {
     let sql = "SELECT outer_row.n = ANY (SELECT inner_row.n FROM s.t inner_row) FROM s.t outer_row";
     let owner = json!({"id":"f","name":"f","language":"sql","definition":sql,"body":sql});
     let capture = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: Vec::new(),
         snapshot: json!({"objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
@@ -1103,7 +1099,6 @@ fn standard_classifies_catalog_reads_and_preserves_call_proof_order() {
     let r = json!({"id":"f","schema":"s","name":"f","hasSQLBody":true,"language":"sql","definition":def,"argRelations":[""],"argTypes":["20"],"inputCount":1});
     let g = json!({"id":"g","name":"g","schema":"s","kind":"f","inputCount":1,"inputTypes":"20","visible":false});
     let capture = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: vec![("routine".into(), r.clone()), ("routine".into(), g)],
         snapshot: json!({"objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],

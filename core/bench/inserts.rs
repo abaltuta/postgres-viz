@@ -53,7 +53,6 @@ fn fixture(case: &str, width: usize) -> Capture {
     let definition =
         format!("CREATE PROCEDURE s.record(bigint) LANGUAGE {language} AS $$ {body} $$");
     Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: vec![(
             "routine".into(),

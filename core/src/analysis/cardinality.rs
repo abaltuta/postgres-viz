@@ -718,7 +718,6 @@ mod tests {
                 "scalar_range_shadow".into(),
                 json!({"id":"v","schema":"s","name":"series","visible":true,"inputCount":0}),
             )],
-            deferred: Default::default(),
             version: 160000,
         };
         let catalog = Catalog::new(&capture);

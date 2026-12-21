@@ -209,7 +209,6 @@ mod tests {
     #[test]
     fn predicate_adds_only_missing_whole_row_edges_in_column_order() {
         let capture = Capture {
-            deferred: Default::default(),
             version: 160000,
             metadata: vec![],
             snapshot: json!({"objects":[

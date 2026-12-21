@@ -290,7 +290,6 @@ mod tests {
 
     fn run(body: &str, routines: Vec<(String, Value)>, transition: Value) -> Changes {
         let c = Capture {
-            deferred: Default::default(),
             snapshot: json!({"relationships":[],"objects":[
                 {"id":"O","name":"orders","schema":"public","kind":"table"},
                 {"id":"C","name":"customers","schema":"public","kind":"table"},

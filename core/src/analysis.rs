@@ -56,7 +56,6 @@ fn unsupported_analysis_reports_native_error() {
             "definitions": [{"ownerId":"r1","sql":"SELECT ("}]
         }),
         metadata: Vec::new(),
-        deferred: Default::default(),
         version: 160000,
     };
     assert_eq!(

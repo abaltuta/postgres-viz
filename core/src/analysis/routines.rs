@@ -316,7 +316,6 @@ mod tests {
         let definition =
             format!("CREATE FUNCTION s.capture() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$");
         let capture = Capture {
-            deferred: Default::default(),
             version: 160000,
             metadata: vec![(
                 "routine".into(),
@@ -354,7 +353,6 @@ mod tests {
         let definition =
             format!("CREATE PROCEDURE s.log_event(bigint) LANGUAGE {lang} AS $body$ {body} $body$");
         Capture {
-            deferred: Default::default(),
             version: 160000,
             metadata: vec![(
                 "routine".into(),

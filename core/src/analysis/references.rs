@@ -74,7 +74,6 @@ fn relation_index_preserves_resolution_order_and_visibility() {
             ("hidden_relation".into(), json!("shadow")),
             ("catalog_relation".into(), json!("builtin")),
         ],
-        deferred: Default::default(),
         version: 160000,
     };
     let catalog = Catalog::new(&capture);

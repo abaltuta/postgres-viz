@@ -9,7 +9,6 @@ fn analyze(input: &Capture) -> (Vec<Value>, Vec<Value>) {
 #[test]
 fn records_column_reads_and_lineage_for_a_scalar_projection() {
     let input = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: vec![],
         snapshot: json!({"objects":[{"id":"r1","schema":"s","name":"tbl","kind":"table"},{"id":"r2","schema":"s","name":"v","kind":"view"}],
@@ -35,7 +34,6 @@ fn projection_generates_canonical_ids() {
     });
     let input = Capture {
         snapshot,
-        deferred: Default::default(),
         version: 160000,
         metadata: Vec::new(),
     };
@@ -55,7 +53,6 @@ fn projection_generates_canonical_ids() {
 #[test]
 fn joined_columns_and_filter_have_distinct_evidence_and_lineage() {
     let input = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: vec![],
         snapshot: json!({
@@ -87,7 +84,6 @@ fn joined_columns_and_filter_have_distinct_evidence_and_lineage() {
 #[test]
 fn interleaved_columns_preserve_projection_order() {
     let mut input = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: vec![],
         snapshot: json!({
@@ -122,7 +118,6 @@ fn interleaved_columns_preserve_projection_order() {
 #[test]
 fn numbered_tables_have_distinct_lineage_and_evidence() {
     let input = Capture {
-        deferred: Default::default(),
         version: 160000,
         metadata: vec![],
         snapshot: json!({

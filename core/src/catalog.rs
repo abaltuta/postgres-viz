@@ -3,11 +3,8 @@ use crate::wire::Record;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::{ToSql, Type};
 use postgres::{Error, IsolationLevel};
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::borrow::Cow;
-use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 mod connection;
 
@@ -18,71 +15,15 @@ const CONNECT_ERROR: &str =
 pub struct Capture {
     pub snapshot: Value,
     pub metadata: Vec<(String, Value)>,
-    pub deferred: DeferredMetadata,
     pub version: i32,
 }
 
-#[derive(Default)]
-pub struct DeferredMetadata {
-    groups: HashMap<&'static str, DeferredGroup>,
-}
-
-#[derive(Default)]
-struct DeferredGroup {
-    json: String,
-    rows: OnceCell<Vec<Value>>,
-}
-
-impl DeferredGroup {
-    fn decode(&self) -> Vec<Value> {
-        // These bounded records come from jsonb_build_object in the catalog SQL.
-        serde_json::Deserializer::from_str(&self.json)
-            .into_iter()
-            .map(|row| row.expect("valid catalog JSON"))
-            .collect()
-    }
-
-    fn rows(&self) -> &[Value] {
-        self.rows.get_or_init(|| self.decode())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CallType<'a> {
-    #[serde(borrow)]
-    pub name: Cow<'a, str>,
-    #[serde(borrow)]
-    pub schema: Cow<'a, str>,
-    #[serde(borrow)]
-    pub oid: Cow<'a, str>,
-    pub visible: bool,
-    pub string_type: bool,
-    pub cast_target: bool,
-}
-
 impl Capture {
-    pub(crate) fn deferred_call_types(&self) -> impl Iterator<Item = CallType<'_>> {
-        self.deferred
-            .groups
-            .get("call_type")
-            .into_iter()
-            .flat_map(|group| serde_json::Deserializer::from_str(&group.json).into_iter())
-            .map(|row| row.expect("valid catalog JSON"))
-    }
-
     pub fn inventory<'a>(&'a self, category: &'a str) -> impl Iterator<Item = &'a Value> {
         self.metadata
             .iter()
             .filter(move |(kind, _)| kind == category)
             .map(|(_, row)| row)
-            .chain(
-                self.deferred
-                    .groups
-                    .get(category)
-                    .into_iter()
-                    .flat_map(DeferredGroup::rows),
-            )
     }
 
     pub fn column_types(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -100,8 +41,7 @@ impl Capture {
     }
 
     pub fn has_inventory(&self, category: &str) -> bool {
-        self.deferred.groups.contains_key(category)
-            || self.metadata.iter().any(|(kind, _)| kind == category)
+        self.metadata.iter().any(|(kind, _)| kind == category)
     }
 }
 
@@ -252,16 +192,15 @@ struct Rows {
     edges: Vec<Value>,
     definitions: Vec<Value>,
     metadata: Vec<(String, Value)>,
-    deferred: DeferredMetadata,
 }
 
 #[cfg(test)]
-pub(crate) fn call_type_fixture(records: &[&str]) -> DeferredMetadata {
+pub(crate) fn call_type_fixture(records: &[&str]) -> Vec<(String, Value)> {
     let mut rows = Rows::default();
     for record in records {
         rows.add_json("call_type", record).unwrap();
     }
-    rows.deferred
+    rows.metadata
 }
 
 impl Rows {
@@ -320,30 +259,13 @@ fn field<'a>(row: &'a Value, key: &str) -> &'a str {
 
 impl Rows {
     fn add_json(&mut self, category: &str, data: &str) -> Result<(), String> {
-        let cold = match category {
+        match category {
             "column_batch" => return self.add_batch(Record::Column, data),
             "edge_batch" => return self.add_batch(Record::Relationship, data),
-            "catalog_overload" => "catalog_overload",
-            "call_type" => "call_type",
-            "explicit_cast" => "explicit_cast",
-            "type_shape" => "type_shape",
-            "inherited_row_type" => "inherited_row_type",
-            "implicit_row_cast" => "implicit_row_cast",
-            "pinned_set_function" => "pinned_set_function",
-            "scalar_builtin_function" => "scalar_builtin_function",
-            _ => {
-                let value =
-                    serde_json::from_str(data).map_err(|_| "invalid PostgreSQL catalog JSON")?;
-                return self.add(category, value);
-            }
-        };
-        let group = self.deferred.groups.entry(cold).or_default();
-        group.json.push_str(data);
-        group.json.push('\n');
-        Ok(())
-    }
-
-    fn add(&mut self, category: &str, mut value: Value) -> Result<(), String> {
+            _ => {}
+        }
+        let mut value: Value =
+            serde_json::from_str(data).map_err(|_| "invalid PostgreSQL catalog JSON")?;
         match category {
             "edge" => self.edges.push(value),
             "object" => {
@@ -424,7 +346,6 @@ impl Rows {
         Capture {
             snapshot,
             metadata: self.metadata,
-            deferred: self.deferred,
             version,
         }
     }
@@ -489,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_call_types_borrow_plain_strings_and_decode_escapes() {
+    fn call_types_decode_escapes() {
         let mut rows = Rows::default();
         for row in [
             r#"{"oid":"23","name":"int4","schema":"pg_catalog","visible":true,"stringType":false,"castTarget":true}"#,
@@ -498,15 +419,11 @@ mod tests {
             rows.add_json("call_type", row).unwrap();
         }
         let capture = rows.finish("db", "stamp", None, &None, &[], 160000);
-        let types: Vec<_> = capture.deferred_call_types().collect();
+        let types: Vec<_> = capture.inventory("call_type").collect();
         assert_eq!(types.len(), 2);
-        assert!(matches!(types[0].name, std::borrow::Cow::Borrowed("int4")));
-        assert!(matches!(types[0].oid, std::borrow::Cow::Borrowed("23")));
-        assert!(matches!(types[1].name, std::borrow::Cow::Owned(_)));
-        assert_eq!(types[1].name, "quote\"type");
-        assert_eq!(types[1].schema, "test\u{2028}schema");
-        assert!(!types[1].visible && types[1].string_type && !types[1].cast_target);
-        assert!(capture.deferred.groups["call_type"].rows.get().is_none());
+        assert_eq!(types[0]["oid"], "23");
+        assert_eq!(types[1]["name"], "quote\"type");
+        assert_eq!(types[1]["schema"], "test\u{2028}schema");
     }
 
     #[test]

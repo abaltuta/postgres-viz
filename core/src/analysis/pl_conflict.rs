@@ -132,7 +132,6 @@ mod tests {
             let def =
                 format!("CREATE FUNCTION s.f() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$");
             let c = Capture {
-                deferred: Default::default(),
                 version: version * 10000,
                 snapshot: json!({"objects":[
             {"id":"C","schema":"s","name":"customers","kind":"table"},{"id":"O","schema":"s","name":"orders","kind":"table"},

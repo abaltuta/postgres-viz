@@ -1,7 +1,6 @@
 use super::{Mode, Resolver, Scope, field, list, names};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -107,13 +106,13 @@ type CastMap<'a> = HashMap<(&'a str, &'a str), &'a str>;
 
 #[derive(Default)]
 struct CallTypes<'a> {
-    names: HashMap<Cow<'a, str>, Vec<NamedType<'a>>>,
-    by_oid: HashMap<Cow<'a, str>, TypeFlags>,
+    names: HashMap<&'a str, Vec<NamedType<'a>>>,
+    by_oid: HashMap<&'a str, TypeFlags>,
 }
 
 struct NamedType<'a> {
-    schema: Cow<'a, str>,
-    oid: Cow<'a, str>,
+    schema: &'a str,
+    oid: &'a str,
     visible: bool,
 }
 
@@ -176,22 +175,23 @@ impl<'a> Catalog<'a> {
     fn types(&self) -> &CallTypes<'a> {
         self.types.get_or_init(|| {
             let mut types = CallTypes::default();
-            for row in self.capture.deferred_call_types() {
+            for row in self.capture.inventory("call_type") {
+                let oid = field(row, "oid");
                 types.by_oid.insert(
-                    row.oid.clone(),
+                    oid,
                     TypeFlags {
-                        string_type: row.string_type,
-                        cast_target: row.cast_target,
+                        string_type: row["stringType"] == true,
+                        cast_target: row["castTarget"] == true,
                     },
                 );
                 types
                     .names
-                    .entry(row.name)
-                    .or_insert_with(|| Vec::with_capacity(1))
+                    .entry(field(row, "name"))
+                    .or_default()
                     .push(NamedType {
-                        schema: row.schema,
-                        oid: row.oid,
-                        visible: row.visible,
+                        schema: field(row, "schema"),
+                        oid,
+                        visible: row["visible"] == true,
                     });
             }
             types
@@ -314,10 +314,10 @@ fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<
         parts = &parts[1..];
     }
     let group = a.calls.types().names.get(*parts.last()?)?;
-    let by_schema = |s: &str| group.iter().find(|r| r.schema == s).map(|r| r.oid.as_ref());
+    let by_schema = |s: &str| group.iter().find(|r| r.schema == s).map(|r| r.oid);
     match parts {
         [schema, _] => by_schema(schema),
-        [_] if a.mode != Mode::Routine => Some(group.iter().find(|r| r.visible)?.oid.as_ref()),
+        [_] if a.mode != Mode::Routine => Some(group.iter().find(|r| r.visible)?.oid),
         [_] => {
             if let Some(schemas) = super::search_path(a.owner) {
                 for schema in schemas {
@@ -959,8 +959,7 @@ mod tests {
         let capture = Capture {
             version: 160000,
             snapshot: json!({"database": "db"}),
-            metadata: vec![],
-            deferred: crate::catalog::call_type_fixture(&[
+            metadata: crate::catalog::call_type_fixture(&[
                 r#"{"name":"t","schema":"first","oid":"501","castTarget":true,"stringType":false,"visible":false}"#,
                 r#"{"name":"t","schema":"first","oid":"502","castTarget":true,"stringType":false,"visible":false}"#,
                 r#"{"name":"t","schema":"second","oid":"503","castTarget":false,"stringType":false,"visible":true}"#,
@@ -1007,7 +1006,6 @@ mod tests {
         let src = "select s.evaluate(x)";
         let owner = json!({"id":"caller","name":"caller","definition":src});
         let mut c = Capture {
-            deferred: Default::default(),
             version: 160000,
             snapshot: json!({"schemas":{"include":null,"exclude":[]}}),
             metadata: vec![],
@@ -1047,7 +1045,6 @@ mod tests {
         let src = "select pick(7), pick(null)";
         let owner = json!({"id":"caller","name":"caller","body":src,"definition":src,"searchPath":["first","second"]});
         let mut c = Capture {
-            deferred: Default::default(),
             version: 160000,
             snapshot: json!({"schemas":{"include":null,"exclude":[]}}),
             metadata: vec![],
