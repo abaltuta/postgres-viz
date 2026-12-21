@@ -185,7 +185,7 @@ impl<'a> Resolver<'a, '_> {
         if pos < 0 {
             return Some(());
         }
-        let pos = pos as usize;
+        let pos = (pos as usize).checked_add_signed(self.pl.as_ref().map_or(0, |pl| pl.delta))?;
         let snippet = self.source.snippet(pos);
         let snippet = if snippet.is_empty() {
             parts.join(".")
@@ -376,7 +376,7 @@ impl<'a> Resolver<'a, '_> {
                 hits = ranges.len();
             }
         }
-        if self.owner.get("plVariables").is_some()
+        if self.pl.is_some()
             && let Some(choice) =
                 super::pl_conflict::choose(self, &parts, &qualifier(s, qual), hits, &ids)
         {
@@ -416,7 +416,10 @@ impl<'a> Resolver<'a, '_> {
         let ident = parts.join(".");
         let snip = self
             .source
-            .snippet(n["location"].as_u64().unwrap_or(0) as usize)
+            .snippet(
+                (n["location"].as_u64().unwrap_or(0) as usize)
+                    .saturating_add_signed(self.pl.as_ref().map_or(0, |pl| pl.delta)),
+            )
             .to_owned();
         self.diagnostic(
             if hits > 1 { "ambiguous" } else { "missing" },

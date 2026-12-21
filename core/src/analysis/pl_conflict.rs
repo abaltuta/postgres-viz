@@ -1,4 +1,4 @@
-use super::{Range, Resolver, list, merge};
+use super::{Range, Resolver, merge};
 
 pub(super) struct Reference {
     pub ids: Vec<String>,
@@ -22,12 +22,12 @@ pub(super) fn choose(
     hits: usize,
     sql_ids: &[String],
 ) -> Option<Reference> {
-    let vars = a.owner.get("plVariables")?.as_object()?;
-    let policy = a.owner["plConflict"].as_str().unwrap_or("error");
+    let pl = a.pl.as_ref()?;
+    let vars = pl.variables;
+    let policy = pl.conflict;
     let (&name, qual) = parts.split_last()?;
     let mut selected = None;
     if let Some(rows) = key(qual).as_deref().and_then(|k| vars.get(k)) {
-        let rows = list(rows);
         if rows.is_empty() && (ranges.is_empty() || policy == "use_variable") {
             return Some(Reference {
                 ids: vec![],
@@ -40,7 +40,7 @@ pub(super) fn choose(
             let mut ids = Vec::new();
             let mut candidates = Vec::new();
             for row in rows {
-                let id = row.as_str()?;
+                let id = row.as_str();
                 let slots = a.indexes.base.get(id)?;
                 let mut found = false;
                 for slot in slots.iter().filter(|s| s.name == name || name == "*") {
@@ -84,8 +84,8 @@ pub(super) fn choose(
         let current = selected.as_ref().map_or(hits, |r| r.hits);
         if current == 0 || policy == "use_variable" {
             let mut ids = Vec::new();
-            for row in list(rows) {
-                for slot in a.indexes.base.get(row.as_str()?)?.iter() {
+            for row in rows {
+                for slot in a.indexes.base.get(row.as_str())?.iter() {
                     merge(&mut ids, slot.ids.clone());
                 }
             }

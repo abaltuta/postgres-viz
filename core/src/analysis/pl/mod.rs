@@ -321,26 +321,6 @@ impl State<'_, '_> {
         Some(())
     }
 
-    fn column(
-        &mut self,
-        kind: &str,
-        relation: &str,
-        name: &str,
-        source: &Source,
-        location: usize,
-        parts: &[&str],
-    ) -> Option<()> {
-        let id = self
-            .indexes
-            .columns
-            .get(relation)?
-            .iter()
-            .find(|c| c["name"] == name)?["id"]
-            .as_str()?;
-        self.precise.insert((kind.into(), relation.into()));
-        self.proof(kind, id, source, location, parts)
-    }
-
     fn modifies(&mut self, field: Option<&str>) -> Option<()> {
         for rel in self.trigger_tables.clone() {
             for col in self.indexes.columns.get(rel.as_str())? {
@@ -537,35 +517,7 @@ impl State<'_, '_> {
             );
             return Some(());
         };
-        let query = &tree["stmts"][0]["stmt"]["SelectStmt"];
-        fn needs_scoped_query(v: &Value) -> bool {
-            match v {
-                Value::Object(map) => {
-                    map.contains_key("withClause")
-                        || map.contains_key("returningList")
-                        || map.values().any(needs_scoped_query)
-                }
-                Value::Array(list) => list.iter().any(needs_scoped_query),
-                _ => false,
-            }
-        }
-        let complex = needs_scoped_query(&tree)
-            || array(&query["fromClause"])
-                .iter()
-                .any(|f| f.get("JoinExpr").is_some() || f.get("RangeSubselect").is_some());
-        if complex {
-            if source.delta != 0 || dynamic {
-                return None;
-            }
-            // Assignment rewriting can change the text even with a zero offset.
-            let tree = if input == source.evidence.sql {
-                tree
-            } else {
-                parser.sql(source.evidence.sql)?
-            };
-            return self.scoped_query(parser, &source, &tree);
-        }
-        self.statements(&tree, &source)?;
+        self.scoped_query(parser, &source, &tree)?;
         if dynamic {
             let arg = &tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"][0]["ResTarget"]["val"];
             if let Some(command) = arg["A_Const"]["sval"]["sval"].as_str() {
@@ -582,7 +534,7 @@ impl State<'_, '_> {
                 }
                 let old = std::mem::take(&mut self.variables);
                 let tables = std::mem::take(&mut self.trigger_tables);
-                let outcome = self.statements(&commands, &src);
+                let outcome = self.scoped_query(parser, &src, &commands);
                 self.variables = old;
                 self.trigger_tables = tables;
                 outcome?;
@@ -594,35 +546,24 @@ impl State<'_, '_> {
     }
 
     fn scoped_query(&mut self, parser: &mut Parser, src: &Source, tree: &Value) -> Option<()> {
-        let mut r = self.routine.clone();
-        r["body"] = src.evidence.sql.into();
-        r["plVariables"] = json!(self.variables);
-        r["plConflict"] = json!(self.conflict);
-        // The SQL resolver binds the declared parameters. Append the current
-        // PL locals after positional parameters, retaining their row types.
-        let mut names = array(&r["argNames"]).to_vec();
-        let mut relations = array(&r["argRelations"]).to_vec();
-        names.resize(relations.len(), Value::Null);
-        for (name, rows) in &self.variables {
-            if name.starts_with('$') || names.iter().any(|v| v == name) {
-                continue;
-            }
-            if rows.len() > 1 {
-                continue;
-            }
-            names.push(name.clone().into());
-            relations.push(rows.first().cloned().unwrap_or_default().into());
-        }
-        r["argNames"] = names.into();
-        r["argRelations"] = relations.into();
-        let mut result = Changes::default();
-        super::query::routine_tree(
+        let tokens = match super::tokens(src.evidence.sql) {
+            Some(tokens) => tokens
+                .into_iter()
+                .map(|t| [t.range.start, t.range.end])
+                .collect(),
+            None => parser.scan(src.evidence.sql)?,
+        };
+        let result = super::query::pl_fragment(
             self.catalog,
-            parser,
-            &r,
+            self.routine,
             tree,
-            &mut result,
-            &mut Default::default(),
+            tokens,
+            super::query::PlScope {
+                variables: &self.variables,
+                conflict: &self.conflict,
+                delta: src.delta,
+            },
+            &src.evidence,
         )?;
         for edge in result.edges {
             let kind = edge["kind"].as_str()?;
@@ -689,7 +630,7 @@ impl State<'_, '_> {
                             -(start as isize),
                             Some(position),
                         );
-                        self.procedure(f, &src)?;
+                        self.procedure(parser, f, &src)?;
                     }
                     "PLpgSQL_stmt_block" => {
                         self.block(parser, n)?;

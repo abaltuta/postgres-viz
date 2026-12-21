@@ -210,10 +210,6 @@ impl<'a> Catalog<'a> {
             .map(|r| (r.hidden, r.row))
     }
 
-    pub(in crate::analysis) fn has_type(&self, name: &str) -> bool {
-        self.types.contains_key(name)
-    }
-
     pub(super) fn base<'b>(&'b self, mut oid: &'b str) -> &'b str {
         while let Some(next) = self
             .shapes
@@ -653,6 +649,23 @@ pub(super) fn parameter_relation<'a>(a: &'a Resolver, i: usize) -> Option<&'a st
 
 fn parameter_type<'a>(a: &'a Resolver, arg: &Value) -> Option<&'a str> {
     let parts = names(&arg["ColumnRef"]["fields"]);
+    if let Some(pl) = &a.pl
+        && let Some(name) = parts.first()
+        && let Some([relation]) = pl.variables.get(*name).map(Vec::as_slice)
+    {
+        return match parts.as_slice() {
+            [_] => a.calls.relation_types.get(relation.as_str()).copied(),
+            [_, field] => a
+                .indexes
+                .base
+                .get(relation.as_str())?
+                .iter()
+                .find(|slot| slot.name == *field)
+                .map(|slot| slot.shape.oid.as_str())
+                .filter(|oid| !oid.is_empty()),
+            _ => None,
+        };
+    }
     let name = if let Some(n) = arg["ParamRef"]["number"].as_u64() {
         format!("${n}")
     } else {
@@ -776,13 +789,11 @@ type BoundRoutine = (String, Vec<(usize, String)>);
 type CallResult = (Vec<Value>, Option<BoundRoutine>);
 
 impl Catalog<'_> {
-    pub(in crate::analysis) fn parsed_call(
+    pub(in crate::analysis) fn procedure(
         &self,
         capture: &Capture,
         owner: &Value,
         f: &Value,
-        procedure: bool,
-        arg_type: Option<&str>,
     ) -> Option<CallResult> {
         let lookup = Lookup {
             calls: self,
@@ -791,7 +802,7 @@ impl Catalog<'_> {
             mode: Mode::Routine,
             existing: None,
         };
-        let rows = typed_candidates(&lookup, f, arg_type.filter(|s| !s.is_empty()), procedure);
+        let rows = typed_candidates(&lookup, f, None, true);
         let ids = exported_ids(&rows);
         match ids.as_slice() {
             [] => Some((vec![], None)),

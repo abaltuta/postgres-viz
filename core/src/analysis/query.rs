@@ -243,7 +243,14 @@ impl<'c> Catalog<'c> {
 
 pub(super) type AddedEdges = HashSet<String>;
 
+pub(super) struct PlScope<'a> {
+    pub variables: &'a HashMap<String, Vec<String>>,
+    pub conflict: &'a str,
+    pub delta: isize,
+}
+
 struct Resolver<'a, 'c> {
+    pl: Option<PlScope<'a>>,
     whole_events: Vec<String>,
     scalar_shapes: HashMap<i64, composite::Shape>,
     calls: &'a calls::Catalog<'c>,
@@ -311,6 +318,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             catalog_relations.insert(*indexes.parents.get(id).unwrap_or(&id));
         }
         Self {
+            pl: None,
             whole_events: Vec::new(),
             scalar_shapes: HashMap::new(),
             predicate_rows: None,
@@ -799,17 +807,6 @@ pub(super) fn routine(
     existing: &mut AddedEdges,
 ) -> Option<()> {
     let tree = p.sql(field(r, "body"))?;
-    routine_tree(catalog, p, r, &tree, changes, existing)
-}
-
-pub(super) fn routine_tree(
-    catalog: &Catalog,
-    p: &mut Parser,
-    r: &Value,
-    tree: &Value,
-    changes: &mut Changes,
-    existing: &mut AddedEdges,
-) -> Option<()> {
     let src = field(r, "body");
     let mut a = Resolver::new(catalog, r, Mode::Routine, src, p, changes, existing)?;
     for stmt in list(&tree["stmts"]) {
@@ -818,6 +815,38 @@ pub(super) fn routine_tree(
     a.finish();
     Some(())
 }
+pub(super) fn pl_fragment(
+    catalog: &Catalog,
+    owner: &Value,
+    tree: &Value,
+    tokens: Vec<[usize; 2]>,
+    scope: PlScope,
+    source: &EvidenceSource,
+) -> Option<Changes> {
+    let mut changes = Changes::default();
+    let mut existing = AddedEdges::default();
+    let mut a = Resolver::with_tokens(
+        catalog,
+        owner,
+        Mode::Routine,
+        source.sql,
+        tokens,
+        &mut changes,
+        &mut existing,
+    );
+    a.pl = Some(scope);
+    a.source.definition_start = source.definition_start;
+    if tree.is_array() {
+        a.expr(tree, &Scope::default())?;
+    } else {
+        for stmt in list(&tree["stmts"]) {
+            a.statement(&stmt["stmt"])?;
+        }
+    }
+    a.finish();
+    Some(changes)
+}
+
 #[cfg(test)]
 #[path = "view_tests.rs"]
 mod view_tests;
