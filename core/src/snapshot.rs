@@ -4,7 +4,7 @@ use crate::wire::{
     self, Record,
     value::{JsonValue, Kind},
 };
-use borrowed::{Node, SnapshotContent};
+use borrowed::Node;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -398,19 +398,19 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
     Ok(())
 }
 
-fn read_validated(bytes: &[u8], content: SnapshotContent) -> Result<Node<'_>, String> {
-    let snapshot = borrowed::decode(bytes, content)
-        .map_err(|error| format!("invalid snapshot JSON: {error}"))?;
+fn read_validated(bytes: &[u8]) -> Result<Node<'_>, String> {
+    let snapshot =
+        borrowed::decode(bytes).map_err(|error| format!("invalid snapshot JSON: {error}"))?;
     validate_snapshot(&snapshot)?;
     Ok(snapshot)
 }
 
 pub fn validate_for_open(bytes: &[u8]) -> Result<(), String> {
-    read_validated(bytes, SnapshotContent::Full).map(|_| ())
+    read_validated(bytes).map(|_| ())
 }
 
 pub fn read(bytes: &[u8]) -> Result<Value, String> {
-    Ok(read_validated(bytes, SnapshotContent::Full)?.to_value())
+    Ok(read_validated(bytes)?.to_value())
 }
 
 pub struct Query<'a>(Node<'a>, &'a std::path::Path, &'a [u8]);
@@ -465,11 +465,7 @@ impl Query<'_> {
 }
 
 pub fn read_query<'a>(bytes: &'a [u8], worker: &'a std::path::Path) -> Result<Query<'a>, String> {
-    Ok(Query(
-        read_validated(bytes, SnapshotContent::Full)?,
-        worker,
-        bytes,
-    ))
+    Ok(Query(read_validated(bytes)?, worker, bytes))
 }
 
 pub struct Structure<'a>(Node<'a>);
@@ -481,7 +477,7 @@ impl Structure<'_> {
 }
 
 pub fn read_structure(bytes: &[u8]) -> Result<Structure<'_>, String> {
-    let mut snapshot = read_validated(bytes, SnapshotContent::Structure)?;
+    let mut snapshot = read_validated(bytes)?;
     snapshot.redact();
     Ok(Structure(snapshot))
 }

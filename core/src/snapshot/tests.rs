@@ -298,7 +298,7 @@ fn find_uses_unicode_15_case_folding() {
 fn mismatched_compact_record_keeps_named_fields_and_validation_order() {
     let value = json!({"id":"c1_1","objectId":"r1","name":"n","type":"int","position":1});
     let bytes = serde_json::to_vec(&json!({"columns":[value]})).unwrap();
-    let snapshot = borrowed::decode(&bytes, SnapshotContent::Full).unwrap();
+    let snapshot = borrowed::decode(&bytes).unwrap();
     let compact = &snapshot["columns"].as_array().unwrap()[0];
     assert_eq!(
         check_row(compact, Record::Object),
@@ -892,15 +892,17 @@ fn structure_reader_discards_redacted_strings_after_checking_them() {
     let input = base
         .replace(r#""id": "t""#, r#""detail":"a\n\u00e9","id":"t""#)
         .replace(original, r#""snippet":"a\"b\n\ud83d\udca1""#);
-    let snapshot = borrowed::decode(input.as_bytes(), SnapshotContent::Structure).unwrap();
-    let object = &rows(&snapshot, "objects")[0];
-    let evidence = &rows(&snapshot, "evidence")[0];
-    assert!(object.get("detail").is_none());
-    assert_eq!(evidence["snippet"].as_str(), Some(""));
-    assert!(read_structure(input.as_bytes()).is_ok());
+    let mut exported = Vec::new();
+    read_structure(input.as_bytes())
+        .unwrap()
+        .write(&mut exported)
+        .unwrap();
+    let snapshot = read(&exported).unwrap();
+    assert!(snapshot["objects"][0].get("detail").is_none());
+    assert_eq!(snapshot["evidence"], json!([]));
 
     let input = base.replace(original, r#""snippet":42,"snippet":"valid""#);
-    assert!(borrowed::decode(input.as_bytes(), SnapshotContent::Structure).is_err());
+    assert!(read(input.as_bytes()).is_err());
     assert!(read_structure(input.as_bytes()).is_err());
 }
 

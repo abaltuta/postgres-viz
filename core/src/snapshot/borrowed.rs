@@ -43,6 +43,11 @@ impl<'a> Node<'a> {
 
     pub(super) fn redact(&mut self) {
         *self.slot("databaseIdentity") = None;
+        if let Some(Self::Array(objects)) = self.slot("objects") {
+            for object in objects {
+                *object.slot("detail") = None;
+            }
+        }
         for field in ["definitions", "evidence"] {
             *self.slot(field) = Some(Self::Array(Vec::new()));
         }
@@ -87,20 +92,14 @@ impl<'a> Index<&str> for Node<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SnapshotContent {
-    Full,
-    Structure,
-}
-
-pub(super) fn decode(bytes: &[u8], content: SnapshotContent) -> serde_json::Result<Node<'_>> {
+pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Node<'_>> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let snapshot = Seed(Some(Record::Snapshot), content).deserialize(&mut deserializer)?;
+    let snapshot = Seed(Some(Record::Snapshot)).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(snapshot)
 }
 
-struct Seed(Option<Record>, SnapshotContent);
+struct Seed(Option<Record>);
 
 impl<'de> DeserializeSeed<'de> for Seed {
     type Value = Node<'de>;
@@ -117,19 +116,36 @@ impl<'de> Visitor<'de> for Seed {
         out.write_str("a snapshot value")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let record = self
             .0
             .ok_or_else(|| de::Error::custom("unexpected object"))?;
         let mut values = Vec::new();
         values.resize_with(record.fields().len(), || None);
-        read_fields(record, self.1, map, &mut values)?;
+        while let Some(field) = map.next_key_seed(Field(record))? {
+            let Some(i) = field else {
+                // Extensions still use Serde's UTF-8, numeric, and depth checks.
+                map.next_value::<Value>()?;
+                continue;
+            };
+            let key = record.fields()[i];
+            let value = map.next_value_seed(Seed(record.child(key)))?;
+            // A duplicate key must not hide an invalid redacted field.
+            if matches!(
+                (record, key),
+                (Record::Object, "detail") | (Record::Evidence, "snippet")
+            ) && value.as_str().is_none()
+            {
+                return Err(de::Error::custom("expected a string"));
+            }
+            values[i] = Some(value);
+        }
         Ok(Node::Object(record, values))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(Seed(self.0, self.1))? {
+        while let Some(item) = seq.next_element_seed(Seed(self.0))? {
             items.push(item);
         }
         Ok(Node::Array(items))
@@ -158,58 +174,6 @@ impl<'de> Visitor<'de> for Seed {
     fn visit_f64<E: de::Error>(self, number: f64) -> Result<Self::Value, E> {
         Ok(Node::Number(Number::from_f64(number).unwrap()))
     }
-}
-
-struct DiscardString;
-
-impl<'de> DeserializeSeed<'de> for DiscardString {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl Visitor<'_> for DiscardString {
-    type Value = ();
-
-    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("a string")
-    }
-
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
-    }
-}
-
-fn read_fields<'de, A: MapAccess<'de>>(
-    record: Record,
-    content: SnapshotContent,
-    mut map: A,
-    values: &mut [Option<Node<'de>>],
-) -> Result<(), A::Error> {
-    let fields = record.fields();
-    while let Some(field) = map.next_key_seed(Field(record))? {
-        if let Some(i) = field {
-            let key = fields[i];
-            values[i] = match (content, record, key) {
-                (SnapshotContent::Structure, Record::Object, "detail") => {
-                    map.next_value_seed(DiscardString)?;
-                    None
-                }
-                (SnapshotContent::Structure, Record::Evidence, "snippet") => {
-                    map.next_value_seed(DiscardString)?;
-                    // Validation still requires the field before redaction drops the evidence.
-                    Some(Node::String(Cow::Borrowed("")))
-                }
-                _ => Some(map.next_value_seed(Seed(record.child(key), content))?),
-            };
-        } else {
-            // Extensions still use Serde's regular UTF-8, numeric, and depth checks.
-            map.next_value::<Value>()?;
-        }
-    }
-    Ok(())
 }
 
 struct Field(Record);

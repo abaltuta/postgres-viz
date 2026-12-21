@@ -1,4 +1,4 @@
-use super::{JsonValue, Node, SnapshotContent, field, number, read_validated, rows};
+use super::{JsonValue, Node, field, number, read_validated, rows};
 use crate::wire::json_string;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -311,10 +311,8 @@ pub fn diff(
     json_output: bool,
 ) -> Result<(String, bool), String> {
     let definitions = definitions || require_definitions;
-    let before =
-        read_validated(before, SnapshotContent::Full).map_err(|_| "invalid before snapshot")?;
-    let after =
-        read_validated(after, SnapshotContent::Full).map_err(|_| "invalid after snapshot")?;
+    let before = read_validated(before).map_err(|_| "invalid before snapshot")?;
+    let after = read_validated(after).map_err(|_| "invalid after snapshot")?;
     if ["include", "exclude"]
         .iter()
         .any(|key| schema_filter(&before, key) != schema_filter(&after, key))
