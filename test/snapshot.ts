@@ -136,6 +136,14 @@ assert.deepEqual(
 );
 assert.deepEqual(index.neighborhood("b", "incoming", 2), []);
 assert.deepEqual(
+  index.neighborhood("a", "incoming", 2, (edge) => edge.id !== "reads"),
+  [],
+);
+assert.deepEqual(
+  index.neighborhood("a", "incoming", 2, (edge) => edge.id !== "calls"),
+  index.neighborhood("a", "incoming", 1),
+);
+assert.deepEqual(
   policyIndex.objectPairs.map(({ source, target, relationships }) => [
     source,
     target,

@@ -125,15 +125,27 @@ export class SnapshotIndex {
     return [...references];
   }
 
-  neighborhood(id: string, direction: "incoming" | "outgoing", depth: 1 | 2): Relationship[][] {
+  neighborhood(
+    id: string,
+    direction: "incoming" | "outgoing",
+    depth: 1 | 2,
+    include?: (edge: Relationship) => boolean,
+  ): Relationship[][] {
     const index = direction === "incoming" ? this.incoming : this.outgoing;
     const next = direction === "incoming" ? "source" : "target";
     const paths: Relationship[][] = [];
     for (const first of index.get(id) ?? []) {
+      if (include && !include(first)) {
+        continue;
+      }
       paths.push([first]);
       if (depth === 2 && first[next] !== id) {
         for (const second of index.get(first[next]) ?? []) {
-          if (second[next] !== id && second[next] !== first[next]) {
+          if (
+            second[next] !== id &&
+            second[next] !== first[next] &&
+            (!include || include(second))
+          ) {
             paths.push([first, second]);
           }
         }

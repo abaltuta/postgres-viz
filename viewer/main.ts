@@ -1793,11 +1793,15 @@ function explorer(main: HTMLElement) {
   function referencePaths(id: string, direction: Direction, limit: 1 | 2) {
     const crossesObjects = (r: Relationship) =>
       endpointObject(r.source).id !== endpointObject(r.target).id;
-    return index
-      .neighborhood(id, direction, limit)
-      .filter((p) =>
-        visual ? p.every((r) => crossesObjects(r) && endpointsVisible(r)) : p.some(crossesObjects),
+    if (visual) {
+      return index.neighborhood(
+        id,
+        direction,
+        limit,
+        (r) => crossesObjects(r) && endpointsVisible(r),
       );
+    }
+    return index.neighborhood(id, direction, limit).filter((p) => p.some(crossesObjects));
   }
 
   const selectedDirection = visual ? visualDirection : direction;
