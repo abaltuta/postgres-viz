@@ -1,10 +1,11 @@
 use super::{Changes, evidence::EvidenceSource, parser::Parser, query};
 use crate::catalog::Capture;
+use query::InsertColumns;
 use serde_json::{Value, json};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 #[cfg(test)]
 #[path = "../../bench/inserts.rs"]
@@ -114,62 +115,30 @@ fn scalar_type(oid: &Value) -> bool {
     )
 }
 
-struct Catalog<'a> {
-    relations: HashMap<(&'a str, &'a str), &'a str>,
-    columns: HashMap<(&'a str, &'a str), &'a str>,
-}
-
-impl<'a> Catalog<'a> {
-    fn new(snapshot: &'a Value) -> Option<Self> {
-        let mut relations = HashMap::new();
-        for o in snapshot["objects"].as_array()? {
-            if matches!(
-                o["kind"].as_str(),
-                Some("table" | "foreign" | "view" | "matview")
-            ) {
-                relations.insert(
-                    (o["schema"].as_str()?, o["name"].as_str()?),
-                    o["id"].as_str()?,
-                );
-            }
-        }
-        let columns = snapshot["columns"]
-            .as_array()?
-            .iter()
-            .map(|c| {
-                Some((
-                    (c["objectId"].as_str()?, c["name"].as_str()?),
-                    c["id"].as_str()?,
-                ))
-            })
-            .collect::<Option<_>>()?;
-        Some(Self { relations, columns })
-    }
-}
-
 struct InsertTarget<'a> {
     id: &'a str,
     range: Range<usize>,
 }
 
 // Accept exactly one VALUES row of scalar constants and positional slots.
-fn insert<'a>(stmt: &[Lexeme], catalog: &Catalog<'a>, slots: u64) -> Option<Vec<InsertTarget<'a>>> {
+fn insert<'a>(
+    stmt: &[Lexeme],
+    columns: &InsertColumns<'a>,
+    slots: u64,
+) -> Option<Vec<InsertTarget<'a>>> {
     let [into, schema, dot, table, open, rest @ ..] = stmt else {
         return None;
     };
     if !keyword(into, "into") || dot.token != Token::Period || open.token != Token::LParen {
         return None;
     }
-    let relation = *catalog
-        .relations
-        .get(&(identifier(schema)?.as_str(), identifier(table)?.as_str()))?;
+    let schema = identifier(schema)?;
+    let table = identifier(table)?;
     let mut toks = rest.iter();
     let mut targets = Vec::new();
     loop {
         let token = toks.next()?;
-        let id = *catalog
-            .columns
-            .get(&(relation, identifier(token)?.as_str()))?;
+        let id = *columns.get(&(schema.as_str(), table.as_str(), identifier(token)?.as_str()))?;
         targets.push(InsertTarget {
             id,
             range: token.range.clone(),
@@ -226,7 +195,7 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
     let mut pl_batch = pl::Batch::default();
     let mut sql_edges = query::AddedEdges::default();
     routines.sort_by_key(|r| r["id"].as_str());
-    let inserts = std::cell::LazyCell::new(|| Catalog::new(&capture.snapshot));
+    let inserts = std::cell::LazyCell::new(|| catalog.insert_columns());
     let mut standard_dependencies = HashSet::new();
     let mut seen = HashSet::new();
     for edge in capture.snapshot["relationships"].as_array()? {
@@ -264,7 +233,7 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
 
 fn simple<'a>(
     r: &Value,
-    catalog: impl FnOnce() -> Option<&'a Catalog<'a>>,
+    catalog: impl FnOnce() -> Option<&'a InsertColumns<'a>>,
     changes: &mut Changes,
     seen: &mut HashSet<String>,
 ) -> Option<()> {
@@ -477,7 +446,7 @@ mod tests {
             "SELECT $2",
         ] {
             let cap = fixture("sql", body);
-            let catalog = Catalog::new(&cap.snapshot).unwrap();
+            let catalog = query::Catalog::new(&cap).insert_columns().unwrap();
             assert!(
                 simple(
                     &cap.metadata[0].1,

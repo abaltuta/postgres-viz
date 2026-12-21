@@ -56,6 +56,14 @@ fn rows<'a, V: JsonValue>(s: &'a V, collection: &str) -> &'a [V] {
     s[collection].as_array().unwrap_or_default()
 }
 
+fn group_rows<'a>(rows: &'a [Node<'a>], key: &str) -> HashMap<&'a str, Vec<&'a Node<'a>>> {
+    let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+    for row in rows {
+        groups.entry(field(row, key)).or_default().push(row);
+    }
+    groups
+}
+
 fn field<'a>(row: &'a impl JsonValue, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default()
 }

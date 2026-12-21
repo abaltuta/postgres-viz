@@ -511,19 +511,13 @@ function showResults() {
     }
   }
   if (term) {
-    const matches = searchCatalog(term);
+    const matches = searchCatalog(term, 80 - results.childElementCount);
     for (const o of matches.visible) {
       if (foldCase(label(o.id)).includes(term)) {
         add(label(o.id), () => openEndpoint(o.id, tabs[7]));
       }
       for (const c of matches.matches.get(o.id) ?? []) {
-        if (results.childElementCount >= 80) {
-          break;
-        }
         add(label(c.id), () => openEndpoint(c.id, tabs[7]));
-      }
-      if (results.childElementCount >= 80) {
-        break;
       }
     }
   }
@@ -1534,7 +1528,7 @@ function evidence(
   }
 }
 
-function searchCatalog(term: string) {
+function searchCatalog(term: string, remaining = Infinity) {
   const visible: SnapshotObject[] = [];
   const matches = new Map<string, Snapshot["columns"]>();
   const dot = term.indexOf(".");
@@ -1575,7 +1569,14 @@ function searchCatalog(term: string) {
     }
 
     visible.push(object);
-    matches.set(object.id, hits);
+    if (whole) {
+      remaining--;
+    }
+    matches.set(object.id, hits.length > remaining ? hits.slice(0, remaining) : hits);
+    remaining -= hits.length;
+    if (remaining <= 0) {
+      break;
+    }
   }
 
   return { term, visible, matches };

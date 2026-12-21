@@ -15,8 +15,6 @@ pub(crate) enum Record {
     Evidence,
     Diagnostics,
     Diagnostic,
-    Hop,
-    ReferenceEvidence,
 }
 
 impl Record {
@@ -60,29 +58,6 @@ impl Record {
             ],
             Self::Diagnostics => &["warnings", "unresolved"],
             Self::Diagnostic => &["ownerId", "identifier", "reason", "snippet", "candidateIds"],
-            Self::Hop => &[
-                "id",
-                "source",
-                "target",
-                "kind",
-                "provenance",
-                "constraintId",
-                "position",
-                "sourceName",
-                "targetName",
-                "evidence",
-                "definition",
-            ],
-            Self::ReferenceEvidence => &[
-                "id",
-                "relationshipId",
-                "ownerId",
-                "provenance",
-                "snippet",
-                "start",
-                "end",
-                "definition",
-            ],
         }
     }
 
@@ -95,7 +70,6 @@ impl Record {
             "definitions" => Self::Definition,
             "diagnostics" => Self::Diagnostics,
             "unresolved" => Self::Diagnostic,
-            "evidence" if self == Self::Hop => Self::ReferenceEvidence,
             "evidence" => Self::Evidence,
             _ => return None,
         })
@@ -128,7 +102,7 @@ impl Record {
 
     fn omit(self, key: &str, v: &impl JsonValue) -> bool {
         match key {
-            "databaseIdentity" | "parentId" | "detail" | "constraintId" | "definition" => {
+            "databaseIdentity" | "parentId" | "detail" | "constraintId" => {
                 v.as_str().is_none_or(str::is_empty)
             }
             "candidateIds" => v.as_array().is_none_or(<[_]>::is_empty),
@@ -137,66 +111,47 @@ impl Record {
             _ => false,
         }
     }
-
-    fn write<W: Write>(self, w: &mut W, row: &impl JsonValue) -> io::Result<()> {
-        w.write_all(b"{")?;
-        let mut first = true;
-        for (key, v) in self.output_fields(row) {
-            w.write_all(if first { b"\"" } else { b",\"" })?;
-            first = false;
-            w.write_all(key.as_bytes())?;
-            w.write_all(b"\":")?;
-            value(w, v, self.child(key))?;
-        }
-        w.write_all(b"}")
-    }
-
-    pub(crate) fn json(self, row: &impl JsonValue) -> String {
-        let mut out = Vec::new();
-        self.write(&mut out, row).expect("in-memory JSON writer");
-        String::from_utf8(out).expect("JSON is UTF-8")
-    }
 }
 
 pub(crate) fn json_string(s: &str) -> String {
     serde_json::to_string(s).expect("strings serialize to JSON")
 }
 
-fn value<W: Write>(w: &mut W, v: &impl JsonValue, record: Option<Record>) -> io::Result<()> {
-    match v.kind() {
-        Kind::Array(items) => {
-            w.write_all(b"[")?;
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    w.write_all(b",")?;
-                }
-                value(w, item, record)?;
+// Preserve snapshot field order and omission rules for both captured and borrowed data.
+pub(crate) struct Ordered<'a, V>(pub &'a V, pub Option<Record>);
+
+impl<V: JsonValue> serde::Serialize for Ordered<'_, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self(row, record) = *self;
+        match row.kind() {
+            Kind::Array(items) => {
+                serializer.collect_seq(items.iter().map(|item| Ordered(item, record)))
             }
-            w.write_all(b"]")
+            Kind::Object => {
+                let record = record.expect("validated snapshot record");
+                serializer.collect_map(
+                    record
+                        .output_fields(row)
+                        .map(|(key, value)| (key, Ordered(value, record.child(key)))),
+                )
+            }
+            Kind::Null => serializer.serialize_unit(),
+            Kind::String(s) => serializer.serialize_str(s),
+            Kind::Number(n) => {
+                serializer.serialize_i64(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap() as i64))
+            }
+            Kind::Bool(v) => serializer.serialize_bool(v),
         }
-        Kind::Object => record.expect("validated snapshot record").write(w, v),
-        Kind::Null => w.write_all(b"null"),
-        Kind::String(s) => serde_json::to_writer(w, s).map_err(io::Error::from),
-        Kind::Number(n) => write!(
-            w,
-            "{}",
-            n.as_i64().unwrap_or_else(|| n.as_f64().unwrap() as i64)
-        ),
-        Kind::Bool(v) => w.write_all(if v { b"true" } else { b"false" }),
     }
 }
 
 /// Write a validated v1 snapshot in the CLI file format.
 pub fn write_snapshot<W: Write>(mut writer: W, data: &impl JsonValue) -> io::Result<()> {
-    Record::Snapshot.write(&mut writer, data)?;
+    serde_json::to_writer(&mut writer, &Ordered(data, Some(Record::Snapshot)))?;
     writer.write_all(b"\n")
 }
 
 /// Encode a validated snapshot for a live viewer response.
 pub fn marshal_snapshot(data: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    Record::Snapshot
-        .write(&mut out, data)
-        .expect("in-memory JSON writer");
-    out
+    serde_json::to_vec(&Ordered(data, Some(Record::Snapshot))).expect("validated snapshot")
 }

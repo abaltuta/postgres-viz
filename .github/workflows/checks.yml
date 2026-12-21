@@ -44,8 +44,6 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
       - run: sudo apt-get update && sudo apt-get install -y libclang-dev libssl-dev
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/cache@v6.1.0
@@ -60,5 +58,5 @@ jobs:
           key: pr-linux-system-tls-ubuntu-22.04-${{ runner.arch }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-opt-${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'cli/Cargo.toml', 'core/Cargo.toml') }}
           restore-keys: |
             pr-linux-system-tls-ubuntu-22.04-${{ runner.arch }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-opt-${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-
-      - run: pnpm build
-      - run: node test/cli.mjs
+      - run: bash scripts/check.sh
+      - run: CHROME_BIN=google-chrome pnpm test:ui

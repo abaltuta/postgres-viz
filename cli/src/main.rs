@@ -153,7 +153,6 @@ fn run() -> Result<ExitCode, String> {
             };
             if command == "open" {
                 let bytes = read(file)?;
-                snapshot::validate_for_open(&bytes)?;
                 web::serve(bytes, !args.enabled("no-browser"))
             } else {
                 let dest = output.ok_or("export-structure requires --out FILE")?;

@@ -130,6 +130,8 @@ enum Mode {
     View,
 }
 
+pub(super) type InsertColumns<'a> = HashMap<(&'a str, &'a str, &'a str), &'a str>;
+
 pub(super) struct Catalog<'c> {
     pub(super) capture: &'c Capture,
     #[cfg(test)]
@@ -170,6 +172,29 @@ impl<'c> Catalog<'c> {
 
     pub(super) fn column_parent(&self, id: &str) -> Option<&'c str> {
         self.indexes().parents.get(id).copied()
+    }
+
+    pub(super) fn insert_columns(&self) -> Option<InsertColumns<'c>> {
+        let objects = &self.relations().by_id;
+        self.capture.snapshot["columns"]
+            .as_array()?
+            .iter()
+            .map(|column| {
+                let owner = objects.get(column["objectId"].as_str()?)?;
+                if !matches!(
+                    owner["kind"].as_str(),
+                    Some("table" | "foreign" | "view" | "matview")
+                ) {
+                    return None;
+                }
+                let key = (
+                    owner["schema"].as_str()?,
+                    owner["name"].as_str()?,
+                    column["name"].as_str()?,
+                );
+                Some((key, column["id"].as_str()?))
+            })
+            .collect()
     }
 
     fn indexes(&self) -> &Indexes<'c> {
@@ -858,11 +883,12 @@ fn analyze_view(
         "view" | "matview" => {}
         _ => return Some(()),
     }
-    let (tree, tokens) = p.sql_scan(sql)?;
+    let tree = p.sql(sql)?;
     let [stmt] = list(&tree["stmts"]) else {
         return None;
     };
     let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
+    let tokens = p.scan(sql)?;
     let mut a = Resolver::with_tokens(catalog, &r, Mode::View, sql, tokens, changes, existing);
     let slots = a.select(&stmt["stmt"]["SelectStmt"], &Scope::default())?;
     let outputs = a

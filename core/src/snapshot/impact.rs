@@ -76,10 +76,7 @@ pub(super) fn impact(
     }
     let scope: Vec<_> = seeds.iter().copied().map(named_endpoint).collect();
 
-    let mut adjacency: HashMap<_, Vec<_>> = HashMap::new();
-    for edge in rows(snapshot, "relationships") {
-        adjacency.entry(field(edge, from)).or_default().push(edge);
-    }
+    let adjacency = super::group_rows(rows(snapshot, "relationships"), from);
     let mut queue: VecDeque<_> = seeds.iter().map(|&id| (id, 0)).collect();
     let roots: HashSet<_> = seeds.into_iter().collect();
 
@@ -144,19 +141,9 @@ pub(super) fn impact(
             .collect();
         (links, truncated, found)
     } else {
-        let mut view_columns: HashMap<_, Vec<_>> = HashMap::new();
-        if options.object_scope {
-            for object in rows(snapshot, "objects") {
-                if matches!(field(object, "kind"), "view" | "matview") {
-                    view_columns.insert(field(object, "id"), Vec::new());
-                }
-            }
-            for column in columns {
-                if let Some(ids) = view_columns.get_mut(field(column, "objectId")) {
-                    ids.push(field(column, "id"));
-                }
-            }
-        }
+        let members = options
+            .object_scope
+            .then(|| super::group_rows(columns, "objectId"));
         let mut visited = roots;
         let mut links = Vec::new();
         let mut truncated = false;
@@ -176,9 +163,12 @@ pub(super) fn impact(
                     continue;
                 }
                 queue.push_back((next, distance));
-                if let Some(columns) = view_columns.get(next) {
+                if let Some(columns) = members.as_ref().and_then(|groups| groups.get(next))
+                    && matches!(labels.kind(next), "view" | "matview")
+                {
                     let mut included = Vec::new();
-                    for &column in columns {
+                    for &row in columns {
+                        let column = field(row, "id");
                         if visited.insert(column) {
                             queue.push_back((column, distance));
                             included.push(named_endpoint(column));

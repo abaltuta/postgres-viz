@@ -1,6 +1,6 @@
 use super::{Node, field, rows, selectors::*};
-use crate::wire::{Record, json_string, value::JsonValue};
-use serde_json::{Value, json};
+use crate::wire::{json_string, value::JsonValue};
+use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -211,69 +211,86 @@ struct Report<'a> {
     columns: HashMap<&'a str, &'a Node<'a>>,
 }
 
-impl Report<'_> {
+#[derive(Serialize)]
+struct Evidence<'a> {
+    #[serde(flatten)]
+    row: &'a Node<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definition: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Hop<'a> {
+    #[serde(flatten)]
+    edge: &'a Node<'a>,
+    source_name: String,
+    target_name: String,
+    evidence: Vec<Evidence<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definition: Option<&'a str>,
+}
+
+impl<'a> Report<'a> {
     fn label(&self, id: &str) -> String {
         self.labels.endpoint(id, &self.columns)
     }
 
-    fn hop(&self, edge: &Node<'_>) -> Value {
-        let mut hop = edge.to_value();
+    fn hop(&self, edge: &'a Node<'a>) -> Hop<'a> {
         let source = field(edge, "source");
-        hop["sourceName"] = Value::String(self.label(source));
-        hop["targetName"] = Value::String(self.label(field(edge, "target")));
-        let mut evidence = Vec::new();
         let items = &self.evidence[field(edge, "id")];
-        if !items.is_empty() {
-            for &e in items {
-                let mut record = e.to_value();
-                if field(e, "snippet").is_empty()
-                    && let Some(&sql) = self.definitions.get(field(e, "ownerId"))
-                    && !sql.is_empty()
-                {
-                    record["definition"] = json!(sql);
-                }
-                evidence.push(record);
-            }
-        } else if field(edge, "kind") == "selects"
-            && let Some(sql) = self
-                .columns
+        let definition = if items.is_empty() && field(edge, "kind") == "selects" {
+            self.columns
                 .get(source)
                 .and_then(|column| self.definitions.get(field(*column, "objectId")))
-            && !sql.is_empty()
-        {
-            hop["definition"] = json!(sql);
+                .copied()
+        } else {
+            None
+        };
+        let evidence = items
+            .iter()
+            .map(|&row| Evidence {
+                row,
+                definition: if field(row, "snippet").is_empty() {
+                    self.definitions.get(field(row, "ownerId")).copied()
+                } else {
+                    None
+                },
+            })
+            .collect();
+        Hop {
+            edge,
+            source_name: self.label(source),
+            target_name: self.label(field(edge, "target")),
+            evidence,
+            definition,
         }
-        hop["evidence"] = Value::Array(evidence);
-        hop
     }
 }
 
-fn text_path(out: &mut String, path: &[&Value]) {
-    for (i, &h) in path.iter().enumerate() {
+fn text_path(out: &mut Vec<u8>, path: &[&Hop<'_>]) {
+    use std::io::Write;
+    for (i, h) in path.iter().enumerate() {
         if i > 0 {
-            out.push_str("  /  ");
+            out.extend_from_slice(b"  /  ");
         }
         write!(
             out,
             "{} {} {} [{}]",
-            field(h, "sourceName"),
-            field(h, "kind"),
-            field(h, "targetName"),
-            field(h, "provenance")
+            h.source_name,
+            field(h.edge, "kind"),
+            h.target_name,
+            field(h.edge, "provenance")
         )
         .unwrap();
     }
-    out.push('\n');
-    for &h in path {
-        if let Some(sql) = h["definition"].as_str() {
+    out.push(b'\n');
+    for h in path {
+        if let Some(sql) = h.definition {
             writeln!(out, "  {sql}").unwrap();
         }
-        for e in rows(h, "evidence") {
-            let sql = if e["snippet"] == "" {
-                field(e, "definition")
-            } else {
-                field(e, "snippet")
-            };
+        for e in &h.evidence {
+            let sql = e.definition.unwrap_or_else(|| field(e.row, "snippet"));
             writeln!(out, "  {sql}").unwrap();
         }
     }
@@ -331,32 +348,29 @@ pub(super) fn refs(
         }
     }
 
-    let mut out = String::new();
+    use std::io::Write;
+    let mut out = Vec::new();
     if json_output {
-        let (subject, record) = if column {
-            ("column", Record::Column)
-        } else {
-            ("object", Record::Object)
-        };
+        let subject = if column { "column" } else { "object" };
         write!(
             out,
             "{{\"database\":{},\"{subject}\":{},\"paths\":[",
             json_string(field(s, "database")),
-            record.json(selected)
+            serde_json::to_string(selected).unwrap()
         )
         .unwrap();
-    }
-    if first_edges.is_empty() {
-        if json_output {
-            out.push_str("]}\n");
-            return Ok(out);
+        if first_edges.is_empty() {
+            out.extend_from_slice(b"]}\n");
+            return Ok(String::from_utf8(out).unwrap());
         }
+    } else if first_edges.is_empty() {
         return Ok(format!("No recorded {direction} references.\n"));
     }
 
     let definitions = rows(s, "definitions")
         .iter()
         .map(|d| (field(d, "ownerId"), field(d, "sql")))
+        .filter(|(_, sql)| !sql.is_empty())
         .collect();
     let mut evidence: HashMap<_, Vec<_>> = first_edges
         .iter()
@@ -381,37 +395,33 @@ pub(super) fn refs(
     if !json_output {
         writeln!(out, "{}", report.label(id)).unwrap();
     }
-    for (i, edge) in first_edges.into_iter().enumerate() {
-        let first = report.hop(edge);
-        let encoded = if json_output {
-            if i > 0 {
-                out.push(',');
-            }
-            let encoded = Record::Hop.json(&first);
-            write!(out, "[{encoded}]").unwrap();
-            encoded
+    let mut separator = "";
+    let mut emit = |path: &[&Hop<'_>]| {
+        if json_output {
+            out.extend_from_slice(separator.as_bytes());
+            separator = ",";
+            serde_json::to_writer(&mut out, path).unwrap();
         } else {
-            text_path(&mut out, &[&first]);
-            String::new()
-        };
+            text_path(&mut out, path);
+        }
+    };
+    for edge in first_edges {
+        let first = report.hop(edge);
+        emit(&[&first]);
         for &other in second_edges.get(field(edge, to)).into_iter().flatten() {
-            let second = report.hop(other);
-            if json_output {
-                write!(out, ",[{encoded},{}]", Record::Hop.json(&second)).unwrap();
-            } else {
-                text_path(&mut out, &[&first, &second]);
-            }
+            emit(&[&first, &report.hop(other)]);
         }
     }
     if json_output {
-        out.push_str("]}\n");
+        out.extend_from_slice(b"]}\n");
     }
-    Ok(out)
+    Ok(String::from_utf8(out).unwrap())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn find_matches_folded_labels_and_raw_quoted_names() {

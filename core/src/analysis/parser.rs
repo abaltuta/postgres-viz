@@ -133,13 +133,6 @@ pub fn worker() -> io::Result<()> {
     while input.read_line(&mut line)? != 0 {
         let (request, version, sql): (Request, i32, String) = serde_json::from_str(&line)?;
         match request {
-            Request::SqlScan => {
-                // Frame the tree separately so its recursion limit is unchanged.
-                write_sql(&mut output, &sql, version)?;
-                output.write_all(b"\n")?;
-                output.flush()?;
-                serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
-            }
             Request::Scan => {
                 serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
             }
@@ -193,7 +186,7 @@ fn parse_request(request: Request, sql: &str, version: i32) -> Option<Value> {
                 Err(_) => return None,
             })
         }
-        Request::Scan | Request::SqlScan => unreachable!(),
+        Request::Scan => unreachable!(),
     }
 }
 
@@ -202,7 +195,6 @@ fn parse_request(request: Request, sql: &str, version: i32) -> Option<Value> {
 enum Request {
     Sql,
     Scan,
-    SqlScan,
     SqlRejected,
     PlResult,
 }
@@ -219,13 +211,6 @@ impl Request {
 enum Response {
     Json(Option<Value>),
     Scan(Option<Vec<[usize; 2]>>),
-}
-
-#[test]
-fn combined_sql_reply_is_available_before_the_scan_reply() {
-    let mut input = &b"{\"stmts\":[]}\n"[..];
-    let reply = Request::SqlScan.read(&mut input, &mut Vec::new());
-    assert!(matches!(reply, Ok(Response::Json(Some(tree))) if tree["stmts"].is_array()));
 }
 
 fn read_reply<T: DeserializeOwned>(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<T> {
@@ -278,14 +263,6 @@ impl Worker {
                 if replies.send(response).is_err() {
                     break;
                 }
-                if matches!(request, Request::SqlScan) {
-                    let Ok(spans) = read_reply(&mut output, &mut line) else {
-                        break;
-                    };
-                    if replies.send(Response::Scan(spans)).is_err() {
-                        break;
-                    }
-                }
             }
         });
         Some(Self {
@@ -336,75 +313,36 @@ impl Parser {
             ..Self::default()
         }
     }
-    fn start_request(&mut self, request: Request, sql: &str) -> Option<()> {
-        let operations = if matches!(request, Request::SqlScan) {
-            2
-        } else {
-            1
-        };
-        if self
-            .worker
-            .as_ref()
-            .is_none_or(|w| w.count + operations > 500)
-        {
+    fn request(&mut self, request: Request, sql: &str) -> Option<Response> {
+        if self.worker.as_ref().is_none_or(|w| w.count >= 500) {
             self.worker = Worker::start(&self.executable);
         }
         let worker = self.worker.as_mut()?;
-        worker.count += operations;
+        worker.count += 1;
         if worker
             .request
             .send((request, self.version, sql.to_owned()))
             .is_ok()
+            && let Ok(result) = worker.response.recv_timeout(Duration::from_secs(5))
         {
-            return Some(());
-        }
-        self.worker = None;
-        None
-    }
-
-    fn receive(&mut self) -> Option<Response> {
-        let worker = self.worker.as_ref()?;
-        if let Ok(result) = worker.response.recv_timeout(Duration::from_secs(5)) {
             return Some(result);
         }
         self.worker = None;
         None
     }
 
-    fn receive_json(&mut self) -> Option<Option<Value>> {
-        let Response::Json(value) = self.receive()? else {
-            return None;
-        };
-        Some(value)
-    }
-
-    fn receive_scan(&mut self) -> Option<Vec<[usize; 2]>> {
-        let Response::Scan(spans) = self.receive()? else {
-            return None;
-        };
-        spans
-    }
-
     fn json(&mut self, request: Request, sql: &str) -> Option<Value> {
         if cfg!(test) {
             return parse_request(request, sql, self.version);
         }
-        self.start_request(request, sql)?;
-        self.receive_json()?
+        match self.request(request, sql)? {
+            Response::Json(value) => value,
+            Response::Scan(_) => None,
+        }
     }
 
     pub(crate) fn sql(&mut self, sql: &str) -> Option<Value> {
         self.json(Request::Sql, sql)
-    }
-    pub(super) fn sql_scan(&mut self, sql: &str) -> Option<(Value, Vec<[usize; 2]>)> {
-        if cfg!(test) {
-            return Some((self.sql(sql)?, scan_tokens(sql)?));
-        }
-        self.start_request(Request::SqlScan, sql)?;
-        let tree = self.receive_json()?;
-        // Drain the scan reply even when the worker could not parse the SQL.
-        let spans = self.receive_scan()?;
-        Some((tree?, spans))
     }
     pub(super) fn sql_rejected(&mut self, sql: &str) -> Option<bool> {
         self.json(Request::SqlRejected, sql)?.as_bool()
@@ -430,7 +368,9 @@ impl Parser {
             }
             return scan_tokens(sql);
         }
-        self.start_request(Request::Scan, sql)?;
-        self.receive_scan()
+        match self.request(Request::Scan, sql)? {
+            Response::Scan(spans) => spans,
+            Response::Json(_) => None,
+        }
     }
 }

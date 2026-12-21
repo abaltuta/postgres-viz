@@ -33,6 +33,50 @@ fn review(sql: &str) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 #[test]
+fn modifiers_affect_display_but_not_function_identity() {
+    let report = review(
+        "CREATE OR REPLACE FUNCTION billing.net(x numeric(12,2)) RETURNS numeric LANGUAGE sql RETURN x; ALTER TABLE billing.invoices ALTER COLUMN total TYPE numeric(12,2), ALTER COLUMN paid TYPE timestamptz(3);",
+    );
+    assert_eq!(report["partial"], false);
+    assert_eq!(
+        report["changes"][0]["target"]["name"],
+        "billing.net(numeric)"
+    );
+    assert_eq!(report["changes"][1]["after"], "numeric(12,2)");
+    assert_eq!(report["changes"][2]["after"], "timestamp(3) with time zone");
+}
+
+#[test]
+fn interval_masks_are_not_reported_as_precision() {
+    let report =
+        review("ALTER TABLE billing.invoices ALTER COLUMN total TYPE interval day to second(2);");
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["changes"], json!([]));
+    assert!(
+        report["issues"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("interval")
+    );
+}
+
+#[test]
+fn snapshot_diagnostics_do_not_consume_action_budget() {
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(FILE).unwrap()).unwrap();
+    snapshot["diagnostics"]["warnings"] = json!(["test warning"]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snapshot.json");
+    std::fs::write(&file, snapshot.to_string()).unwrap();
+    let args = ["review", "--file", file.to_str().unwrap(), "--json", "-"];
+    let sql = "SELECT 1;".repeat(256);
+    let out = run(&args, &sql);
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["issues"].as_array().unwrap().len(), 257);
+    assert!(!run(&args, &(sql + "SELECT 1;")).status.success());
+}
+
+#[test]
 fn affected_paths_and_coverage() {
     let report = review(SQL);
     assert_eq!(report, review(SQL));

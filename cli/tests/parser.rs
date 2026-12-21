@@ -97,7 +97,7 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
 }
 
 #[test]
-fn native_worker_combines_ast_and_spans_without_changing_either_response() {
+fn native_worker_keeps_sql_and_scan_replies_in_order_after_parse_errors() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_postgres-viz"))
         .arg("__native-parser")
         .stdin(Stdio::piped())
@@ -109,7 +109,7 @@ fn native_worker_combines_ast_and_spans_without_changing_either_response() {
     let modern = "DELETE FROM t RETURNING WITH (OLD AS o) o.id";
     let deep = format!("SELECT {}1{}", "f(".repeat(96), ")".repeat(96));
     for sql in [quoted, modern, &deep, "SELECT ("] {
-        for mode in ["sql", "scan", "sql_scan"] {
+        for mode in ["sql", "scan"] {
             writeln!(input, "{}", json!([mode, 190000, sql])).unwrap();
         }
     }
@@ -120,11 +120,8 @@ fn native_worker_combines_ast_and_spans_without_changing_either_response() {
         .into_iter()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(responses.len(), 16);
-    for pair in responses.as_chunks::<4>().0 {
-        assert_eq!(&pair[..2], &pair[2..]);
-    }
-    let spans: Vec<[usize; 2]> = serde_json::from_value(responses[3].clone()).unwrap();
+    assert_eq!(responses.len(), 8);
+    let spans: Vec<[usize; 2]> = serde_json::from_value(responses[1].clone()).unwrap();
     assert_eq!(
         spans
             .iter()
@@ -133,9 +130,11 @@ fn native_worker_combines_ast_and_spans_without_changing_either_response() {
         ["SELECT", "'é'", "AS", "label"]
     );
     assert_eq!(
-        responses[6]["stmts"][0]["stmt"]["DeleteStmt"]["returningAliases"]["old"],
+        responses[2]["stmts"][0]["stmt"]["DeleteStmt"]["returningAliases"]["old"],
         "o"
     );
-    assert!(responses[10].is_null());
-    assert!(responses[14].is_null());
+    assert!(responses[4].is_null());
+    assert!(responses[5].is_array());
+    assert!(responses[6].is_null());
+    assert_eq!(responses[7], json!([[0, 6], [7, 8]]));
 }

@@ -2,7 +2,7 @@ use super::{Node, field, query::Labels, rows, selectors::signature};
 use crate::analysis::parser::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write;
 
 struct Target {
@@ -23,7 +23,7 @@ fn qualified(nodes: &[Value]) -> Result<(String, String), String> {
         _ => Err("Use a schema-qualified name".into()),
     }
 }
-fn type_name(node: &Value) -> Result<String, String> {
+fn type_name(node: &Value, include_modifiers: bool) -> Result<String, String> {
     let raw = match rows(node, "names") {
         [n] => identifier(n),
         [s, n] if identifier(s) == "pg_catalog" => identifier(n),
@@ -47,8 +47,16 @@ fn type_name(node: &Value) -> Result<String, String> {
         | "bit" | "inet" | "cidr" | "xml" => raw,
         _ => return Err(format!("Unsupported type {raw}")),
     };
+    let (base, suffix) = match base.split_once(' ') {
+        Some((prefix @ ("timestamp" | "time"), _)) => base.split_at(prefix.len()),
+        _ => (base, ""),
+    };
     let mut ty = base.to_string();
-    if let Some(mods) = node["typmods"].as_array() {
+    if include_modifiers && let Some(mods) = node["typmods"].as_array() {
+        // PostgreSQL encodes interval field ranges as bit masks.
+        if raw == "interval" {
+            return Err("Unsupported interval field range or precision".into());
+        }
         ty.push('(');
         for (i, modifier) in mods.iter().enumerate() {
             if i > 0 {
@@ -67,6 +75,7 @@ fn type_name(node: &Value) -> Result<String, String> {
         }
         ty.push(')');
     }
+    ty.push_str(suffix);
     if node.get("arrayBounds").is_some() {
         ty.push_str("[]");
     }
@@ -80,7 +89,8 @@ fn input_types(node: &Value) -> Result<Vec<String>, String> {
             p["mode"].as_str(),
             Some("FUNC_PARAM_OUT" | "FUNC_PARAM_TABLE")
         ) {
-            args.push(type_name(&p["argType"])?);
+            // PostgreSQL ignores type modifiers when identifying an overload.
+            args.push(type_name(&p["argType"], false)?);
         }
     }
     Ok(args)
@@ -118,7 +128,7 @@ fn targets(stmt: &Value) -> Vec<Result<Target, String>> {
                 let (operation, after) = match cmd["subtype"].as_str() {
                     Some("AT_AlterColumnType") => (
                         "alter_column_type",
-                        Some(type_name(&cmd["def"]["ColumnDef"]["typeName"])?),
+                        Some(type_name(&cmd["def"]["ColumnDef"]["typeName"], true)?),
                     ),
                     Some("AT_DropColumn") => ("drop_column", None),
                     _ => return Err(format!("Unsupported ALTER TABLE action {}", cmd["subtype"])),
@@ -224,28 +234,18 @@ pub(super) fn analyze(
         .filter(|v| !v.is_empty())
         .ok_or("Expected migration SQL")?;
     let labels = Labels::new(s);
-    let mut columns = HashMap::new();
-    let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
-    for c in rows(s, "columns") {
-        columns.insert(field(c, "id"), c);
-        members
-            .entry(field(c, "objectId"))
-            .or_default()
-            .push(field(c, "id"));
-    }
+    let columns = rows(s, "columns")
+        .iter()
+        .map(|c| (field(c, "id"), c))
+        .collect();
+    let mut members = super::group_rows(rows(s, "columns"), "objectId");
     let name = |id: &str| labels.endpoint(id, &columns);
-    let mut incoming: HashMap<&str, Vec<_>> = HashMap::new();
-    for edge in rows(s, "relationships") {
-        incoming
-            .entry(field(edge, "target"))
-            .or_default()
-            .push(edge);
-    }
+    let mut incoming = super::group_rows(rows(s, "relationships"), "target");
     for edges in incoming.values_mut() {
         edges.sort_by_key(|e| (field(*e, "source"), field(*e, "id")));
     }
-    for ids in members.values_mut() {
-        ids.sort_unstable();
+    for columns in members.values_mut() {
+        columns.sort_unstable_by_key(|c| field(*c, "id"));
     }
     let mut changes = Vec::new();
     let mut issues = Vec::new();
@@ -254,6 +254,7 @@ pub(super) fn analyze(
     if warnings + unresolved > 0 {
         issues.push(json!({"message":format!("Snapshot contains {warnings} warnings and {unresolved} unresolved references")}));
     }
+    let mut actions = 0;
     let mut budget = 5000usize;
     for (i, stmt) in stmts.iter().enumerate() {
         let start = stmt["stmt_location"].as_u64().unwrap_or(0) as usize;
@@ -261,7 +262,8 @@ pub(super) fn analyze(
             .as_u64()
             .map_or(sql.len(), |len| start + len as usize);
         for (j, target) in targets(&stmt["stmt"]).into_iter().enumerate() {
-            if changes.len() + issues.len() >= 256 {
+            actions += 1;
+            if actions > 256 {
                 return Err(
                     "Split the migration into smaller scripts (maximum 256 actions)".into(),
                 );
@@ -322,16 +324,16 @@ pub(super) fn analyze(
                 continue;
             };
             let root = if let Some(col) = &t.column {
-                let Some(id) = members
+                let Some(&column) = members
                     .get(object)
                     .into_iter()
                     .flatten()
-                    .find(|id| field(columns[**id], "name") == col)
+                    .find(|&&c| field(c, "name") == col)
                 else {
                     issue(format!("Column not found: {}.{col}", name(object)));
                     continue;
                 };
-                *id
+                field(column, "id")
             } else {
                 object
             };
@@ -352,7 +354,8 @@ pub(super) fn analyze(
                     inputs.push((object, true));
                 }
                 if matches!(labels.kind(id), "view" | "matview" | "table") {
-                    for &member in members.get(id).into_iter().flatten() {
+                    for &column in members.get(id).into_iter().flatten() {
+                        let member = field(column, "id");
                         if seen.insert(member) {
                             inputs.push((member, possible || d > 0));
                         }

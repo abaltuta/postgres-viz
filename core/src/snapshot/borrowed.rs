@@ -18,20 +18,20 @@ fn field_index(record: Record, key: &str) -> Option<usize> {
     record.fields().iter().position(|&field| field == key)
 }
 
+impl serde::Serialize for Node<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let record = match self {
+            Self::Object(record, _) => Some(*record),
+            Self::Array(items) => return serializer.collect_seq(items),
+            _ => None,
+        };
+        crate::wire::Ordered(self, record).serialize(serializer)
+    }
+}
+
 impl<'a> Node<'a> {
     pub(super) fn to_value(&self) -> Value {
-        match self {
-            Self::Null => Value::Null,
-            Self::Number(_) => Value::from(super::number(self).unwrap()),
-            Self::String(text) => Value::String(text.to_string()),
-            Self::Array(items) => Value::Array(items.iter().map(Self::to_value).collect()),
-            Self::Object(record, _) => Value::Object(
-                record
-                    .output_fields(self)
-                    .map(|(key, value)| (key.to_owned(), value.to_value()))
-                    .collect(),
-            ),
-        }
+        serde_json::to_value(self).expect("validated snapshot")
     }
 
     fn slot(&mut self, key: &str) -> &mut Option<Self> {

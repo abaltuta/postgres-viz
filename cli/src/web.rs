@@ -1,13 +1,18 @@
+use postgres_viz_core::snapshot::{self, Query};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
 
-fn respond(mut stream: TcpStream, host: &str, data: &[u8]) -> std::io::Result<()> {
+fn respond(
+    mut stream: TcpStream,
+    host: &str,
+    data: &[u8],
+    query: &Query<'_>,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(&stream);
@@ -62,12 +67,9 @@ fn respond(mut stream: TcpStream, host: &str, data: &[u8]) -> std::io::Result<()
         {
             let mut sql = vec![0; size];
             reader.read_exact(&mut sql)?;
-            let worker = std::env::current_exe()?;
             let report = std::str::from_utf8(&sql)
                 .map_err(|_| "Expected UTF-8 SQL".to_string())
-                .and_then(|sql| {
-                    postgres_viz_core::snapshot::read_query(data, &worker)?.review(sql)
-                });
+                .and_then(|sql| query.review(sql));
             match report {
                 Ok(value) => {
                     review = value.to_string();
@@ -124,14 +126,13 @@ fn respond(mut stream: TcpStream, host: &str, data: &[u8]) -> std::io::Result<()
 }
 
 pub fn serve(data: Vec<u8>, browser: bool) -> Result<(), String> {
+    let worker = std::env::current_exe().map_err(|e| e.to_string())?;
+    let query = snapshot::read_query(&data, &worker)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
-    let host = Arc::new(
-        listener
-            .local_addr()
-            .map_err(|e| e.to_string())?
-            .to_string(),
-    );
-    let data = Arc::new(data);
+    let host = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .to_string();
     let url = format!("http://{host}/?source=cli");
     ctrlc::set_handler(|| std::process::exit(0)).map_err(|e| e.to_string())?;
     println!("{url}");
@@ -153,12 +154,13 @@ pub fn serve(data: Vec<u8>, browser: bool) -> Result<(), String> {
             }
         });
     }
-    for connection in listener.incoming() {
-        let stream = connection.map_err(|e| e.to_string())?;
-        let (host, data) = (host.clone(), data.clone());
-        thread::spawn(move || {
-            let _ = respond(stream, &host, &data);
-        });
-    }
-    Ok(())
+    thread::scope(|scope| {
+        for connection in listener.incoming() {
+            let stream = connection.map_err(|e| e.to_string())?;
+            scope.spawn(|| {
+                let _ = respond(stream, &host, &data, &query);
+            });
+        }
+        Ok(())
+    })
 }

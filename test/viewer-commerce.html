@@ -99,6 +99,9 @@
     doc.dispatchEvent(new frame.contentWindow.KeyboardEvent("keydown",{key:"k",metaKey:true}));
     const palette = one("dialog[open] input");
     check(palette,"Missing command palette");
+    palette.value = "a";
+    palette.dispatchEvent(new Event("input"));
+    check(doc.querySelectorAll("dialog button").length === 80,"Palette limit includes commands");
     palette.value = "billing.net(numeric)";
     palette.dispatchEvent(new Event("input"));
     find("dialog button","billing.net(numeric)").click();
