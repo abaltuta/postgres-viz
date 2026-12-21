@@ -1,29 +1,34 @@
-export type RelKind = "table" | "view" | "matview" | "foreign";
+const relationKinds = ["table", "view", "matview", "foreign"] as const;
+const childKinds = ["trigger", "policy", "constraint", "index"] as const;
+const kinds = [...relationKinds, "function", "procedure", ...childKinds] as const;
+const edges = [
+  "selects",
+  "reads",
+  "inserts",
+  "updates",
+  "deletes",
+  "writes",
+  "modifies",
+  "calls",
+  "executes",
+  "update-of",
+  "fk",
+  "constrains",
+  "indexes",
+  "default",
+  "depends-on",
+] as const;
+const provenance = ["catalog", "fallback", "parsed"] as const;
 
-export type EdgeKind =
-  | "selects"
-  | "reads"
-  | "inserts"
-  | "updates"
-  | "deletes"
-  | "writes"
-  | "modifies"
-  | "calls"
-  | "executes"
-  | "update-of"
-  | "fk"
-  | "constrains"
-  | "indexes"
-  | "default"
-  | "depends-on";
-
-export type Provenance = "catalog" | "parsed" | "fallback";
+export type RelKind = (typeof relationKinds)[number];
+export type EdgeKind = (typeof edges)[number];
+export type Provenance = (typeof provenance)[number];
 
 export interface SnapshotObject {
   id: string;
   schema: string;
   name: string;
-  kind: RelKind | "function" | "procedure" | "trigger" | "constraint" | "index" | "policy";
+  kind: (typeof kinds)[number];
   parentId?: string;
   detail?: string;
 }
@@ -85,38 +90,6 @@ export interface Snapshot {
   };
 }
 
-const kinds = [
-  "table",
-  "view",
-  "matview",
-  "foreign",
-  "function",
-  "procedure",
-  "trigger",
-  "policy",
-  "constraint",
-  "index",
-];
-const relationKinds = ["table", "view", "matview", "foreign"];
-const edges = [
-  "selects",
-  "reads",
-  "inserts",
-  "updates",
-  "deletes",
-  "writes",
-  "modifies",
-  "calls",
-  "executes",
-  "update-of",
-  "fk",
-  "constrains",
-  "indexes",
-  "default",
-  "depends-on",
-];
-const provenance = ["catalog", "fallback", "parsed"];
-
 function assertValid(value: unknown, message: string): asserts value {
   if (!value) {
     throw new Error("Invalid snapshot: " + message);
@@ -131,7 +104,11 @@ function requireObject(value: unknown, field: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function requireString(obj: Record<string, unknown>, field: string, allowed?: string[]): string {
+function requireString(
+  obj: Record<string, unknown>,
+  field: string,
+  allowed?: readonly string[],
+): string {
   const value = obj[field];
   assertValid(typeof value === "string", "invalid " + field);
   if (allowed) {
@@ -143,7 +120,10 @@ function requireString(obj: Record<string, unknown>, field: string, allowed?: st
 function requireObjectArray(obj: Record<string, unknown>, field: string) {
   const value = obj[field];
   assertValid(Array.isArray(value), field + " must be an array");
-  return value.map((item, i) => requireObject(item, field + "[" + i + "]"));
+  for (let i = 0; i < value.length; i++) {
+    requireObject(value[i], field + "[" + i + "]");
+  }
+  return value as Record<string, unknown>[];
 }
 
 function requireStringArray(value: unknown, field: string): asserts value is string[] {
@@ -232,8 +212,8 @@ export function readSnapshot(value: unknown): Snapshot {
       const parent = requireKnownId(o, "parentId", objects);
       parents.set(String(o.id), parent);
       assertValid(
-        relationKinds.includes(objects.get(parent)!) &&
-          ["constraint", "index", "trigger", "policy"].includes(String(o.kind)),
+        relationKinds.some((kind) => kind === objects.get(parent)) &&
+          childKinds.some((kind) => kind === o.kind),
         "invalid object parent " + parent,
       );
     }
@@ -246,7 +226,7 @@ export function readSnapshot(value: unknown): Snapshot {
     registerUniqueId(id, ids);
     const owner = requireKnownId(c, "objectId", objects);
     assertValid(
-      relationKinds.includes(objects.get(owner)!),
+      relationKinds.some((kind) => kind === objects.get(owner)),
       "column owner must be a relation: " + owner,
     );
     columns.set(id, owner);

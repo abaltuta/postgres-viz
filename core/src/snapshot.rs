@@ -76,57 +76,29 @@ fn number(value: &impl JsonValue) -> Option<i64> {
 }
 
 fn timestamp(value: &str) -> bool {
-    let b = value.as_bytes();
-    let digits = |a: usize, n: usize| -> Option<u32> {
-        b.get(a..a + n)?.iter().try_fold(0, |v, c| {
-            c.is_ascii_digit().then(|| v * 10 + u32::from(c - b'0'))
-        })
-    };
-    if b.len() < 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
+    static FORMAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?-u)\A\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d",
+            r"(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\z",
+        ))
+        .unwrap()
+    });
+    if !FORMAT.is_match(value) {
         return false;
     }
-    let (Some(year), Some(month), Some(day)) = (digits(0, 4), digits(5, 2), digits(8, 2)) else {
-        return false;
-    };
-    let last = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            28 + u32::from(
+    let year: u32 = value[..4].parse().unwrap();
+    let day: u8 = value[8..10].parse().unwrap();
+    let last = match &value[5..7] {
+        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
+        "04" | "06" | "09" | "11" => 30,
+        "02" => {
+            28 + u8::from(
                 year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)),
             )
         }
-        _ => 0,
+        _ => return false,
     };
-    if !(1..=last).contains(&day)
-        || digits(11, 2).unwrap_or(24) > 23
-        || digits(14, 2).unwrap_or(60) > 59
-        || digits(17, 2).unwrap_or(60) > 59
-    {
-        return false;
-    }
-    let mut pos = 19;
-    if b[pos] == b'.' {
-        pos += 1;
-        if !b.get(pos).is_some_and(u8::is_ascii_digit) {
-            return false;
-        }
-        while b.get(pos).is_some_and(u8::is_ascii_digit) {
-            pos += 1;
-        }
-    }
-    &b[pos..] == b"Z"
-        || (b.len() == pos + 6
-            && matches!(b[pos], b'+' | b'-')
-            && b[pos + 3] == b':'
-            && digits(pos + 1, 2).unwrap_or(24) < 24
-            && digits(pos + 4, 2).unwrap_or(60) < 60)
+    (1..=last).contains(&day)
 }
 
 fn string(v: &impl JsonValue) -> Check {
