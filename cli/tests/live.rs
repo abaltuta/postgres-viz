@@ -1,7 +1,7 @@
 use postgres::Client;
 use postgres_viz_core::connect;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -90,6 +90,10 @@ impl Database {
 
     fn sql(&mut self, sql: &str) {
         self.client.as_mut().unwrap().batch_execute(sql).unwrap();
+    }
+
+    fn query_one(&mut self, sql: &str) -> postgres::Row {
+        self.client.as_mut().unwrap().query_one(sql, &[]).unwrap()
     }
 
     fn scan(&self, out: &Path, args: &[&str]) -> Value {
@@ -182,126 +186,53 @@ fn endpoint_names(snapshot: &Value) -> HashMap<&str, Value> {
     names
 }
 
-type Records = BTreeMap<String, usize>;
-
-fn records(values: impl IntoIterator<Item = Value>) -> Records {
-    let mut result = Records::new();
-    for value in values {
-        *result.entry(value.to_string()).or_default() += 1;
+// OIDs and evidence numbers vary between databases. Compare complete rows by
+// endpoint name, including the full relationship behind each proof.
+fn normalize(snapshot: &Value) -> Vec<(&'static str, String)> {
+    let mut names = endpoint_names(snapshot);
+    let mut records = Vec::new();
+    let diagnostics = &snapshot["diagnostics"];
+    for warning in rows(diagnostics, "warnings") {
+        records.push(("warnings", warning.to_string()));
     }
-    result
-}
-
-fn normalize(snapshot: &Value) -> BTreeMap<&str, Records> {
-    let names = endpoint_names(snapshot);
-    let mut edges = HashMap::new();
-    for relationship in rows(snapshot, "relationships") {
-        let id = field(relationship, "id");
-        let mut row = relationship.clone();
-        row.as_object_mut().unwrap().remove("id");
-        for key in ["source", "target", "constraintId"] {
-            if let Some(value) = row[key].as_str() {
-                row[key] = names[value].clone();
+    for (key, references) in [
+        ("objects", &["parentId"][..]),
+        ("columns", &["objectId"]),
+        ("definitions", &["ownerId"]),
+        ("relationships", &["source", "target", "constraintId"]),
+        ("evidence", &["ownerId", "relationshipId"]),
+        ("unresolved", &["ownerId"]),
+    ] {
+        let parent = if key == "unresolved" {
+            diagnostics
+        } else {
+            snapshot
+        };
+        for row in rows(parent, key) {
+            let mut item = row.clone();
+            let fields = item.as_object_mut().unwrap();
+            fields.remove("id");
+            for &reference in references {
+                if let Some(id) = fields.get_mut(reference) {
+                    *id = names[id.as_str().unwrap()].clone();
+                }
             }
-        }
-        assert!(edges.insert(id, row).is_none());
-    }
-    BTreeMap::from([
-        (
-            "objects",
-            records(
-                rows(snapshot, "objects")
-                    .iter()
-                    .map(|o| json!([names[field(o, "id")], o["detail"]])),
-            ),
-        ),
-        (
-            "columns",
-            records(
-                rows(snapshot, "columns")
-                    .iter()
-                    .map(|c| json!([names[field(c, "id")], c["position"], c["type"]])),
-            ),
-        ),
-        (
-            "definitions",
-            records(
-                rows(snapshot, "definitions")
-                    .iter()
-                    .map(|d| json!([names[field(d, "ownerId")], d["sql"]])),
-            ),
-        ),
-        ("relationships", records(edges.values().cloned())),
-        (
-            "evidence",
-            records(rows(snapshot, "evidence").iter().map(|e| {
-                json!([
-                    edges[field(e, "relationshipId")],
-                    names[field(e, "ownerId")],
-                    e["provenance"],
-                    e["snippet"],
-                    e["start"],
-                    e["end"]
-                ])
-            })),
-        ),
-        (
-            "warnings",
-            records(rows(&snapshot["diagnostics"], "warnings").iter().cloned()),
-        ),
-        (
-            "unresolved",
-            records(
-                rows(&snapshot["diagnostics"], "unresolved")
-                    .iter()
-                    .map(|d| {
-                        let mut candidates: Vec<_> = d["candidateIds"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|id| names[id.as_str().unwrap()].to_string())
-                            .collect();
-                        candidates.sort_unstable();
-                        json!([
-                            names[field(d, "ownerId")],
-                            d["identifier"],
-                            d["reason"],
-                            d["snippet"],
-                            candidates
-                        ])
-                    }),
-            ),
-        ),
-    ])
-}
-
-fn compare(category: &str, want: &Records, actual: &Records, allow_extra: bool) {
-    let mut differences = Vec::new();
-    for (row, count) in want {
-        let got = actual.get(row).copied().unwrap_or_default();
-        if *count > got {
-            differences.push(format!("missing {} x {row}", count - got));
-        }
-    }
-    if !allow_extra {
-        for (row, count) in actual {
-            let wanted = want.get(row).copied().unwrap_or_default();
-            if *count > wanted {
-                differences.push(format!("extra {} x {row}", count - wanted));
+            if key == "unresolved" {
+                let mut ids = Vec::new();
+                for id in row["candidateIds"].as_array().into_iter().flatten() {
+                    ids.push(&names[id.as_str().unwrap()]);
+                }
+                ids.sort_by_cached_key(|id| id.to_string());
+                item["candidateIds"] = json!(ids);
+            }
+            records.push((key, item.to_string()));
+            if key == "relationships" {
+                assert!(names.insert(field(row, "id"), item).is_none());
             }
         }
     }
-    assert!(
-        differences.is_empty(),
-        "{category} ({} differences):\n{}",
-        differences.len(),
-        differences
-            .iter()
-            .take(6)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+    records.sort_unstable();
+    records
 }
 
 fn add_not_null_constraints(snapshot: &mut Value, explicit: &[(&str, &str, &str)]) {
@@ -343,135 +274,48 @@ fn add_not_null_constraints(snapshot: &mut Value, explicit: &[(&str, &str, &str)
     }
 }
 
-fn compare_regression(expected: &Value, actual: &Value) {
-    // The historical fixture predates exact call locations, whole-row reads,
-    // and the dedicated dependency edge for an index INCLUDE column.
-    let mut stable = expected.clone();
-    let names = endpoint_names(expected);
-    let changed_edges: Vec<_> = rows(expected, "relationships")
-        .iter()
-        .filter(|e| {
-            let source = &names[field(e, "source")];
-            let target = &names[field(e, "target")];
-            e["kind"] == "reads" && source[1] == "index" && target[1] == "payload"
-        })
-        .map(|e| field(e, "id"))
-        .collect();
-    assert_eq!(changed_edges.len(), 1);
-    let changed_calls = [
-        "log_order()",
-        "recalculate_totals(report_id uuid)",
-        "child_summary",
-    ];
-    stable["relationships"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|e| !changed_edges.contains(&field(e, "id")));
-    stable["evidence"].as_array_mut().unwrap().retain(|e| {
-        let edge = field(e, "relationshipId");
-        let owner = &names[field(e, "ownerId")];
-        !changed_edges.contains(&edge)
-            && !(edge.starts_with("calls|") && changed_calls.contains(&owner[2].as_str().unwrap()))
-    });
-    let want = normalize(&stable);
-    let got = normalize(actual);
-    for category in ["objects", "columns", "definitions"] {
-        compare(category, &want[category], &got[category], false);
-    }
-    for category in ["relationships", "evidence"] {
-        compare(category, &want[category], &got[category], true);
-    }
-    assert_eq!(
-        actual["diagnostics"],
-        json!({"warnings": [], "unresolved": []})
-    );
-    assert_edge(
-        actual,
-        "public",
-        "ambiguous_sum_call()",
-        "public",
-        "child_sum()",
-        "calls",
-        "parsed",
-    );
-    assert_edge(
-        actual,
-        "public",
-        "index_cover_lookup_idx",
-        "public",
-        "index_cover.payload",
-        "depends-on",
-        "catalog",
-    );
-    for column in [
-        "id",
-        "payroll_report_id",
-        "employee_id",
-        "payroll_paycode_id",
-        "amount",
-    ] {
-        assert_edge(
-            actual,
-            "payroll",
-            "recalculate_totals(report_id uuid)",
-            "payroll",
-            &format!("report_entry.{column}"),
-            "reads",
-            "parsed",
-        );
-    }
-    let names = endpoint_names(actual);
-    for column in rows(actual, "columns")
-        .iter()
-        .filter(|c| names[field(c, "objectId")] == json!(["public", "table", "orders"]))
-    {
-        assert_edge(
-            actual,
-            "public",
-            "log_order()",
-            "public",
-            &format!("orders.{}", field(column, "name")),
-            "reads",
-            "parsed",
-        );
-    }
-}
-
-fn assert_edge(
-    snapshot: &Value,
-    source_schema: &str,
-    source: &str,
-    target_schema: &str,
-    target: &str,
-    kind: &str,
-    provenance: &str,
-) {
+fn column_targets(snapshot: &Value, source: Value, kind: &str, provenance: &str) -> Vec<String> {
     let names = endpoint_names(snapshot);
     assert!(
-        rows(snapshot, "relationships").iter().any(|edge| {
-            let matches = |key, schema, name| {
-                let endpoint = &names[field(edge, key)];
-                if endpoint[0].is_array() {
-                    endpoint[0][0] == schema
-                        && format!(
-                            "{}.{}",
-                            endpoint[0][2].as_str().unwrap(),
-                            endpoint[1].as_str().unwrap()
-                        ) == name
-                } else {
-                    endpoint[0] == schema && endpoint[2] == name
-                }
-            };
-            edge["kind"] == kind
-                && edge["provenance"] == provenance
-                && matches("source", source_schema, source)
-                && matches("target", target_schema, target)
-        }),
-        "missing {provenance} {kind} edge from {source_schema}.{source} to {target_schema}.{target}"
+        names.values().any(|name| *name == source),
+        "missing {source}"
     );
+    let mut targets = Vec::new();
+    for edge in rows(snapshot, "relationships") {
+        if edge["kind"] == kind
+            && edge["provenance"] == provenance
+            && names[field(edge, "source")] == source
+        {
+            let target = &names[field(edge, "target")];
+            targets.push(format!(
+                "{}.{}.{}",
+                target[0][0].as_str().unwrap(),
+                target[0][2].as_str().unwrap(),
+                target[1].as_str().unwrap()
+            ));
+        }
+    }
+    targets.sort_unstable();
+    targets
 }
 
-fn fixture(name: &str, dir: &Path, golden: &str, explicit_not_null: &[(&str, &str, &str)]) {
+fn lineage(snapshot: &Value, schema: &str, view: &str, column: &str) -> Vec<String> {
+    column_targets(
+        snapshot,
+        json!([[schema, "view", view], column]),
+        "selects",
+        "parsed",
+    )
+}
+
+fn fixture(name: &str, explicit_not_null: &[(&str, &str, &str)]) {
+    let base = if name == "regression" {
+        "test/fixtures"
+    } else {
+        "examples"
+    };
+    let dir = root().join(base).join(name);
+    let golden = format!("{name}.pgviz.json");
     let mut db = Database::new();
     db.sql(&std::fs::read_to_string(dir.join("schema.sql")).unwrap());
     if name == "routines" {
@@ -480,24 +324,14 @@ fn fixture(name: &str, dir: &Path, golden: &str, explicit_not_null: &[(&str, &st
                 INSERT INTO ledger.entries VALUES (1,2.345,'unused');
                 CALL ledger.post_deltas(1,NULL);",
         );
-        let result = db
-            .client
-            .as_mut()
-            .unwrap()
-            .query_one(
-                "SELECT a.balance::float8, j.previous_balance::float8
-                 FROM ledger.accounts a JOIN ledger.journal j ON j.account_id=a.id",
-                &[],
-            )
-            .unwrap();
+        let result = db.query_one(
+            "SELECT a.balance::float8, j.previous_balance::float8
+             FROM ledger.accounts a JOIN ledger.journal j ON j.account_id=a.id",
+        );
         assert_eq!((result.get(0), result.get(1)), (12.35_f64, 10.0_f64));
         db.sql("CALL ledger.post_deltas(1,'ledger.pending');");
         let delta: f64 = db
-            .client
-            .as_mut()
-            .unwrap()
-            .query_one("SELECT delta::float8 FROM ledger.pending", &[])
-            .unwrap()
+            .query_one("SELECT delta::float8 FROM ledger.pending")
             .get(0);
         assert_eq!(delta, 2.35);
     }
@@ -511,15 +345,12 @@ fn fixture(name: &str, dir: &Path, golden: &str, explicit_not_null: &[(&str, &st
     if db.major >= 18 {
         add_not_null_constraints(&mut expected, explicit_not_null);
     }
-    if name == "regression" {
-        compare_regression(&expected, &actual);
-    } else {
-        let want = normalize(&expected);
-        let got = normalize(&actual);
-        for (category, records) in &want {
-            compare(category, records, &got[category], false);
-        }
+    let want = normalize(&expected);
+    let got = normalize(&actual);
+    for (a, b) in want.iter().zip(&got) {
+        assert_eq!(a, b);
     }
+    assert_eq!(want.len(), got.len(), "snapshot row count");
 
     let export = temp.path().join("structure only.pgviz.json");
     run(cli()
@@ -599,34 +430,19 @@ fn index_capture_uses_builtin_strpos() {
 #[test]
 #[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
 fn simple_fixture() {
-    fixture(
-        "simple",
-        &root().join("examples/simple"),
-        "simple.pgviz.json",
-        &[],
-    );
+    fixture("simple", &[]);
 }
 
 #[test]
 #[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
 fn commerce_fixture() {
-    fixture(
-        "commerce",
-        &root().join("examples/commerce"),
-        "commerce.pgviz.json",
-        &[("identity", "tenants", "name")],
-    );
+    fixture("commerce", &[("identity", "tenants", "name")]);
 }
 
 #[test]
 #[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
 fn routines_fixture() {
-    fixture(
-        "routines",
-        &root().join("examples/routines"),
-        "routines.pgviz.json",
-        &[],
-    );
+    fixture("routines", &[]);
 }
 
 #[test]
@@ -634,8 +450,6 @@ fn routines_fixture() {
 fn regression_fixture() {
     fixture(
         "regression",
-        &root().join("test/fixtures/regression"),
-        "expected.pgviz.json",
         &[
             ("public", "customers", "name"),
             ("public", "orders", "customer_id"),
@@ -647,31 +461,6 @@ fn regression_fixture() {
             ("payroll", "report_entry", "amount"),
         ],
     );
-}
-
-fn assert_lineage(snapshot: &Value, schema: &str, view: &str, column: &str, expected: &[&str]) {
-    let names = endpoint_names(snapshot);
-    let source = json!([[schema, "view", view], column]);
-    assert!(names.values().any(|name| *name == source));
-    let mut actual: Vec<_> = rows(snapshot, "relationships")
-        .iter()
-        .filter(|e| {
-            e["kind"] == "selects"
-                && e["provenance"] == "parsed"
-                && names[field(e, "source")] == source
-        })
-        .map(|e| {
-            let target = &names[field(e, "target")];
-            format!(
-                "{}.{}.{}",
-                target[0][0].as_str().unwrap(),
-                target[0][2].as_str().unwrap(),
-                target[1].as_str().unwrap()
-            )
-        })
-        .collect();
-    actual.sort_unstable();
-    assert_eq!(actual, expected, "{schema}.{view}.{column} lineage");
 }
 
 #[test]
@@ -704,19 +493,22 @@ fn mixed_view_lineage_and_evidence() {
         ("latest", "amount", "public.items.amount"),
         ("totals", "total", "public.items.amount"),
     ] {
-        assert_lineage(&snapshot, "public", view, column, &[input]);
+        assert_eq!(
+            lineage(&snapshot, "public", view, column),
+            [input],
+            "{view}.{column}"
+        );
     }
-    assert_edge(
-        &snapshot,
-        "public",
-        "page.amount",
-        "public",
-        "items.amount",
-        "selects",
-        "parsed",
+    let page = json!(["public", "matview", "page"]);
+    assert!(
+        column_targets(&snapshot, json!([page, "amount"]), "selects", "parsed")
+            .iter()
+            .any(|id| id == "public.items.amount")
     );
-    assert_edge(
-        &snapshot, "public", "page", "public", "items.id", "selects", "catalog",
+    assert!(
+        column_targets(&snapshot, page, "selects", "catalog")
+            .iter()
+            .any(|id| id == "public.items.id")
     );
     let names = endpoint_names(&snapshot);
     let page = rows(&snapshot, "definitions")
@@ -773,6 +565,12 @@ fn cardinality_lineage() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = db.scan(&dir.path().join("cardinality.json"), &[]);
     let n: &[&str] = &["public.inputs.n"];
+    let all = &[
+        "public.inputs.doc",
+        "public.inputs.id",
+        "public.inputs.n",
+        "public.inputs.xs",
+    ];
     for (view, column, expected) in [
         ("exists_test", "ranged", n),
         ("exists_test", "target", n),
@@ -791,28 +589,14 @@ fn cardinality_lineage() {
         ("ties_test", "tied", n),
         ("distinct_on_test", "distinct_rank", n),
         ("distinct_on_test", "no_offset", &[]),
-        (
-            "set_method_test",
-            "dot_method",
-            &[
-                "public.inputs.doc",
-                "public.inputs.id",
-                "public.inputs.n",
-                "public.inputs.xs",
-            ],
-        ),
-        (
-            "set_method_test",
-            "indirect_method",
-            &[
-                "public.inputs.doc",
-                "public.inputs.id",
-                "public.inputs.n",
-                "public.inputs.xs",
-            ],
-        ),
+        ("set_method_test", "dot_method", all),
+        ("set_method_test", "indirect_method", all),
     ] {
-        assert_lineage(&snapshot, "public", view, column, expected);
+        assert_eq!(
+            lineage(&snapshot, "public", view, column),
+            expected,
+            "{view}.{column}"
+        );
     }
 }
 
@@ -827,28 +611,16 @@ fn routines_and_unicode_lineage() {
         snapshot["diagnostics"],
         json!({"warnings": [], "unresolved": []})
     );
-    assert_edge(
-        &snapshot,
-        "track",
-        "sql_log(IN text)",
-        "track",
-        "events.Actor 🗺",
-        "inserts",
-        "parsed",
+    let procedure = json!(["track", "procedure", "sql_log(IN text)"]);
+    let inserts = column_targets(&snapshot, procedure, "inserts", "parsed");
+    assert!(inserts.iter().any(|id| id == "track.events.Actor 🗺"));
+    assert_eq!(
+        lineage(&snapshot, "reports", "recent", "person"),
+        ["reports.people.id"]
     );
-    assert_lineage(
-        &snapshot,
-        "reports",
-        "recent",
-        "person",
-        &["reports.people.id"],
-    );
-    assert_lineage(
-        &snapshot,
-        "reports",
-        "recent",
-        "happened",
-        &["track.events.when"],
+    assert_eq!(
+        lineage(&snapshot, "reports", "recent", "happened"),
+        ["track.events.when"]
     );
 }
 
@@ -898,13 +670,7 @@ fn modern_postgres_lineage() {
     }
     for &(signature, language, body, expected) in &cases {
         db.sql(&format!("CREATE FUNCTION dialect.{signature} RETURNS SETOF int LANGUAGE {language} AS $$ {body} $$"));
-        let value: i32 = db
-            .client
-            .as_mut()
-            .unwrap()
-            .query_one(&format!("SELECT dialect.{signature}"), &[])
-            .unwrap()
-            .get(0);
+        let value: i32 = db.query_one(&format!("SELECT dialect.{signature}")).get(0);
         assert_eq!(value, expected, "{signature} result");
     }
     let dir = tempfile::tempdir().unwrap();
@@ -913,36 +679,19 @@ fn modern_postgres_lineage() {
         snapshot["diagnostics"],
         json!({"warnings": [], "unresolved": []})
     );
-    assert_lineage(
-        &snapshot,
-        "public",
-        "json_fields",
-        "one",
-        &["public.inputs.doc"],
+    let both = ["public.inputs.cutoff", "public.inputs.doc"];
+    assert_eq!(
+        lineage(&snapshot, "public", "json_fields", "one"),
+        ["public.inputs.doc"]
     );
-    assert_lineage(
-        &snapshot,
-        "public",
-        "json_fields",
-        "two",
-        &["public.inputs.cutoff", "public.inputs.doc"],
-    );
-    assert_lineage(
-        &snapshot,
-        "public",
-        "json_rows",
-        "present",
-        &["public.inputs.cutoff", "public.inputs.doc"],
-    );
+    assert_eq!(lineage(&snapshot, "public", "json_fields", "two"), both);
+    assert_eq!(lineage(&snapshot, "public", "json_rows", "present"), both);
     for (signature, _, _, _) in cases {
-        assert_edge(
-            &snapshot,
-            "dialect",
-            signature,
-            "dialect",
-            "orders.total",
-            "reads",
-            "parsed",
+        let routine = json!(["dialect", "function", signature]);
+        let reads = column_targets(&snapshot, routine, "reads", "parsed");
+        assert!(
+            reads.iter().any(|id| id == "dialect.orders.total"),
+            "{signature}"
         );
     }
 }
