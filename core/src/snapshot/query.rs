@@ -169,11 +169,12 @@ pub(super) fn endpoint<'a, V: JsonValue>(
     if column {
         let mut names = column_names(selector, worker)?;
         let lookup = |[schema, table, column]: &[String; 3]| {
-            rows(s, "columns").iter().rev().find(|&c| {
+            rows(s, "columns").iter().rfind(|&c| {
+                if field(c, "name") != column {
+                    return false;
+                }
                 let parent = labels.objects[field(c, "objectId")];
-                field(parent, "schema") == schema
-                    && field(parent, "name") == table
-                    && field(c, "name") == column
+                field(parent, "schema") == schema && field(parent, "name") == table
             })
         };
         let mut found = lookup(&names);
