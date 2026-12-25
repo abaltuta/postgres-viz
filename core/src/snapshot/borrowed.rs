@@ -93,7 +93,8 @@ impl<'a> Index<&str> for Node<'a> {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Node<'_>> {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let input = std::str::from_utf8(bytes).map_err(de::Error::custom)?;
+    let mut deserializer = serde_json::Deserializer::from_str(input);
     let snapshot = Seed(Some(Record::Snapshot)).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(snapshot)
