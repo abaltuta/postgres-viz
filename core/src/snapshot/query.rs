@@ -200,8 +200,10 @@ pub(super) fn endpoint<'a, V: JsonValue>(
             .ok_or("invalid object ID selector")?;
         return labels.objects.get(id.as_str()).copied().ok_or_else(missing);
     }
+    let quoted = selector.contains('"');
     let mut matches = rows(s, "objects")
         .iter()
+        .filter(|&o| quoted || selector.ends_with(field(o, "name")))
         .filter(|o| labels.label(o, None) == selector);
     let object = matches.next().ok_or_else(missing)?;
     if let Some(other) = matches.next() {
