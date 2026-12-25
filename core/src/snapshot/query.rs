@@ -93,42 +93,44 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
         return Err("find requires --file and one non-empty search term".into());
     }
     let labels = Labels::new(s);
-    let names: HashMap<_, _> = labels
-        .objects
-        .iter()
-        .map(|(&id, &row)| (id, labels.label(row, None)))
-        .collect();
+    let objects = rows(s, "objects");
+    let names: Vec<_> = objects.iter().map(|row| labels.label(row, None)).collect();
+    drop(labels);
     let mut duplicates = HashMap::with_capacity(names.len());
-    for label in names.values() {
+    for label in &names {
         *duplicates.entry(label.as_str()).or_insert(0) += 1;
     }
     let mut folded_query = String::new();
     let term = fold(query, &mut folded_query);
     let mut folded = String::new();
     let mut matches = Vec::new();
-    for row in rows(s, "objects") {
-        let id = field(row, "id");
-        let label = &names[id];
+    for (row, label) in objects.iter().zip(&names) {
         if fold(label, &mut folded).contains(term)
             || fold(field(row, "name"), &mut folded).contains(term)
         {
             let selector = if duplicates[label.as_str()] > 1 {
-                format!("@id:{}", json_string(id))
+                Cow::Owned(format!("@id:{}", json_string(field(row, "id"))))
             } else {
-                label.clone()
+                Cow::Borrowed(label.as_str())
             };
             matches.push((selector, field(row, "kind")));
         }
     }
-    let mut label = String::new();
-    for column in rows(s, "columns") {
-        let parent = &names[field(column, "objectId")];
-        let name = field(column, "name");
-        label.clear();
-        label.push_str(parent);
-        push_qualified_name(&mut label, name);
-        if fold(&label, &mut folded).contains(term) || fold(name, &mut folded).contains(term) {
-            matches.push((label.clone(), "column"));
+    drop(duplicates);
+    let columns = rows(s, "columns");
+    if !columns.is_empty() {
+        let ids = objects.iter().map(|row| field(row, "id"));
+        let parents: HashMap<_, _> = ids.zip(&names).collect();
+        let mut label = String::new();
+        for column in columns {
+            let parent = parents[field(column, "objectId")];
+            let name = field(column, "name");
+            label.clear();
+            label.push_str(parent);
+            push_qualified_name(&mut label, name);
+            if fold(&label, &mut folded).contains(term) || fold(name, &mut folded).contains(term) {
+                matches.push((Cow::Owned(label.clone()), "column"));
+            }
         }
     }
     matches.sort_unstable();
