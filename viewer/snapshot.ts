@@ -96,11 +96,11 @@ function assertValid(value: unknown, message: string): asserts value {
   }
 }
 
-function requireObject(value: unknown, field: string): Record<string, unknown> {
-  // JavaScript reports both null and arrays as objects, but snapshot records need named fields.
-  const isNonNullObject = value !== null && typeof value === "object";
-  const isRecord = isNonNullObject && !Array.isArray(value);
-  assertValid(isRecord, field + " must be an object");
+function requireObject(value: unknown, field: string, index?: number): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    const path = index === undefined ? field : field + "[" + index + "]";
+    throw new Error("Invalid snapshot: " + path + " must be an object");
+  }
   return value as Record<string, unknown>;
 }
 
@@ -121,7 +121,7 @@ function requireObjectArray(obj: Record<string, unknown>, field: string) {
   const value = obj[field];
   assertValid(Array.isArray(value), field + " must be an array");
   for (let i = 0; i < value.length; i++) {
-    requireObject(value[i], field + "[" + i + "]");
+    requireObject(value[i], field, i);
   }
   return value as Record<string, unknown>[];
 }
@@ -225,8 +225,9 @@ export function readSnapshot(value: unknown): Snapshot {
     const id = requireString(c, "id");
     registerUniqueId(id, ids);
     const owner = requireKnownId(c, "objectId", objects);
+    const ownerKind = objects.get(owner);
     assertValid(
-      relationKinds.some((kind) => kind === objects.get(owner)),
+      relationKinds.some((kind) => kind === ownerKind),
       "column owner must be a relation: " + owner,
     );
     columns.set(id, owner);

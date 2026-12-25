@@ -59,7 +59,8 @@ export class SnapshotIndex {
     this.columnsByObject = columnsByObject;
     this.columnNames = columnNames;
     const object = (id: string) => columns.get(id)?.objectId ?? id;
-    const pairs = new Map<string, Pair>();
+    const pairs: Pair[] = [];
+    const bySource = new Map<string, Map<string, Relationship[]>>();
     for (const edge of snapshot.relationships) {
       append(this.incoming, edge.target, edge);
       append(this.outgoing, edge.source, edge);
@@ -73,16 +74,19 @@ export class SnapshotIndex {
       const source = object(edge.source);
       const target = object(edge.target);
       if (source !== target) {
-        const key = JSON.stringify([source, target]);
-        const pair = pairs.get(key);
-        if (pair) {
-          pair.relationships.push(edge);
-        } else {
-          pairs.set(key, { source, target, relationships: [edge] });
+        let targets = bySource.get(source);
+        if (!targets) {
+          bySource.set(source, (targets = new Map()));
         }
+        let relationships = targets.get(target);
+        if (!relationships) {
+          targets.set(target, (relationships = []));
+          pairs.push({ source, target, relationships });
+        }
+        relationships.push(edge);
       }
     }
-    this.objectPairs = [...pairs.values()];
+    this.objectPairs = pairs;
     for (const edges of this.keys.values()) {
       edges.sort((a, b) => a.position! - b.position!);
     }
