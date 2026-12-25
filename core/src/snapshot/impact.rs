@@ -4,6 +4,7 @@ use super::{
     rows,
 };
 use crate::wire::{json_string, value::JsonValue};
+use serde::Serializer;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
@@ -181,6 +182,7 @@ pub(super) fn impact(
         (links, truncated, false)
     };
 
+    drop(adjacency);
     let mut report = json!({
         "database": field(snapshot, "database"),
         "direction": direction,
@@ -209,15 +211,32 @@ pub(super) fn impact(
     if !json_output {
         return Ok(text_report(&report, &links, label));
     }
-    let links = links.into_iter().map(|(edge, distance)| {
+    let mut links = links.into_iter().map(|(edge, distance)| {
         let mut link = edge.to_value();
         link["sourceName"] = Value::String(label(field(edge, "source")));
         link["targetName"] = Value::String(label(field(edge, "target")));
         link["distance"] = json!(distance);
         link
     });
-    report["links"] = Value::Array(links.collect());
-    Ok(serde_json::to_string(&report).unwrap() + "\n")
+    // Keep the report's key order without retaining every expanded link.
+    report["links"] = Value::Null;
+    let mut out = vec![b'{'];
+    for (i, (key, value)) in report.as_object().unwrap().iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, key).unwrap();
+        out.push(b':');
+        if key == "links" {
+            serde_json::Serializer::new(&mut out)
+                .collect_seq(&mut links)
+                .unwrap();
+        } else {
+            serde_json::to_writer(&mut out, value).unwrap();
+        }
+    }
+    out.extend_from_slice(b"}\n");
+    Ok(String::from_utf8(out).unwrap())
 }
 
 fn shortest_path<'a, 'data>(

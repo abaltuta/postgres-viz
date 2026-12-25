@@ -47,7 +47,7 @@ impl<'a, V: JsonValue> Labels<'a, V> {
         self.objects.get(id).map_or("column", |o| field(*o, "kind"))
     }
 
-    fn object(&self, row: &V) -> String {
+    fn label(&self, row: &V, column: Option<&str>) -> String {
         let kind = field(row, "kind");
         let name = field(row, "name");
         let (raw, args) = if matches!(kind, "procedure" | "function") {
@@ -56,7 +56,8 @@ impl<'a, V: JsonValue> Labels<'a, V> {
             (name, "")
         };
         let schema = field(row, "schema");
-        let mut label = String::with_capacity(schema.len() + name.len() + 1);
+        let suffix = column.map_or(0, |name| name.len() + 1);
+        let mut label = String::with_capacity(schema.len() + name.len() + 1 + suffix);
         match row["parentId"].as_str().and_then(|id| self.objects.get(id)) {
             Some(&parent) if matches!(kind, "constraint" | "trigger" | "policy") => {
                 push_identifier(&mut label, field(parent, "schema"));
@@ -66,17 +67,18 @@ impl<'a, V: JsonValue> Labels<'a, V> {
         }
         push_qualified_name(&mut label, raw);
         label.push_str(args);
+        if let Some(column) = column {
+            push_qualified_name(&mut label, column);
+        }
         label
     }
 
     pub(super) fn endpoint(&self, id: &str, columns: &HashMap<&str, &V>) -> String {
         if let Some(&column) = columns.get(id) {
             let parent = self.objects[field(column, "objectId")];
-            let mut label = self.object(parent);
-            push_qualified_name(&mut label, field(column, "name"));
-            label
+            self.label(parent, Some(field(column, "name")))
         } else {
-            self.object(self.objects[id])
+            self.label(self.objects[id], None)
         }
     }
 }
@@ -94,7 +96,7 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
     let names: HashMap<_, _> = labels
         .objects
         .iter()
-        .map(|(&id, &row)| (id, labels.object(row)))
+        .map(|(&id, &row)| (id, labels.label(row, None)))
         .collect();
     let mut duplicates = HashMap::with_capacity(names.len());
     for label in names.values() {
@@ -191,7 +193,7 @@ pub(super) fn endpoint<'a, V: JsonValue>(
     }
     let mut matches = rows(s, "objects")
         .iter()
-        .filter(|o| labels.object(o) == selector);
+        .filter(|o| labels.label(o, None) == selector);
     let object = matches.next().ok_or_else(missing)?;
     if let Some(other) = matches.next() {
         return Err(format!(
