@@ -196,15 +196,15 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
     let relationship_rows = rows(s, "relationships");
     let definition_rows = rows(s, "definitions");
     let evidence_rows = rows(s, "evidence");
-    enum Identifier<'a> {
+    enum Identifier<T> {
         Object,
         Relation,
-        Constraint(&'a str),
-        Column(&'a str),
-        Relationship(&'a str),
+        Constraint(T),
+        Column(T),
+        Relationship(T),
         Evidence,
     }
-    impl Identifier<'_> {
+    impl<T> Identifier<T> {
         fn is_object(&self) -> bool {
             matches!(self, Self::Object | Self::Relation | Self::Constraint(_))
         }
@@ -221,7 +221,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
         let kind = field(o, "kind");
         let entry = match kind {
             "table" | "foreign" | "view" | "matview" => Identifier::Relation,
-            "constraint" => Identifier::Constraint(field(o, "parentId")),
+            "constraint" => Identifier::Constraint(o),
             _ => Identifier::Object,
         };
         if id.is_empty() || ids.insert(id, entry).is_some() || !OBJECT_KINDS.contains(&kind) {
@@ -249,7 +249,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
         let owner = field(c, "objectId");
         let pos = number(&c["position"]).unwrap();
         if id.is_empty()
-            || ids.insert(id, Identifier::Column(owner)).is_some()
+            || ids.insert(id, Identifier::Column(c)).is_some()
             || !matches!(ids.get(owner), Some(Identifier::Relation))
             || pos < 1
         {
@@ -282,11 +282,14 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
     let mut fks: HashMap<&str, (&str, HashSet<i64>)> = HashMap::new();
     for r in relationship_rows {
         let id = field(r, "id");
-        let (source, target, kind) = (field(r, "source"), field(r, "target"), field(r, "kind"));
+        let duplicate = ids.insert(id, Identifier::Relationship(r)).is_some();
+        let source = ids.get(field(r, "source"));
+        let target = ids.get(field(r, "target"));
+        let kind = field(r, "kind");
         if id.is_empty()
-            || ids.insert(id, Identifier::Relationship(source)).is_some()
-            || !ids.get(source).is_some_and(Identifier::is_endpoint)
-            || !ids.get(target).is_some_and(Identifier::is_endpoint)
+            || duplicate
+            || !source.is_some_and(Identifier::is_endpoint)
+            || !target.is_some_and(Identifier::is_endpoint)
             || !origin(r)
             || !EDGE_KINDS.contains(&kind)
         {
@@ -295,21 +298,20 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
         if kind == "fk" {
             let constraint = field(r, "constraintId");
             let (
-                Some(Identifier::Constraint(parent)),
+                Some(Identifier::Constraint(key)),
                 Some(Identifier::Column(a)),
                 Some(Identifier::Column(b)),
-            ) = (ids.get(constraint), ids.get(source), ids.get(target))
+            ) = (ids.get(constraint), source, target)
             else {
                 return Err(format!("invalid foreign key {}", wire::json_string(id)));
             };
             let pos = number(&r["position"]).unwrap_or(0);
-            let (first, seen) = fks
-                .entry(constraint)
-                .or_insert_with(|| (*b, HashSet::new()));
-            if parent != a || pos < 1 {
+            if field(*key, "parentId") != field(*a, "objectId") || pos < 1 {
                 return Err(format!("invalid foreign key {}", wire::json_string(id)));
             }
-            if first != b || !seen.insert(pos) {
+            let owner = field(*b, "objectId");
+            let (first, seen) = fks.entry(constraint).or_insert((owner, HashSet::new()));
+            if *first != owner || !seen.insert(pos) {
                 return Err(format!(
                     "invalid foreign key mapping {}",
                     wire::json_string(constraint)
@@ -342,7 +344,7 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
             || len.is_none()
             || !matches!(
                 ids.get(field(e, "relationshipId")),
-                Some(Identifier::Relationship(source)) if *source == owner
+                Some(Identifier::Relationship(r)) if field(*r, "source") == owner
             )
             || !origin(e)
         {
