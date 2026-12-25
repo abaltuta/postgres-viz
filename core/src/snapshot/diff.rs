@@ -54,7 +54,7 @@ impl fmt::Display for Object<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct ColumnName<'a> {
-    owner: Object<'a>,
+    owner: &'a Object<'a>,
     name: &'a str,
 }
 
@@ -88,7 +88,7 @@ impl fmt::Display for Column<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(untagged)]
 enum Endpoint<'a> {
-    Object(Object<'a>),
+    Object(&'a Object<'a>),
     Column(ColumnName<'a>),
 }
 
@@ -107,7 +107,7 @@ struct Relationship<'a> {
     target: Endpoint<'a>,
     kind: &'a str,
     provenance: &'a str,
-    constraint: Option<Object<'a>>,
+    constraint: Option<&'a Object<'a>>,
     position: Option<i64>,
 }
 
@@ -170,14 +170,14 @@ impl fmt::Display for Coverage {
 }
 
 struct Graph<'a> {
-    objects: BTreeSet<Object<'a>>,
+    objects: BTreeSet<&'a Object<'a>>,
     columns: Vec<Column<'a>>,
     relationships: Vec<Relationship<'a>>,
-    definitions: BTreeMap<Object<'a>, &'a str>,
+    definitions: BTreeMap<&'a Object<'a>, &'a str>,
 }
 
 impl<'a> Graph<'a> {
-    fn new(snapshot: &'a Node<'_>, side: &str) -> Result<Self, String> {
+    fn index_objects(snapshot: &'a Node<'_>) -> HashMap<&'a str, Object<'a>> {
         let object_rows = rows(snapshot, "objects");
         let mut objects_by_id: HashMap<_, _> = object_rows
             .iter()
@@ -195,20 +195,28 @@ impl<'a> Graph<'a> {
                 objects_by_id.get_mut(field(row, "id")).unwrap().parent = Some(parent);
             }
         }
-        let objects: BTreeSet<_> = objects_by_id.values().copied().collect();
+        objects_by_id
+    }
+
+    fn new(
+        snapshot: &'a Node<'_>,
+        objects_by_id: &'a HashMap<&'a str, Object<'a>>,
+        side: &str,
+    ) -> Result<Self, String> {
+        let objects: BTreeSet<_> = objects_by_id.values().collect();
         if objects.len() != objects_by_id.len() {
             return Err(format!("{side} snapshot has ambiguous object identities"));
         }
 
-        let mut endpoints: HashMap<_, _> = objects_by_id
-            .iter()
-            .map(|(&id, &object)| (id, Endpoint::Object(object)))
-            .collect();
         let column_rows = rows(snapshot, "columns");
+        let mut endpoints = HashMap::with_capacity(objects.len() + column_rows.len());
+        for (&id, object) in objects_by_id {
+            endpoints.insert(id, Endpoint::Object(object));
+        }
         let mut columns = Vec::with_capacity(column_rows.len());
         for row in column_rows {
             let name = ColumnName {
-                owner: objects_by_id[field(row, "objectId")],
+                owner: &objects_by_id[field(row, "objectId")],
                 name: field(row, "name"),
             };
             endpoints.insert(field(row, "id"), Endpoint::Column(name));
@@ -223,10 +231,11 @@ impl<'a> Graph<'a> {
             return Err(format!("{side} snapshot has ambiguous column identities"));
         }
 
-        let mut relationships = Vec::new();
-        for row in rows(snapshot, "relationships") {
+        let relationship_rows = rows(snapshot, "relationships");
+        let mut relationships = Vec::with_capacity(relationship_rows.len());
+        for row in relationship_rows {
             let constraint = match row["constraintId"].as_str().filter(|id| !id.is_empty()) {
-                Some(id) => Some(*objects_by_id.get(id).ok_or_else(|| {
+                Some(id) => Some(objects_by_id.get(id).ok_or_else(|| {
                     format!("{side} snapshot has an unknown relationship constraint")
                 })?),
                 None => None,
@@ -245,14 +254,14 @@ impl<'a> Graph<'a> {
 
         let mut definitions: BTreeMap<_, _> = rows(snapshot, "definitions")
             .iter()
-            .map(|row| (objects_by_id[field(row, "ownerId")], field(row, "sql")))
+            .map(|row| (&objects_by_id[field(row, "ownerId")], field(row, "sql")))
             .collect();
         // The catalog stores pg_get_constraintdef in detail instead of sql.
-        for row in object_rows {
+        for row in rows(snapshot, "objects") {
             let detail = field(row, "detail");
             if field(row, "kind") == "constraint" && !matches!(detail, "" | "FOREIGN KEY") {
                 definitions
-                    .entry(objects_by_id[field(row, "id")])
+                    .entry(&objects_by_id[field(row, "id")])
                     .or_insert(detail);
             }
         }
@@ -320,8 +329,10 @@ pub fn diff(
         return Err("snapshots use different schema filters".into());
     }
 
-    let before_graph = Graph::new(&before, "before")?;
-    let after_graph = Graph::new(&after, "after")?;
+    let before_objects = Graph::index_objects(&before);
+    let before_graph = Graph::new(&before, &before_objects, "before")?;
+    let after_objects = Graph::index_objects(&after);
+    let after_graph = Graph::new(&after, &after_objects, "after")?;
     let before_coverage = Coverage::new(&before, before_graph.definitions.len());
     let after_coverage = Coverage::new(&after, after_graph.definitions.len());
     let (before, after) = (before_graph, after_graph);
