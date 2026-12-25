@@ -410,9 +410,18 @@ UNION ALL SELECT DISTINCT 'series_overload_view',jsonb_build_object('id',d.sourc
   FROM expression_links d JOIN pg_proc p ON p.oid=d.func
   JOIN pg_namespace n ON n.oid=p.pronamespace
   WHERE d.classid='pg_rewrite'::regclass AND d.refclassid='pg_proc'::regclass AND d.kind='calls' AND p.proname='generate_series'
-UNION ALL SELECT 'constraint_index',jsonb_build_object('id','k'||k.oid,'sql',pg_get_indexdef(i.indexrelid,0,true))
-  FROM cons k JOIN pg_index i ON i.indexrelid=k.conindid
-  WHERE k.contype='x' AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL)
+-- Whole-row Vars have attribute zero. Match the parent's composite type so a
+-- derived row or a different table in a policy cannot expand the parent.
+UNION ALL SELECT 'whole_predicate',jsonb_build_object('id',s.source)
+  FROM (
+    SELECT 'p'||oid AS source,polrelid AS parent,pg_catalog.concat_ws(' ',polqual,polwithcheck) AS tree FROM policies
+    UNION ALL SELECT 'g'||a.trigger_oid,t.tgrelid,t.tgqual::text FROM trigger_ancestors a
+      JOIN pg_trigger t ON t.oid=a.ancestor_oid WHERE a.parent_oid=0
+    UNION ALL SELECT e.source,e.indrelid,pg_catalog.concat_ws(' ',i.indexprs,i.indpred)
+      FROM expression_indexes e JOIN pg_index i ON i.indexrelid=e.oid
+      WHERE i.indexprs IS NOT NULL OR i.indpred IS NOT NULL
+  ) s JOIN pg_class c ON c.oid=s.parent
+  WHERE pg_catalog.strpos(s.tree,' :varattno 0 :vartype '||c.reltype||' ')>0
 UNION ALL SELECT 'routine',jsonb_build_object('id','f'||oid,'schema',nspname,'name',proname,'args',pg_get_function_identity_arguments(oid),
   'inputCount',pronargs,'defaultCount',pronargdefaults,'argModes',proargmodes,'argNames',proargnames,
   'argRelations',coalesce(args.relations,ARRAY[]::text[]),

@@ -276,7 +276,6 @@ impl Resolver<'_, '_> {
             .collect();
         let mut ids = Vec::new();
         merge_dependencies(&mut ids, slots.iter().flat_map(|slot| &slot.ids));
-        self.record_star(s, &parts, &ids);
         self.read_fields(&ids, n, &parts, false, false)?;
         if unknown {
             slots.push(Slot::default());

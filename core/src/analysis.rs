@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 mod evidence;
 pub(crate) mod parser;
-mod predicates;
 mod query;
 mod routines;
 
@@ -28,11 +27,10 @@ struct Changes {
 fn native(capture: &Capture, worker: &std::path::Path) -> Option<Changes> {
     let mut parser = parser::Parser::with_worker(capture.version, worker);
     let catalog = query::Catalog::new(capture);
-    let mut definitions = Changes::default();
-    predicates::analyze(&catalog, &mut parser, &mut definitions)?;
+    let mut definitions = catalog.predicate_edges();
     let mut changes = routines::analyze(&catalog, &mut parser)?;
-    definitions.edges.append(&mut changes.edges);
-    changes.edges = definitions.edges;
+    definitions.append(&mut changes.edges);
+    changes.edges = definitions;
     query::views(&catalog, &mut parser, &mut changes)?;
     Some(changes)
 }

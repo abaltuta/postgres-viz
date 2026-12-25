@@ -10,9 +10,6 @@ mod calls;
 mod cardinality;
 #[path = "composite.rs"]
 mod composite;
-#[path = "predicate_query.rs"]
-mod predicate_query;
-pub(super) use predicate_query::whole_predicate;
 #[path = "cte.rs"]
 mod cte;
 #[path = "dml.rs"]
@@ -166,6 +163,36 @@ impl<'c> Catalog<'c> {
             .get_or_init(|| references::Relations::new(self.capture))
     }
 
+    pub(super) fn predicate_edges(&self) -> Vec<Value> {
+        let owners: HashSet<_> = self
+            .capture
+            .metadata
+            .iter()
+            .filter(|(kind, _)| kind == "whole_predicate")
+            .map(|(_, row)| field(row, "id"))
+            .collect();
+        let mut edges = Vec::new();
+        if owners.is_empty() {
+            return edges;
+        }
+        let indexes = self.indexes();
+        for object in list(&self.capture.snapshot["objects"]) {
+            let source = field(object, "id");
+            if !owners.contains(source) {
+                continue;
+            }
+            if let Some(columns) = indexes.base.get(field(object, "parentId")) {
+                for target in columns.iter().flat_map(|column| &column.ids) {
+                    let id = format!("reads|{source}|{target}");
+                    if !indexes.existing.contains(id.as_str()) {
+                        edges.push(json!({"id":id,"kind":"reads","source":source,"target":target,"provenance":"parsed"}));
+                    }
+                }
+            }
+        }
+        edges
+    }
+
     pub(super) fn column_parent(&self, id: &str) -> Option<&'c str> {
         self.indexes().parents.get(id).copied()
     }
@@ -254,7 +281,6 @@ struct Resolver<'a, 'c> {
     whole_events: Vec<String>,
     scalar_shapes: HashMap<i64, composite::Shape>,
     calls: &'a calls::Catalog<'c>,
-    predicate_rows: Option<predicate_query::Rows>,
     catalog: &'a Catalog<'c>,
     owner: &'a Value,
     mode: Mode,
@@ -321,7 +347,6 @@ impl<'a, 'c> Resolver<'a, 'c> {
             pl: None,
             whole_events: Vec::new(),
             scalar_shapes: HashMap::new(),
-            predicate_rows: None,
             calls: catalog.calls(),
             catalog,
             owner,
@@ -366,9 +391,6 @@ impl<'a, 'c> Resolver<'a, 'c> {
         whole: bool,
         parameter: bool,
     ) -> Option<()> {
-        if self.predicate_rows.is_some() {
-            return Some(());
-        }
         if self.mode == Mode::View && whole {
             self.whole_events.extend(ids.iter().cloned());
         }

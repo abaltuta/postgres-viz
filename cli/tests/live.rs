@@ -465,6 +465,45 @@ fn regression_fixture() {
 
 #[test]
 #[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
+fn whole_row_predicates() {
+    let mut db = Database::new();
+    db.sql(
+        "
+        CREATE TABLE items(id int, price int, note text);
+        CREATE TABLE other(x int);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+        CREATE TRIGGER changed AFTER UPDATE ON items FOR EACH ROW
+            WHEN (OLD IS DISTINCT FROM NEW) EXECUTE FUNCTION touch();
+        CREATE TRIGGER single_field AFTER UPDATE ON items FOR EACH ROW
+            WHEN ((NEW.*).price > 0) EXECUTE FUNCTION touch();
+        CREATE POLICY full_row ON items USING (price > 0 AND row_to_json(items.*) IS NOT NULL);
+        CREATE POLICY nested ON items USING (EXISTS
+            (SELECT FROM (SELECT items.price, items.id) d WHERE row_to_json(d.*) IS NOT NULL));
+        CREATE POLICY unrelated ON items USING (EXISTS
+            (SELECT FROM other WHERE row_to_json(other.*) IS NOT NULL));
+    ",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = db.scan(&dir.path().join("predicates.json"), &[]);
+    let targets = |kind, name| {
+        let owner = json!(["public", kind, name, ["public", "table", "items"]]);
+        column_targets(&snapshot, owner, "reads", "parsed")
+    };
+    assert_eq!(
+        targets("trigger", "changed"),
+        ["public.items.id", "public.items.note", "public.items.price"]
+    );
+    assert_eq!(
+        targets("policy", "full_row"),
+        ["public.items.id", "public.items.note"]
+    );
+    assert!(targets("trigger", "single_field").is_empty());
+    assert!(targets("policy", "nested").is_empty());
+    assert!(targets("policy", "unrelated").is_empty());
+}
+
+#[test]
+#[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
 fn mixed_view_lineage_and_evidence() {
     let mut db = Database::new();
     let dir = tempfile::tempdir().unwrap();
