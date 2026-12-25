@@ -706,7 +706,7 @@ function catalogSections(
 
 function overview() {
   const shownGroups = visibleGroups();
-  const shownPairs = index.objectPairs.filter((p) => crossesOwners(p) && visiblePair(p));
+  const links = new Map<string, Map<string, Pair[]>>();
   const [main, aside] = layout();
   let selected: HTMLButtonElement | null;
 
@@ -718,17 +718,26 @@ function overview() {
     targetSchema = target;
     disclosures.clear();
     aside.replaceChildren();
-    schemaDetails(aside, shownPairs);
+    schemaDetails(aside, links);
   }
 
   el(main, "h2", "Schemas");
   const cards = el(main, "div", undefined, "cards");
   const kinds = [...snapshotKinds].filter((kind) => !hiddenKinds.has(kind));
   const degree = new Map<string, number>();
-  for (const p of shownPairs) {
+  for (const p of index.objectPairs) {
+    if (!crossesOwners(p) || !visiblePair(p)) {
+      continue;
+    }
     for (const id of [p.source, p.target]) {
       degree.set(id, (degree.get(id) ?? 0) + 1);
     }
+    const source = objects.get(p.source)!.schema;
+    let row = links.get(source);
+    if (!row) {
+      links.set(source, (row = new Map()));
+    }
+    append(row, objects.get(p.target)!.schema, p);
   }
 
   if (!shownGroups.size) {
@@ -778,22 +787,11 @@ function overview() {
     el(head, "th", name);
   }
 
-  const counts = new Map<string, Map<string, number>>();
-  for (const p of shownPairs) {
-    const a = objects.get(p.source)!.schema,
-      b = objects.get(p.target)!.schema;
-    if (!counts.has(a)) {
-      counts.set(a, new Map());
-    }
-    const row = counts.get(a)!;
-    row.set(b, (row.get(b) ?? 0) + 1);
-  }
-
   for (const name of shownGroups.keys()) {
     const row = el(table, "tr");
     el(row, "th", name);
     for (const target of shownGroups.keys()) {
-      const count = counts.get(name)?.get(target) ?? 0;
+      const count = links.get(name)?.get(target)?.length ?? 0;
       const b = mapButton(
         el(row, "td"),
         String(count),
@@ -803,16 +801,17 @@ function overview() {
         name === schema && targetSchema?.name === target,
       );
       b.setAttribute("aria-label", name + " depends on " + target + ", " + count + " links");
-      b.style.background =
-        "color-mix(in srgb,var(--accent) " + Math.min(count * 8, 40) + "%,var(--surface))";
+      if (count) {
+        b.style.setProperty("--link-weight", Math.min(count * 8, 40) + "%");
+      }
     }
   }
 
   selected = main.querySelector('button[aria-pressed="true"]');
-  schemaDetails(aside, shownPairs);
+  schemaDetails(aside, links);
 }
 
-function schemaDetails(aside: HTMLElement, shownPairs: Pair[]) {
+function schemaDetails(aside: HTMLElement, links: Map<string, Map<string, Pair[]>>) {
   el(aside, "h2", targetSchema === undefined ? schema : schema + " → " + targetSchema.name);
   const list = el(aside, "div", undefined, "list");
   if (targetSchema === undefined) {
@@ -820,8 +819,7 @@ function schemaDetails(aside: HTMLElement, shownPairs: Pair[]) {
       button(group, objectLabel(o, objects, false), () => openEndpoint(o.id, tabs[6]), "entry");
     });
   } else {
-    const target = targetSchema.name;
-    const matches = shownPairs.filter((p) => linksSchemas(p, schema, target));
+    const matches = links.get(schema)?.get(targetSchema.name) ?? [];
     if (matches.length) {
       targetSchema.hadLinks = true;
     }

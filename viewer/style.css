@@ -380,6 +380,10 @@ td button {
   min-inline-size: 35px;
   inline-size: 100%;
   font-variant-numeric: tabular-nums;
+
+  &[aria-pressed] {
+    background: color-mix(in srgb, var(--accent) var(--link-weight, 0%), var(--surface));
+  }
 }
 
 .compact th:not(:first-child) {
