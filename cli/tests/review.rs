@@ -218,6 +218,9 @@ fn mcp_matches_cli() {
         responses[1]["result"]["tools"][0]["name"],
         "review_migration"
     );
-    assert_eq!(responses[2]["result"]["structuredContent"], review(SQL));
+    let result = &responses[2]["result"];
+    let expected = review(SQL);
+    assert_eq!(result["structuredContent"], expected);
+    assert_eq!(result["content"][0]["text"], expected.to_string());
     assert!(responses[3]["error"].is_object() || responses[3]["result"]["isError"] == true);
 }
