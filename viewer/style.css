@@ -314,7 +314,8 @@ svg text {
 }
 
 .list {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: var(--space-xs);
   margin-block: var(--space-sm);
 }
