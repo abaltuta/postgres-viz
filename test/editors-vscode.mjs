@@ -1562,65 +1562,81 @@ const source = await loadEditorModule("editors/vscode/source.ts", { vscode });
 const openEvidence = (capture, id) =>
   source.openEvidence(source.capturedEvidence(capture, id), () => true);
 const query = "SELECT\n  id\nFROM item;";
-const querySnapshot = {
-  definitions: [{ ownerId: "inventory", sql: query }],
-  evidence: [{ ...evidence, start: query.indexOf("id"), end: query.length }],
-};
 vscode.workspace.getConfiguration = () => ({ get: () => [] });
 vscode.workspace.fs.readFile = async (target) => Buffer.from(files.get(target.path));
+
+const other = uri("/space folder/migrations/002/up.sql");
+const archivedFile = uri("/space folder/archived/up.sql");
+const schemaFile = uri("/space folder/schema.hcl");
+
+function navigation(definition, start, end = definition.length) {
+  const proof = start === undefined ? definitionEvidence : { ...evidence, start, end };
+  const capture = { definitions: [{ ownerId: "inventory", sql: definition }], evidence: [proof] };
+
+  return async (input, expected = workspaceSource, from, to) => {
+    const entries = Array.isArray(input) ? input : [[workspaceSource, input]];
+    const candidates = entries.map(([file, text]) => {
+      files.set(file.path, text);
+      return file;
+    });
+    const findFiles = vscode.workspace.findFiles;
+    vscode.workspace.findFiles = async (pattern) =>
+      candidates.filter((file) => file.path.endsWith(pattern.endsWith(".hcl") ? ".hcl" : "/up.sql"));
+    const count = shown.length;
+    try {
+      await openEvidence(capture, proof.id);
+    } finally {
+      vscode.workspace.findFiles = findFiles;
+    }
+    assert.equal(shown.length, count + 1);
+    const { document, options } = shown[count];
+    const context = entries.map(([, text]) => text).join("\n");
+    if (expected === null) {
+      assert.equal(document.uri.path, "/untitled", context);
+      assert.equal(document.getText(), definition);
+      return;
+    }
+    assert.equal(document.uri, expected, context);
+    if (to !== undefined) {
+      assert.deepEqual(options.selection, new vscode.Range(from, to), context);
+    } else if (from !== undefined) {
+      assert.equal(options.selection.start, from, context);
+    }
+  };
+}
+
+const checkSql = navigation(sql, evidence.start, evidence.end);
+const checkQuery = navigation(query, query.indexOf("id"));
+
+async function checkArchived(file, contents) {
+  const live = "-- live\n" + sql;
+  await checkSql([[file, contents]], null);
+  const start = live.indexOf(sql);
+  await checkSql([[file, contents], [workspaceSource, live]], workspaceSource,
+    start + evidence.start, start + evidence.end);
+}
+
 await test("Open SQL verifies complete captured declarations", async () => {
   const definition = "CREATE INDEX low_payment ON invoice (paid) WHERE paid < total";
-  const capture = {
-    ...snapshot,
-    definitions: [{ ownerId: "inventory", sql: definition }],
-  };
-  const other = uri("/space folder/migrations/002/up.sql");
-  const findFiles = vscode.workspace.findFiles;
-  const candidates = [workspaceSource];
-  try {
-    vscode.workspace.findFiles = async (pattern) => (pattern.endsWith("up.sql") ? candidates : []);
-    files.set(other.path, definition + ";");
-    for (const decoy of [definition + "_due;", definition + " AND total > 10;", "x" + definition]) {
-      files.set(workspaceSource.path, decoy);
-      await openEvidence(capture, definitionEvidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", decoy);
-      candidates.push(other);
-      await openEvidence(capture, definitionEvidence.id);
-      assert.equal(shown.at(-1).document.uri, other, decoy);
-      candidates.pop();
-    }
-    const prefix = "-- live\n";
-    for (const suffix of ["", ";", " /* comment */ ;", " -- comment\n", "\n\\g\n"]) {
-      files.set(workspaceSource.path, prefix + definition + suffix);
-      await openEvidence(capture, definitionEvidence.id);
-      assert.equal(shown.at(-1).document.uri, workspaceSource, suffix);
-      assert.deepEqual(
-        shown.at(-1).options.selection,
-        new vscode.Range(prefix.length, prefix.length + definition.length),
-      );
-    }
-    candidates.push(other);
-    files.set(workspaceSource.path, definition + ";");
-    await openEvidence(capture, definitionEvidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled");
-  } finally {
-    vscode.workspace.findFiles = findFiles;
+  const check = navigation(definition);
+  const second = [other, definition + ";"];
+  for (const decoy of [definition + "_due;", definition + " AND total > 10;", "x" + definition]) {
+    await check(decoy, null);
+    await check([[workspaceSource, decoy], second], other);
   }
+  const prefix = "-- live\n";
+  for (const suffix of ["", ";", " /* comment */ ;", " -- comment\n", "\n\\g\n"]) {
+    await check(prefix + definition + suffix, workspaceSource, prefix.length, prefix.length + definition.length);
+  }
+  await check([[workspaceSource, definition + ";"], second], null);
 });
 
 await test("Open SQL compares closed encoded files and dirty open text consistently", async () => {
-  const other = uri("/space folder/migrations/002/up.sql");
   const prefix = "-- café 😀\r\n";
   const contents = prefix + sql;
-  const { decode, findFiles, openTextDocument, textDocuments } = vscode.workspace;
-  const { readFile } = vscode.workspace.fs;
-  const candidates = [workspaceSource];
+  const { decode, openTextDocument, textDocuments } = vscode.workspace;
   const decoded = [];
-  let bytes;
   try {
-    vscode.workspace.findFiles = async (pattern) => (pattern.endsWith("up.sql") ? candidates : []);
-    vscode.workspace.fs.readFile = async (target) =>
-      target === workspaceSource ? bytes : readFile(target);
     vscode.workspace.decode = async (input, options) => {
       decoded.push(options.uri);
       const encoding = input[0] === 0xff ? "utf-16le" : input[0] === 0xfe ? "utf-16be" : "utf-8";
@@ -1633,38 +1649,25 @@ await test("Open SQL compares closed encoded files and dirty open text consisten
     };
     vscode.workspace.openTextDocument = async (input) =>
       input === workspaceSource ? document : openTextDocument(input);
-    files.set(other.path, sql);
-    for (bytes of [
+    for (const bytes of [
       Buffer.from("\ufeff" + contents, "utf16le"),
       Buffer.from("\ufeff" + contents, "utf16le").swap16(),
       Buffer.from("\ufeff" + contents, "utf8"),
     ]) {
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, workspaceSource);
-      assert.deepEqual(
-        shown.at(-1).options.selection,
-        new vscode.Range(prefix.length + evidence.start, prefix.length + evidence.end),
-      );
+      await checkSql(bytes, workspaceSource, prefix.length + evidence.start, prefix.length + evidence.end);
       assert.equal(decoded.at(-1), workspaceSource);
-      candidates.push(other);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled");
-      candidates.pop();
+      await checkSql([[workspaceSource, bytes], [other, sql]], null);
     }
 
-    bytes = Buffer.from("-- saved text without a declaration");
+    const saved = "-- saved text without a declaration";
     vscode.workspace.textDocuments = [document];
     decoded.length = 0;
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource);
+    await checkSql(saved);
     assert.deepEqual(decoded, []);
-    candidates.push(other);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled");
+    await checkSql([[workspaceSource, saved], [other, sql]], null);
     assert.deepEqual(decoded, [other]);
   } finally {
-    Object.assign(vscode.workspace, { decode, findFiles, openTextDocument, textDocuments });
-    vscode.workspace.fs.readFile = readFile;
+    Object.assign(vscode.workspace, { decode, openTextDocument, textDocuments });
   }
 });
 
@@ -1676,13 +1679,8 @@ await test("Open SQL finds only live SQL around psql commands and literal condit
     ["\\if true", "SELECT 1;", "\\elif :unknown", sql, "\\else", sql, "\\endif"].join("\n"),
   ];
   for (const contents of archived) {
-    files.set(workspaceSource.path, contents);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled", contents);
-    files.set(workspaceSource.path, contents + "\n" + sql);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, contents);
-    assert.equal(shown.at(-1).options.selection.start, contents.length + 1 + evidence.start);
+    await checkSql(contents, null);
+    await checkSql(contents + "\n" + sql, workspaceSource, contents.length + 1 + evidence.start);
   }
   for (const contents of [
     ["\\if false", sql, "\\elif TRUE", sql, "\\else", sql, "\\endif"].join("\n"),
@@ -1694,114 +1692,65 @@ await test("Open SQL finds only live SQL around psql commands and literal condit
     "COPY archive FROM STDIN;\n\\if false\n\\.\n" + sql,
     "SELECT $$\n\\if false\n$$;\n" + sql,
   ]) {
-    files.set(workspaceSource.path, contents);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, contents);
+    await checkSql(contents);
   }
 });
 
 await test("Open SQL skips psql COPY input and resumes at its terminator", async () => {
-  const other = uri("/space folder/migrations/002/up.sql");
-  const findFiles = vscode.workspace.findFiles;
-  const candidates = [workspaceSource];
-  try {
-    vscode.workspace.findFiles = async (pattern) => (pattern.endsWith("up.sql") ? candidates : []);
-    files.set(other.path, sql);
-    for (const command of [
-      "\\copy archive from stdin",
-      '\\copy "archive schema"."from" ("column") FrOm STDIN WITH (FORMAT text)',
-      "COPY archive FROM stdin\n\\g",
-      'COPY archive ("column") FROM STDIN;',
-      'COPY archive ("column") FROM /* input follows */ STDIN \\g',
-    ]) {
-      const copy = command + "\n" + sql + "\n\\.\n";
-      files.set(workspaceSource.path, copy);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", command);
-      candidates.push(other);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, other, command);
-      candidates.pop();
-      files.set(workspaceSource.path, copy + sql);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, workspaceSource, command);
-      assert.equal(shown.at(-1).options.selection.start, copy.length + evidence.start);
-    }
-
-    for (const command of [
-      "\\copy archive FROM 'stdin'",
-      "\\copy archive TO stdout",
-      "\\copy (SELECT 'FROM STDIN') TO stdout",
-      "\\copy archive FROM PROGRAM 'stdin'",
-      "\\copy archive FROM pstdin",
-      "\\if false\n\\copy archive FROM stdin\n\\endif",
-      "COPY archive FROM stdin\n\\r\nSELECT 1 \\g",
-      "COPY archive FROM 'stdin' \\g",
-    ]) {
-      files.set(workspaceSource.path, command + "\n" + sql);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, workspaceSource, command);
-    }
-  } finally {
-    vscode.workspace.findFiles = findFiles;
+  for (const command of [
+    "\\copy archive from stdin",
+    '\\copy "archive schema"."from" ("column") FrOm STDIN WITH (FORMAT text)',
+    "COPY archive FROM stdin\n\\g",
+    'COPY archive ("column") FROM STDIN;',
+    'COPY archive ("column") FROM /* input follows */ STDIN \\g',
+  ]) {
+    const copy = command + "\n" + sql + "\n\\.\n";
+    await checkSql(copy, null);
+    await checkSql([[workspaceSource, copy], [other, sql]], other);
+    await checkSql(copy + sql, workspaceSource, copy.length + evidence.start);
+  }
+  for (const command of [
+    "\\copy archive FROM 'stdin'",
+    "\\copy archive TO stdout",
+    "\\copy (SELECT 'FROM STDIN') TO stdout",
+    "\\copy archive FROM PROGRAM 'stdin'",
+    "\\copy archive FROM pstdin",
+    "\\if false\n\\copy archive FROM stdin\n\\endif",
+    "COPY archive FROM stdin\n\\r\nSELECT 1 \\g",
+    "COPY archive FROM 'stdin' \\g",
+  ]) {
+    await checkSql(command + "\n" + sql);
   }
 });
 
 await test("Open SQL excludes text after active quit and keeps possible paths uncertain", async () => {
-  const other = uri("/space folder/migrations/002/up.sql");
-  const findFiles = vscode.workspace.findFiles;
-  const candidates = [workspaceSource];
-  try {
-    vscode.workspace.findFiles = async (pattern) => (pattern.endsWith("up.sql") ? candidates : []);
-    files.set(other.path, sql);
-    for (const command of ["\\q", "\\quit", "\\if true\n\\quit\n\\endif"]) {
-      files.set(workspaceSource.path, command + "\n" + sql);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", command);
-      candidates.push(other);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, other, command);
-      candidates.pop();
-    }
-
-    for (const command of [
-      "\\if false\n\\quit\n\\endif",
-      "\\echo '\\quit'",
-      "SELECT $$\\quit$$;",
-    ]) {
-      files.set(workspaceSource.path, command + "\n" + sql);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, workspaceSource, command);
-    }
-
-    const possibleQuit = "\\if :flag\n\\if true\n\\quit\n\\endif\n";
-    files.set(workspaceSource.path, possibleQuit + sql + "\n\\endif");
-    candidates.push(other);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, other);
-
-    for (const contents of [
-      possibleQuit + "\\endif\n" + sql,
-      possibleQuit + "\\else\n" + sql + "\n\\endif",
-    ]) {
-      files.set(workspaceSource.path, contents);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", contents);
-    }
-  } finally {
-    vscode.workspace.findFiles = findFiles;
+  for (const command of ["\\q", "\\quit", "\\if true\n\\quit\n\\endif"]) {
+    const contents = command + "\n" + sql;
+    await checkSql(contents, null);
+    await checkSql([[workspaceSource, contents], [other, sql]], other);
+  }
+  for (const command of [
+    "\\if false\n\\quit\n\\endif",
+    "\\echo '\\quit'",
+    "SELECT $$\\quit$$;",
+  ]) {
+    await checkSql(command + "\n" + sql);
+  }
+  const possibleQuit = "\\if :flag\n\\if true\n\\quit\n\\endif\n";
+  await checkSql([[workspaceSource, possibleQuit + sql + "\n\\endif"], [other, sql]], other);
+  for (const contents of [
+    possibleQuit + "\\endif\n" + sql,
+    possibleQuit + "\\else\n" + sql + "\n\\endif",
+  ]) {
+    await checkSql([[workspaceSource, contents], [other, sql]], null);
   }
 });
 
 await test("Open SQL detects overlapping matches before a comment and at EOF", async () => {
-  const capture = { ...snapshot, definitions: [{ ownerId: "inventory", sql: "x + x" }] };
+  const check = navigation("x + x");
   for (const suffix of ["", " /* comment */"]) {
-    files.set(workspaceSource.path, "SELECT x + x + x" + suffix);
-    await openEvidence(capture, definitionEvidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled");
-    files.set(workspaceSource.path, "SELECT x + x" + suffix);
-    await openEvidence(capture, definitionEvidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource);
+    await check("SELECT x + x + x" + suffix, null);
+    await check("SELECT x + x" + suffix);
   }
 });
 
@@ -1814,16 +1763,11 @@ await test("Open SQL treats possible psql branches as uncertain source matches",
     "\\if :flag\nCREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$" + sql + "$$;\n\\endif",
   ]) {
     for (const live of ["", "\n" + sql]) {
-      files.set(workspaceSource.path, contents + live);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", contents + live);
+      await checkSql(contents + live, null);
     }
   }
   const prefix = "\\if :flag\n\\if false\n" + sql + "\n\\endif\n\\endif\n";
-  files.set(workspaceSource.path, prefix + sql);
-  await openEvidence(snapshot, evidence.id);
-  assert.equal(shown.at(-1).document.uri, workspaceSource);
-  assert.equal(shown.at(-1).options.selection.start, prefix.length + evidence.start);
+  await checkSql(prefix + sql, workspaceSource, prefix.length + evidence.start);
 });
 
 await test("Open SQL matches applicable anonymous blocks and honors candidate ambiguity", async () => {
@@ -1832,13 +1776,8 @@ await test("Open SQL matches applicable anonymous blocks and honors candidate am
     "DO LANGUAGE plpgsql $$BEGIN " + sql + " END$$;",
     "DO 'BEGIN " + sql + " END' LANGUAGE \"plpgsql\";",
   ]) {
-    files.set(workspaceSource.path, routine);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, routine);
-    assert.equal(shown.at(-1).options.selection.start, routine.indexOf(sql) + evidence.start);
-    files.set(workspaceSource.path, routine + "\n" + sql);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled", routine);
+    await checkSql(routine, workspaceSource, routine.indexOf(sql) + evidence.start);
+    await checkSql(routine + "\n" + sql, null);
   }
   for (const archived of [
     "DO LANGUAGE plpython3u $$BEGIN " + sql + " END$$;",
@@ -1847,20 +1786,14 @@ await test("Open SQL matches applicable anonymous blocks and honors candidate am
     "CREATE FUNCTION f() RETURNS void LANGUAGE c AS '" + sql + "', 'module';",
     "CREATE FUNCTION f() RETURNS text LANGUAGE sql SET opt TO '" + sql + "' AS 'SELECT 1';",
   ]) {
-    files.set(workspaceSource.path, archived + "\n" + sql);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, archived);
-    assert.equal(shown.at(-1).options.selection.start, archived.length + 1 + evidence.start);
+    await checkSql(archived + "\n" + sql, workspaceSource, archived.length + 1 + evidence.start);
   }
 });
 
 await test("Open SQL decodes Unicode-quoted routine bodies and maps physical selections", async () => {
   const definition = "SELECT 'café 😀';";
   const start = definition.indexOf("é");
-  const capture = {
-    definitions: [{ ownerId: "inventory", sql: definition }],
-    evidence: [{ ...evidence, start, end: definition.length }],
-  };
+  const check = navigation(definition, start);
   for (const [prefix, statement, suffix] of [
     [
       "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS U&'",
@@ -1879,53 +1812,33 @@ await test("Open SQL decodes Unicode-quoted routine bodies and maps physical sel
     ],
   ]) {
     const contents = prefix + statement + suffix;
-    files.set(workspaceSource.path, contents);
-    await openEvidence(capture, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, contents);
-    assert.deepEqual(
-      shown.at(-1).options.selection,
-      new vscode.Range(prefix.length + statement.indexOf("00e9") - 1, prefix.length + statement.length),
-    );
-    files.set(workspaceSource.path, contents + "\n" + definition);
-    await openEvidence(capture, evidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled", contents);
+    await check(contents, workspaceSource, prefix.length + statement.indexOf("00e9") - 1,
+      prefix.length + statement.length);
+    await check(contents + "\n" + definition, null);
   }
   for (const archived of [
     "COMMENT ON TABLE item IS U&'SELEC!0054 ''caf!00e9 !+01F600'';' UESCAPE '!';",
     "CREATE FUNCTION f() RETURNS void AS U&'SELECT ''café 😀'';' UESCAPE 'A' LANGUAGE sql;",
     "CREATE FUNCTION f() RETURNS void AS U&'SELECT ''café 😀'';', 'module' LANGUAGE sql;",
   ]) {
-    files.set(workspaceSource.path, archived + "\n" + definition);
-    await openEvidence(capture, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, archived);
-    assert.equal(shown.at(-1).options.selection.start, archived.length + 1 + start);
+    await check(archived + "\n" + definition, workspaceSource, archived.length + 1 + start);
   }
 
   const escaped = "SELEC!0054 ''!! !D83D!DE00'';";
   const prefix = "DO U&'";
   const decoded = "SELECT '! 😀';";
-  files.set(workspaceSource.path, prefix + escaped + "' UESCAPE '!';");
+  const contents = prefix + escaped + "' UESCAPE '!';";
   for (const [snippet, physical] of [["!", "!!"], ["😀", "!D83D!DE00"]]) {
     const start = decoded.indexOf(snippet);
-    await openEvidence(
-      {
-        definitions: [{ ownerId: "inventory", sql: decoded }],
-        evidence: [{ ...evidence, start, end: start + snippet.length }],
-      },
-      evidence.id,
-    );
-    assert.equal(shown.at(-1).document.uri, workspaceSource);
     const offset = prefix.length + escaped.indexOf(physical);
-    assert.deepEqual(shown.at(-1).options.selection, new vscode.Range(offset, offset + physical.length));
+    const select = navigation(decoded, start, start + snippet.length);
+    await select(contents, workspaceSource, offset, offset + physical.length);
   }
 });
 
 await test("Open SQL finds ordinary and continued routine strings at their physical offsets", async () => {
   const definition = "SELECT invoice_total() || ' USD';";
-  const capture = {
-    definitions: [{ ownerId: "inventory", sql: definition }],
-    evidence: [{ ...evidence, start: definition.indexOf("'"), end: definition.length }],
-  };
+  const check = navigation(definition, definition.indexOf("'"));
   const header = "CREATE FUNCTION total() RETURNS text LANGUAGE sql AS ";
   const ordinary = "SELECT invoice_total() || '' USD'';";
   const continued = "SELECT '\r\n  'invoice_total() || '' USD'';";
@@ -1937,17 +1850,10 @@ await test("Open SQL finds ordinary and continued routine strings at their physi
   ];
   for (const [literal, body] of cases) {
     const contents = "-- migration\r\n" + header + literal + ";";
-    files.set(workspaceSource.path, contents);
-    await openEvidence(capture, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, literal);
-    assert.deepEqual(
-      shown.at(-1).options.selection,
-      new vscode.Range(contents.indexOf(body) + body.indexOf(" USD") - (body === definition ? 1 : 2),
-        contents.indexOf(body) + body.length),
-    );
-    files.set(workspaceSource.path, contents + "\n" + definition);
-    await openEvidence(capture, evidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled", literal);
+    const offset = contents.indexOf(body);
+    await check(contents, workspaceSource, offset + body.indexOf(" USD") - (body === definition ? 1 : 2),
+      offset + body.length);
+    await check(contents + "\n" + definition, null);
   }
   for (const contents of [
     "SELECT '" + continued + "';",
@@ -1958,21 +1864,15 @@ await test("Open SQL finds ordinary and continued routine strings at their physi
     header.replace("LANGUAGE sql", "LANGUAGE c") + "'" + ordinary + "' /* /* gap */ */ , 'module';",
     "COMMENT ON FUNCTION total() IS '" + ordinary + "';",
   ]) {
-    files.set(workspaceSource.path, contents);
-    await openEvidence(capture, evidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled", contents);
+    await check(contents, null);
   }
 
   const contents = header + "'" + continued + "';";
-  files.set(workspaceSource.path, contents);
   for (const snippet of ["SELECT ", "invoice_total"]) {
     const start = definition.indexOf(snippet);
-    await openEvidence(
-      { ...capture, evidence: [{ ...evidence, start, end: start + snippet.length }] },
-      evidence.id,
-    );
     const physical = contents.indexOf(snippet);
-    assert.deepEqual(shown.at(-1).options.selection, new vscode.Range(physical, physical + snippet.length));
+    const select = navigation(definition, start, start + snippet.length);
+    await select(contents, workspaceSource, physical, physical + snippet.length);
   }
 });
 
@@ -1984,123 +1884,61 @@ await test("Open SQL decodes E-string escapes in continued fragments before join
   ]) {
     const definition = "SELECT '" + value + "';";
     const contents = header + left + "'\n  '" + right + "';";
-    const capture = {
-      definitions: [{ ownerId: "inventory", sql: definition }],
-      evidence: [definitionEvidence],
-    };
-    files.set(workspaceSource.path, contents);
-    await openEvidence(capture, definitionEvidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, contents);
-    assert.deepEqual(shown.at(-1).options.selection, new vscode.Range(header.length, contents.length - 2));
+    await navigation(definition)(contents, workspaceSource, header.length, contents.length - 2);
   }
 });
 
 await test("Open SQL searches decoded HCL SQL and maps quoted and indented ranges", async () => {
   const hcl = uri("/space folder/quoted.hcl");
-  const findFiles = vscode.workspace.findFiles;
   const definition = 'SELECT\n  "item id"\nFROM item;';
-  const capture = {
-    definitions: [{ ownerId: "inventory", sql: definition }],
-    evidence: [{ ...evidence, start: definition.indexOf('"'), end: definition.length }],
-  };
+  const check = navigation(definition, definition.indexOf('"'));
   const quoted = String.raw`as = "SELECT\n  \"item id\"\nFROM item;"`;
   const indented = 'as = <<-SQL\r\n    SELECT\r\n      "item id"\r\n    FROM item;\r\n    SQL';
   const unindented = 'as = <<SQL\n' + definition + '\nSQL';
-  vscode.workspace.findFiles = async (pattern) => (pattern.endsWith(".hcl") ? [hcl] : []);
-  try {
-    for (const contents of [quoted, indented, unindented]) {
-      files.set(hcl.path, contents);
-      await openEvidence(capture, evidence.id);
-      assert.equal(shown.at(-1).document.uri, hcl, contents);
-      assert.deepEqual(
-        shown.at(-1).options.selection,
-        new vscode.Range(contents.indexOf(contents === quoted ? '\\"item id' : '"item id'),
-          contents.indexOf("FROM item;") + "FROM item;".length),
-      );
-      files.set(hcl.path, contents + "\n" + unindented);
-      await openEvidence(capture, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", "two SQL values are ambiguous");
-    }
-    for (const contents of [
-      quoted.replace("as =", "comment ="),
-      indented.replace("<<-SQL", "<<SQL").replace("    SQL", "SQL"),
-      quoted.replace("SELECT", "-- SELECT"),
-    ]) {
-      files.set(hcl.path, contents);
-      await openEvidence(capture, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", contents);
-    }
-  } finally {
-    vscode.workspace.findFiles = findFiles;
+  for (const contents of [quoted, indented, unindented]) {
+    const start = contents.indexOf(contents === quoted ? '\\"item id' : '"item id');
+    await check([[hcl, contents]], hcl, start, contents.indexOf("FROM item;") + "FROM item;".length);
+    await check([[hcl, contents + "\n" + unindented]], null);
+  }
+  for (const contents of [
+    quoted.replace("as =", "comment ="),
+    indented.replace("<<-SQL", "<<SQL").replace("    SQL", "SQL"),
+    quoted.replace("SELECT", "-- SELECT"),
+  ]) {
+    await check([[hcl, contents]], null);
   }
 });
+
 await test("Open SQL excludes metadata and literals while matching quoted routine bodies", async () => {
   for (const quote of ["'", "$tag$"]) {
     const metadata = `COMMENT ON TABLE item IS ${quote}${sql}${quote};\n`;
     for (const archived of [metadata, `SELECT ${quote}${sql}${quote};`]) {
-      files.set(workspaceSource.path, archived);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled");
+      await checkSql(archived, null);
     }
     const literal = quote === "'" ? "''--''" : "'--'";
     const routine = `CREATE OR REPLACE FUNCTION rebuild() RETURNS void LANGUAGE sql AS ${quote}SELECT ${literal}; ${sql}${quote};`;
-    files.set(workspaceSource.path, metadata + routine);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource);
-    assert.equal(
-      shown.at(-1).options.selection.start,
-      metadata.length + routine.indexOf(sql) + evidence.start,
-    );
+    await checkSql(metadata + routine, workspaceSource, metadata.length + routine.indexOf(sql) + evidence.start);
   }
-  const archived = uri("/space folder/archived/up.sql");
-  const findFiles = vscode.workspace.findFiles;
-  vscode.workspace.findFiles = async (pattern) =>
-    pattern.endsWith("up.sql") ? [archived, workspaceSource] : [];
-  try {
-    files.set(archived.path, "COMMENT ON TABLE item IS $$" + sql + "$$;");
-    files.set(workspaceSource.path, sql);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource);
-  } finally {
-    vscode.workspace.findFiles = findFiles;
-  }
+  await checkSql([[archivedFile, "COMMENT ON TABLE item IS $$" + sql + "$$;"], [workspaceSource, sql]]);
 });
+
 await test("Open SQL excludes HCL comments while retaining quoted and heredoc SQL", async () => {
-  const hcl = uri("/space folder/schema.hcl");
-  const findFiles = vscode.workspace.findFiles;
-  vscode.workspace.findFiles = async (pattern) => (pattern.endsWith(".hcl") ? [hcl] : []);
-  try {
-    for (const comment of ["# " + sql, "// " + sql, "/* " + sql + " */"]) {
-      files.set(hcl.path, comment);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled");
-      for (const field of [
-        'as = "# ' + sql + '"',
-        "as = <<-SQL\n-- # retired\n" + sql + "\n  SQL",
-      ]) {
-        files.set(hcl.path, comment + "\n" + field);
-        await openEvidence(snapshot, evidence.id);
-        assert.equal(shown.at(-1).document.uri, hcl);
-        assert.equal(
-          shown.at(-1).options.selection.start,
-          comment.length + 1 + field.indexOf(sql) + evidence.start,
-        );
-      }
+  for (const comment of ["# " + sql, "// " + sql, "/* " + sql + " */"]) {
+    await checkSql([[schemaFile, comment]], null);
+    for (const field of [
+      'as = "# ' + sql + '"',
+      "as = <<-SQL\n-- # retired\n" + sql + "\n  SQL",
+    ]) {
+      await checkSql([[schemaFile, comment + "\n" + field]], schemaFile,
+        comment.length + 1 + field.indexOf(sql) + evidence.start);
     }
-    vscode.workspace.findFiles = async (pattern) =>
-      pattern.endsWith(".hcl") ? [hcl] : [workspaceSource];
-    files.set(hcl.path, "# " + sql);
-    files.set(workspaceSource.path, sql);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource);
-  } finally {
-    vscode.workspace.findFiles = findFiles;
   }
+  await checkSql([[schemaFile, "# " + sql], [workspaceSource, sql]]);
 });
+
 await test("Open SQL ignores archived definitions in identifiers, COPY data, and HCL values", async () => {
-  const archived = uri("/space folder/archived/up.sql");
-  const hcl = uri("/space folder/schema.hcl");
-  const findFiles = vscode.workspace.findFiles;
+  const archived = archivedFile;
+  const hcl = schemaFile;
   for (const [source, contents] of [
     [archived, 'CREATE TABLE "archived "" ' + sql + '" (id int);'],
     [archived, 'COPY archive ("definition") FROM /* data follows */ STDIN;\n' + sql + "\n\\.\n"],
@@ -2113,26 +1951,7 @@ await test("Open SQL ignores archived definitions in identifiers, COPY data, and
     [hcl, 'table "archive" { comment = "Retired: ' + sql + '" }'],
     [hcl, 'table "archive" {\n  comment = <<-TEXT\n    ' + sql + "\n  TEXT\n}"],
   ]) {
-    try {
-      const candidates = [source];
-      vscode.workspace.findFiles = async (pattern) =>
-        candidates.filter((candidate) => candidate.path.endsWith(pattern.slice(3)));
-      files.set(source.path, contents);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", contents);
-      candidates.push(workspaceSource);
-      const live = "-- live\n" + sql;
-      files.set(workspaceSource.path, live);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, workspaceSource, contents);
-      assert.deepEqual(
-        shown.at(-1).options.selection,
-        new vscode.Range(live.indexOf(sql) + evidence.start, live.indexOf(sql) + evidence.end),
-        contents,
-      );
-    } finally {
-      vscode.workspace.findFiles = findFiles;
-    }
+    await checkArchived(source, contents);
   }
 });
 
@@ -2140,68 +1959,35 @@ await test("Open SQL resumes after COPY data and allows quoted names in live SQL
   const definition = '"id" FROM item;';
   const copy = "COPY archive FROM stdin;\n\\\\.\n" + definition + "\n\\.\n";
   const live = "CREATE VIEW inventory AS SELECT " + definition;
-  files.set(workspaceSource.path, copy + live);
-  await openEvidence(
-    { ...snapshot, definitions: [{ ownerId: "inventory", sql: definition }] },
-    definitionEvidence.id,
-  );
-  assert.equal(shown.at(-1).document.uri, workspaceSource);
-  assert.deepEqual(
-    shown.at(-1).options.selection,
-    new vscode.Range(copy.length + live.indexOf(definition), copy.length + live.length),
-  );
+  await navigation(definition)(copy + live, workspaceSource, copy.length + live.indexOf(definition),
+    copy.length + live.length);
 });
 
 await test("Open SQL maps multiline selections after a CR-terminated comment", async () => {
   const contents =
     "-- heading\r\n-- migration\rCREATE VIEW inventory AS " + query.replace("\n", "\r");
-  files.set(workspaceSource.path, contents);
-  await openEvidence(querySnapshot, evidence.id);
-  assert.equal(shown.at(-1).document.uri, workspaceSource);
-  assert.deepEqual(
-    shown.at(-1).options.selection,
-    new vscode.Range(contents.indexOf("id"), contents.length),
-  );
+  await checkQuery(contents, workspaceSource, contents.indexOf("id"), contents.length);
 });
+
 await test("Open SQL skips comments and finds the executable routine body", async () => {
   const comments = [`/* outer /* nested */ ${sql} */\n`, `-- retired: ${sql}\n`];
   for (const comment of comments) {
-    files.set(workspaceSource.path, comment);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri.path, "/untitled");
+    await checkSql(comment, null);
   }
   const retired = comments.join("");
   const routine = `CREATE FUNCTION migrate() RETURNS void AS $body$ -- retired: ${sql}\n${sql} $body$ LANGUAGE sql;`;
-  files.set(workspaceSource.path, retired + routine);
-  await openEvidence(snapshot, evidence.id);
-  assert.equal(shown.at(-1).document.uri, workspaceSource);
-  assert.equal(
-    shown.at(-1).options.selection.start,
-    retired.length + routine.lastIndexOf(sql) + evidence.start,
-  );
+  await checkSql(retired + routine, workspaceSource, retired.length + routine.lastIndexOf(sql) + evidence.start);
 });
 
 await test("Open SQL accepts a routine body with a leading SQL comment", async () => {
   const body = "-- current migration\n" + sql;
   const routine = `CREATE FUNCTION migrate() RETURNS void AS $body$${body}$body$ LANGUAGE sql;`;
-  files.set(workspaceSource.path, routine);
-  await openEvidence(
-    { ...snapshot, definitions: [{ ownerId: "inventory", sql: body }] },
-    definitionEvidence.id,
-  );
-  assert.equal(shown.at(-1).document.uri, workspaceSource);
-  assert.equal(shown.at(-1).options.selection.start, routine.indexOf(body));
+  await navigation(body)(routine, workspaceSource, routine.indexOf(body));
 });
 
 await test("Open SQL maps a multiline LF selection to its CRLF migration", async () => {
   const contents = "-- migration\r\nCREATE VIEW inventory AS " + query.replaceAll("\n", "\r\n");
-  files.set(workspaceSource.path, contents);
-  await openEvidence(querySnapshot, evidence.id);
-  assert.equal(shown.at(-1).document.uri, workspaceSource);
-  assert.deepEqual(
-    shown.at(-1).options.selection,
-    new vscode.Range(contents.indexOf("id"), contents.length),
-  );
+  await checkQuery(contents, workspaceSource, contents.indexOf("id"), contents.length);
 });
 
 await test("Open SQL matches decoded escape strings and selects their physical source", async () => {
@@ -2213,75 +1999,28 @@ await test("Open SQL matches decoded escape strings and selects their physical s
   ]) {
     const header = "-- migration\r\nCREATE FUNCTION migrate() RETURNS SETOF int LANGUAGE sql AS E'";
     const contents = header + prefix + statement + "';";
-    files.set(workspaceSource.path, contents);
-    await openEvidence(querySnapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource, contents);
-    assert.deepEqual(
-      shown.at(-1).options.selection,
-      new vscode.Range(
-        header.length + prefix.length + (statement === query ? start : statement.indexOf("\\151")),
-        contents.length - 2,
-      ),
-    );
+    const physical = statement === query ? start : statement.indexOf("\\151");
+    await checkQuery(contents, workspaceSource, header.length + prefix.length + physical, contents.length - 2);
   }
 
   const unicode = "SELECT 'café 😀'";
   const statement = String.raw`SELECT ''caf\303\251 \U0001F600''`;
   const contents = "CREATE FUNCTION migrate() RETURNS text LANGUAGE sql AS E'" + statement + "';";
-  files.set(workspaceSource.path, contents);
-  await openEvidence(
-    { ...snapshot, definitions: [{ ownerId: "inventory", sql: unicode }] },
-    definitionEvidence.id,
-  );
-  assert.equal(shown.at(-1).document.uri, workspaceSource);
-  assert.deepEqual(
-    shown.at(-1).options.selection,
-    new vscode.Range(contents.indexOf(statement), contents.length - 2),
-  );
-
-  files.set(workspaceSource.path, contents + "\n" + unicode + ";");
-  await openEvidence(
-    { ...snapshot, definitions: [{ ownerId: "inventory", sql: unicode }] },
-    definitionEvidence.id,
-  );
-  assert.equal(shown.at(-1).document.uri.path, "/untitled");
+  const check = navigation(unicode);
+  await check(contents, workspaceSource, contents.indexOf(statement), contents.length - 2);
+  await check(contents + "\n" + unicode + ";", null);
 });
 
 await test("Open SQL rejects archived anchors in decoded comments and PostgreSQL dollar tags", async () => {
-  const archived = uri("/space folder/archived/up.sql");
-  const findFiles = vscode.workspace.findFiles;
-  try {
-    for (const contents of [
-      `CREATE FUNCTION retired() RETURNS int LANGUAGE sql AS E'SELECT 1; -- archived: ${sql}';`,
-      String.raw`CREATE FUNCTION retired() RETURNS int LANGUAGE sql AS E'SELECT 1; \x2d\x2d archived: ${sql}';`,
-      `COMMENT ON TABLE item IS $tag$archived: ${sql}$tag$;`,
-      `COMMENT ON TABLE item IS $x\u0301$archived: ${sql}$x\u0301$;`,
-      `COMMENT ON TABLE item IS $\u0301x$archived: ${sql}$\u0301x$;`,
-    ]) {
-      files.set(archived.path, contents);
-      vscode.workspace.findFiles = async (pattern) => (pattern.endsWith("up.sql") ? [archived] : []);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri.path, "/untitled", contents);
-      vscode.workspace.findFiles = async (pattern) =>
-        pattern.endsWith("up.sql") ? [archived, workspaceSource] : [];
-      files.set(workspaceSource.path, "-- live\n" + sql);
-      await openEvidence(snapshot, evidence.id);
-      assert.equal(shown.at(-1).document.uri, workspaceSource, contents);
-      assert.deepEqual(
-        shown.at(-1).options.selection,
-        new vscode.Range("-- live\n".length + evidence.start, "-- live\n".length + evidence.end),
-      );
-    }
-    vscode.workspace.findFiles = findFiles;
-    const metadata = "COMMENT ON TABLE item IS $x$archive$spare$x$;\n";
-    files.set(workspaceSource.path, metadata + sql);
-    await openEvidence(snapshot, evidence.id);
-    assert.equal(shown.at(-1).document.uri, workspaceSource);
-    assert.deepEqual(
-      shown.at(-1).options.selection,
-      new vscode.Range(metadata.length + evidence.start, metadata.length + evidence.end),
-    );
-  } finally {
-    vscode.workspace.findFiles = findFiles;
+  for (const contents of [
+    `CREATE FUNCTION retired() RETURNS int LANGUAGE sql AS E'SELECT 1; -- archived: ${sql}';`,
+    String.raw`CREATE FUNCTION retired() RETURNS int LANGUAGE sql AS E'SELECT 1; \x2d\x2d archived: ${sql}';`,
+    `COMMENT ON TABLE item IS $tag$archived: ${sql}$tag$;`,
+    `COMMENT ON TABLE item IS $x\u0301$archived: ${sql}$x\u0301$;`,
+    `COMMENT ON TABLE item IS $\u0301x$archived: ${sql}$\u0301x$;`,
+  ]) {
+    await checkArchived(archivedFile, contents);
   }
+  const metadata = "COMMENT ON TABLE item IS $x$archive$spare$x$;\n";
+  await checkSql(metadata + sql, workspaceSource, metadata.length + evidence.start, metadata.length + evidence.end);
 });
