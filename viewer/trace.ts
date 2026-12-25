@@ -1,6 +1,6 @@
 import { el, button } from "./dom";
 import type { Snapshot, Relationship } from "./snapshot";
-import { append, type SnapshotIndex } from "./snapshot-index";
+import { append, type Pair, type SnapshotIndex } from "./snapshot-index";
 
 type Settings = { incoming: boolean; depth: number; exact: boolean };
 type Parents = Map<string, Map<string, Relationship[]>>;
@@ -17,28 +17,36 @@ function relationshipKinds(groups: Iterable<Relationship[]>) {
 
 function graph(data: Snapshot, index: SnapshotIndex, root: string, settings: Settings) {
   const { incoming, exact, depth } = settings;
-  const owner = (id: string) => index.columns.get(id)?.objectId ?? id;
   const layers = [[root]];
   const parents: Parents = new Map([[root, new Map()]]);
   const distance = new Map([[root, 0]]);
   for (let hop = 1; hop <= depth; hop++) {
     const next: string[] = [];
-    const matchExact = exact || (hop === 1 && owner(root) !== root);
-    for (const edge of data.relationships) {
-      const from = incoming ? edge.target : edge.source;
-      const a = matchExact ? from : owner(from);
+    const layer = layers[hop - 1]!;
+    let edges: readonly (Relationship | Pair)[] = index.objectPairs;
+    if (exact || (hop === 1 && index.columns.has(root))) {
+      // Multiple endpoints need snapshot order to preserve the default route.
+      edges = layer.length === 1 ? index.adjacent(layer[0]!, incoming) : data.relationships;
+    }
+    for (const edge of edges) {
+      const a = incoming ? edge.target : edge.source;
       if (distance.get(a) !== hop - 1) {
         continue;
       }
       const to = incoming ? edge.source : edge.target;
-      const b = exact ? to : owner(to);
+      const b = exact ? to : (index.columns.get(to)?.objectId ?? to);
       if (!distance.has(b)) {
         distance.set(b, hop);
         next.push(b);
         parents.set(b, new Map());
       }
       if (distance.get(b) === hop) {
-        append(parents.get(b)!, a, edge);
+        const via = parents.get(b)!;
+        if ("kind" in edge) {
+          append(via, a, edge);
+        } else {
+          via.set(a, edge.relationships);
+        }
       }
     }
     if (!next.length) {

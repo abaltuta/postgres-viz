@@ -345,6 +345,12 @@ function exercise(size, mode) {
   if (one(".proof pre")?.textContent !== snapshot.definitions[0].sql) throw Error("wrong SQL");
   measure("visual", () => tab(6));
   if (!one(".explorer svg")) throw Error("missing diagram");
+  measure("map", () => tab(7));
+  measure("routes", () => tab(8));
+  const scope = one('[aria-label="Endpoint grouping"]');
+  scope.value = "exact";
+  measure("exactRoutes", () => scope.dispatchEvent(new Event("change")));
+  if (document.querySelectorAll(".routes .trace-node").length !== 3) throw Error("wrong route depth");
   return { times, results, browser: navigator.userAgent };
 }
 

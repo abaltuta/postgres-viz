@@ -121,6 +121,10 @@ export class SnapshotIndex {
     return this.keys.get(constraint) ?? [];
   }
 
+  adjacent(id: string, incoming: boolean): readonly Relationship[] {
+    return (incoming ? this.incoming : this.outgoing).get(id) ?? [];
+  }
+
   columnReferences(id: string): Relationship[] {
     const references = new Set(this.incoming.get(id));
     for (const edge of this.outgoing.get(id) ?? []) {
