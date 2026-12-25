@@ -3,11 +3,11 @@ use crate::wire::json_string;
 use serde::Serialize;
 use serde_json::json;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io::Write;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 struct ObjectName<'a> {
     schema: &'a str,
     kind: &'a str,
@@ -36,7 +36,7 @@ impl fmt::Display for ObjectName<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 struct Object<'a> {
     #[serde(flatten)]
     name: ObjectName<'a>,
@@ -174,7 +174,7 @@ struct Graph<'a> {
     objects: BTreeSet<&'a Object<'a>>,
     columns: Vec<Column<'a>>,
     relationships: Vec<Relationship<'a>>,
-    definitions: BTreeMap<&'a Object<'a>, &'a str>,
+    definitions: HashMap<&'a Object<'a>, &'a str>,
 }
 
 impl<'a> Graph<'a> {
@@ -210,17 +210,14 @@ impl<'a> Graph<'a> {
         }
 
         let column_rows = rows(snapshot, "columns");
-        let mut endpoints = HashMap::with_capacity(objects.len() + column_rows.len());
-        for (&id, object) in objects_by_id {
-            endpoints.insert(id, Endpoint::Object(object));
-        }
+        let mut columns_by_id = HashMap::with_capacity(column_rows.len());
         let mut columns = Vec::with_capacity(column_rows.len());
         for row in column_rows {
             let name = ColumnName {
                 owner: &objects_by_id[field(row, "objectId")],
                 name: field(row, "name"),
             };
-            endpoints.insert(field(row, "id"), Endpoint::Column(name));
+            columns_by_id.insert(field(row, "id"), name);
             columns.push(Column {
                 name,
                 data_type: field(row, "type"),
@@ -232,6 +229,10 @@ impl<'a> Graph<'a> {
             return Err(format!("{side} snapshot has ambiguous column identities"));
         }
 
+        let endpoint = |id: &str| match columns_by_id.get(id) {
+            Some(&name) => Endpoint::Column(name),
+            None => Endpoint::Object(&objects_by_id[id]),
+        };
         let relationship_rows = rows(snapshot, "relationships");
         let mut relationships = Vec::with_capacity(relationship_rows.len());
         for row in relationship_rows {
@@ -242,8 +243,8 @@ impl<'a> Graph<'a> {
                 None => None,
             };
             relationships.push(Relationship {
-                source: endpoints[field(row, "source")],
-                target: endpoints[field(row, "target")],
+                source: endpoint(field(row, "source")),
+                target: endpoint(field(row, "target")),
                 kind: field(row, "kind"),
                 provenance: field(row, "provenance"),
                 constraint,
@@ -253,7 +254,7 @@ impl<'a> Graph<'a> {
 
         relationships.sort_unstable();
 
-        let mut definitions: BTreeMap<_, _> = rows(snapshot, "definitions")
+        let mut definitions: HashMap<_, _> = rows(snapshot, "definitions")
             .iter()
             .map(|row| (&objects_by_id[field(row, "ownerId")], field(row, "sql")))
             .collect();
