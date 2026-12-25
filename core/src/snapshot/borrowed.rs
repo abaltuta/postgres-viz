@@ -9,9 +9,10 @@ use std::{borrow::Cow, fmt, ops::Index};
 pub(super) enum Node<'a> {
     Null,
     Number(Number),
-    String(Cow<'a, str>),
-    Array(Vec<Self>),
-    Object(Record, Vec<Option<Self>>),
+    String(&'a str),
+    Escaped(Box<str>),
+    Array(Box<[Self]>),
+    Object(Record, Box<[Option<Self>]>),
 }
 
 fn field_index(record: Record, key: &str) -> Option<usize> {
@@ -49,11 +50,11 @@ impl<'a> Node<'a> {
             }
         }
         for field in ["definitions", "evidence"] {
-            *self.slot(field) = Some(Self::Array(Vec::new()));
+            *self.slot(field) = Some(Self::Array(Box::default()));
         }
         let diagnostics = self.slot("diagnostics").as_mut().unwrap();
         for field in ["warnings", "unresolved"] {
-            *diagnostics.slot(field) = Some(Self::Array(Vec::new()));
+            *diagnostics.slot(field) = Some(Self::Array(Box::default()));
         }
     }
 }
@@ -78,6 +79,7 @@ impl JsonValue for Node<'_> {
             Self::Null => Kind::Null,
             Self::Number(number) => Kind::Number(number),
             Self::String(text) => Kind::String(text),
+            Self::Escaped(text) => Kind::String(text),
             Self::Array(items) => Kind::Array(items),
             Self::Object(..) => Kind::Object,
         }
@@ -121,8 +123,7 @@ impl<'de> Visitor<'de> for Seed {
         let record = self
             .0
             .ok_or_else(|| de::Error::custom("unexpected object"))?;
-        let mut values = Vec::new();
-        values.resize_with(record.fields().len(), || None);
+        let mut values: Box<[_]> = record.fields().iter().map(|_| None).collect();
         while let Some(Field(key)) = map.next_key::<Field<'de>>()? {
             let Some(i) = field_index(record, &key) else {
                 // Extensions still use Serde's UTF-8, numeric, and depth checks.
@@ -149,7 +150,7 @@ impl<'de> Visitor<'de> for Seed {
         while let Some(item) = seq.next_element_seed(Seed(self.0))? {
             items.push(item);
         }
-        Ok(Node::Array(items))
+        Ok(Node::Array(items.into_boxed_slice()))
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
@@ -157,11 +158,11 @@ impl<'de> Visitor<'de> for Seed {
     }
 
     fn visit_borrowed_str<E: de::Error>(self, text: &'de str) -> Result<Self::Value, E> {
-        Ok(Node::String(Cow::Borrowed(text)))
+        Ok(Node::String(text))
     }
 
     fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
-        Ok(Node::String(Cow::Owned(text.to_owned())))
+        Ok(Node::Escaped(text.into()))
     }
 
     fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self::Value, E> {
