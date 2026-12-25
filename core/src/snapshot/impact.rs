@@ -122,13 +122,6 @@ pub(super) fn impact(
         );
     }
 
-    let named_link = |edge: &Node<'_>, distance| {
-        let mut link = edge.to_value();
-        link["sourceName"] = Value::String(label(field(edge, "source")));
-        link["targetName"] = Value::String(label(field(edge, "target")));
-        link["distance"] = json!(distance);
-        link
-    };
     let mut scope_expansions = Vec::new();
     let (links, truncated, found) = if let Some(id) = destination {
         let (path, truncated) = shortest_path(queue, &adjacency, from, to, id, depth);
@@ -137,7 +130,7 @@ pub(super) fn impact(
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(index, edge)| named_link(edge, index + 1))
+            .map(|(index, edge)| (edge, index + 1))
             .collect();
         (links, truncated, found)
     } else {
@@ -157,7 +150,7 @@ pub(super) fn impact(
             }
             for &edge in edges {
                 let distance = distance + 1;
-                links.push(named_link(edge, distance));
+                links.push((edge, distance));
                 let next = field(edge, to);
                 if !visited.insert(next) {
                     continue;
@@ -195,7 +188,6 @@ pub(super) fn impact(
         "truncated": truncated,
     });
     report["scope"] = Value::Array(scope);
-    report["links"] = Value::Array(links);
     report["diagnostics"] = diagnostics;
     if let Some(id) = destination {
         report["destination"] = named_endpoint(id);
@@ -214,11 +206,18 @@ pub(super) fn impact(
         selected.as_object_mut().unwrap().remove("detail");
     }
     report[subject] = selected;
-    if json_output {
-        Ok(format!("{report}\n"))
-    } else {
-        Ok(text_report(&report))
+    if !json_output {
+        return Ok(text_report(&report, &links, label));
     }
+    let links = links.into_iter().map(|(edge, distance)| {
+        let mut link = edge.to_value();
+        link["sourceName"] = Value::String(label(field(edge, "source")));
+        link["targetName"] = Value::String(label(field(edge, "target")));
+        link["distance"] = json!(distance);
+        link
+    });
+    report["links"] = Value::Array(links.collect());
+    Ok(serde_json::to_string(&report).unwrap() + "\n")
 }
 
 fn shortest_path<'a, 'data>(
@@ -265,10 +264,13 @@ fn text(value: &str) -> Cow<'_, str> {
     }
 }
 
-fn text_report(report: &Value) -> String {
+fn text_report(
+    report: &Value,
+    links: &[(&Node<'_>, usize)],
+    label: impl Fn(&str) -> String,
+) -> String {
     let direction = field(report, "direction");
     let scope = rows(report, "scope");
-    let links = rows(report, "links");
     let diagnostics = &report["diagnostics"];
     let depth = report["depth"].as_u64().map_or_else(
         || "all reachable".to_owned(),
@@ -343,15 +345,14 @@ fn text_report(report: &Value) -> String {
             .unwrap();
         }
     }
-    for link in links {
+    for &(edge, distance) in links {
         writeln!(
             out,
-            "  {}. {} {} {} [{}]",
-            link["distance"],
-            text(field(link, "sourceName")),
-            field(link, "kind"),
-            text(field(link, "targetName")),
-            field(link, "provenance")
+            "  {distance}. {} {} {} [{}]",
+            text(&label(field(edge, "source"))),
+            field(edge, "kind"),
+            text(&label(field(edge, "target"))),
+            field(edge, "provenance")
         )
         .unwrap();
     }
