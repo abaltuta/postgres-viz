@@ -47,14 +47,18 @@ export function objectLabel(
   return parts.join(".");
 }
 
-export function referenceLabel(
-  id: string,
+export function createLabeler(
   objects: ReadonlyMap<string, SnapshotObject>,
   columns: ReadonlyMap<string, SnapshotColumn>,
-): string {
-  const col = columns.get(id);
-  const objectId = col?.objectId ?? id;
-  const obj = objects.get(objectId);
-  const label = obj ? objectLabel(obj, objects, true) : objectId;
-  return col ? label + "." + identifier(col.name) : label;
+) {
+  const labels = new Map<string, string>();
+  for (const obj of objects.values()) {
+    labels.set(obj.id, objectLabel(obj, objects, true));
+  }
+  return (id: string) => {
+    const col = columns.get(id);
+    const owner = col?.objectId ?? id;
+    const label = labels.get(owner) ?? owner;
+    return col ? label + "." + identifier(col.name) : label;
+  };
 }

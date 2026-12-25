@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { referenceLabel } from "../viewer/reference-label";
+import { createLabeler } from "../viewer/reference-label";
 import type { SnapshotObject } from "../viewer/snapshot";
 
 const schema = "Sales Ops";
@@ -12,14 +12,14 @@ for (const [kind, name, expected] of [
   ["table", "confirmed.orders", '"Sales Ops"."confirmed.orders"'],
 ] as const) {
   objects.set(kind, { id: kind, schema, kind, name });
-  assert.equal(referenceLabel(kind, objects, new Map()), expected);
+  assert.equal(createLabeler(objects, new Map())(kind), expected);
 }
 
 const column = { id: "c", objectId: "table", name: 'min"qty', type: "int", position: 1 };
 const columns = new Map([[column.id, column]]);
-assert.equal(referenceLabel("c", objects, columns), '"Sales Ops"."confirmed.orders"."min""qty"');
+assert.equal(createLabeler(objects, columns)("c"), '"Sales Ops"."confirmed.orders"."min""qty"');
 for (const kind of ["trigger", "constraint", "index", "policy"] as const) {
   objects.set(kind, { id: kind, schema, kind, name: "changed.at", parentId: "table" });
   const parent = kind === "index" ? '"Sales Ops"' : '"Sales Ops"."confirmed.orders"';
-  assert.equal(referenceLabel(kind, objects, columns), parent + '."changed.at"');
+  assert.equal(createLabeler(objects, columns)(kind), parent + '."changed.at"');
 }

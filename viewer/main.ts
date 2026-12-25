@@ -6,7 +6,7 @@ import {
   type SnapshotObject,
 } from "./snapshot";
 import { append, type Pair, SnapshotIndex } from "./snapshot-index";
-import { identifier, objectLabel, referenceLabel } from "./reference-label";
+import { createLabeler, identifier, objectLabel } from "./reference-label";
 import { foldCase } from "./case-fold";
 import { el, button } from "./dom";
 import { migrationReview, type ReviewState, traceView } from "./trace";
@@ -52,6 +52,7 @@ let traceSettings = { incoming: true, depth: 3, exact: false };
 let index: SnapshotIndex;
 let objects: ReadonlyMap<string, SnapshotObject> = new Map();
 let columns: SnapshotIndex["columns"] = new Map();
+let label: (id: string) => string;
 let catalogMatches: ReturnType<typeof searchCatalog> | undefined;
 let explorerView: ReturnType<typeof mountExplorer> | undefined;
 let groups = new Map<string, SnapshotObject[]>();
@@ -215,10 +216,6 @@ function options(
   return select;
 }
 
-function label(id: string): string {
-  return referenceLabel(id, objects, columns);
-}
-
 function swatch(name: string) {
   return colors[[...groups.keys()].indexOf(name) % colors.length]!;
 }
@@ -285,6 +282,7 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number, fr
   hostedRevision = nextHostedRevision;
   objects = index.objects;
   columns = index.columns;
+  label = createLabeler(objects, columns);
 
   function sameEndpoint(id: string): boolean {
     const oldColumn = previousColumns.get(id);
