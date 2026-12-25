@@ -180,11 +180,13 @@ fn parse_request(request: Request, sql: &str, version: i32) -> Option<Value> {
                 }
                 _ => Err(err),
             });
-            Some(match result {
-                Ok(tree) => serde_json::json!({"tree":tree}),
-                Err(pg_query::Error::Parse(error)) => serde_json::json!({"error":error}),
+            let mut reply = serde_json::json!({});
+            match result {
+                Ok(tree) => reply["tree"] = tree,
+                Err(pg_query::Error::Parse(error)) => reply["error"] = error.into(),
                 Err(_) => return None,
-            })
+            }
+            Some(reply)
         }
         Request::Scan => unreachable!(),
     }
@@ -200,7 +202,7 @@ enum Request {
 }
 
 impl Request {
-    fn read(self, input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Response> {
+    fn read(self, input: &mut impl BufRead, line: &mut String) -> io::Result<Response> {
         Ok(match self {
             Self::Scan => Response::Scan(read_reply(input, line)?),
             _ => Response::Json(read_reply(input, line)?),
@@ -213,13 +215,13 @@ enum Response {
     Scan(Option<Vec<[usize; 2]>>),
 }
 
-fn read_reply<T: DeserializeOwned>(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<T> {
+fn read_reply<T: DeserializeOwned>(input: &mut impl BufRead, line: &mut String) -> io::Result<T> {
     line.clear();
-    input.read_until(b'\n', line)?;
-    if line.last() != Some(&b'\n') {
+    input.read_line(line)?;
+    if !line.ends_with('\n') {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    Ok(serde_json::from_slice(line)?)
+    Ok(serde_json::from_str(line)?)
 }
 
 struct Worker {
@@ -249,7 +251,7 @@ impl Worker {
         let (request, requests) = mpsc::sync_channel::<(Request, i32, String)>(1);
         let (replies, response) = mpsc::channel();
         let thread = thread::spawn(move || {
-            let mut line = Vec::new();
+            let mut line = String::new();
             for (request, version, sql) in requests {
                 if serde_json::to_writer(&mut input, &(request, version, sql)).is_err()
                     || input.write_all(b"\n").is_err()
