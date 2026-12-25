@@ -2,7 +2,7 @@ use super::{Node, field, query::Labels, rows, selectors::signature};
 use crate::analysis::parser::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
 struct Target {
@@ -234,6 +234,11 @@ pub(super) fn analyze(
         .filter(|v| !v.is_empty())
         .ok_or("Expected migration SQL")?;
     let labels = Labels::new(s);
+    let mut objects: HashMap<_, Vec<_>> = HashMap::new();
+    for o in rows(s, "objects") {
+        let key = (field(o, "schema"), field(o, "kind"));
+        objects.entry(key).or_default().push((field(o, "name"), o));
+    }
     let columns = rows(s, "columns")
         .iter()
         .map(|c| (field(c, "id"), c))
@@ -282,11 +287,8 @@ pub(super) fn analyze(
                 }
             };
             let mut candidate = None;
-            for o in rows(s, "objects") {
-                if field(o, "schema") != t.schema || field(o, "kind") != t.kind {
-                    continue;
-                }
-                let raw = field(o, "name");
+            let key = (t.schema.as_str(), t.kind);
+            for &(raw, o) in objects.get(&key).into_iter().flatten() {
                 if let Some(args) = &t.args {
                     let (base, sig) = signature(raw);
                     if base != t.name {
