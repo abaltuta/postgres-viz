@@ -327,10 +327,14 @@ fn validate_snapshot<V: JsonValue>(s: &V) -> Check {
     let mut lengths = HashMap::with_capacity(definition_rows.len());
     for d in definition_rows {
         let owner = field(d, "ownerId");
+        let sql = field(d, "sql");
+        let units = if sql.is_ascii() {
+            sql.len()
+        } else {
+            sql.encode_utf16().count()
+        };
         if !ids.get(owner).is_some_and(Identifier::is_object)
-            || lengths
-                .insert(owner, field(d, "sql").encode_utf16().count() as i64)
-                .is_some()
+            || lengths.insert(owner, units as i64).is_some()
         {
             return Err(format!("invalid definition {}", wire::json_string(owner)));
         }
