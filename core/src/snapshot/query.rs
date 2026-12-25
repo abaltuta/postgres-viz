@@ -21,9 +21,12 @@ fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
     static FOLDS: LazyLock<HashMap<char, &'static str>> =
         LazyLock::new(|| serde_json::from_str(include_str!("case-fold.json")).unwrap());
     for c in s.chars() {
-        match FOLDS.get(&c) {
-            Some(mapping) => out.push_str(mapping),
-            None => out.push(c),
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if let Some(mapping) = FOLDS.get(&c) {
+            out.push_str(mapping);
+        } else {
+            out.push(c);
         }
     }
     out
@@ -128,7 +131,10 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
             label.clear();
             label.push_str(parent);
             push_qualified_name(&mut label, name);
-            if fold(&label, &mut folded).contains(term) || fold(name, &mut folded).contains(term) {
+            // The label already contains the full column name unless quotes were doubled.
+            if fold(&label, &mut folded).contains(term)
+                || name.contains('"') && fold(name, &mut folded).contains(term)
+            {
                 matches.push((Cow::Owned(label.clone()), "column"));
             }
         }
