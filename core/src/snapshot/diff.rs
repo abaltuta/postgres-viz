@@ -1,10 +1,11 @@
 use super::{JsonValue, Node, field, number, read_validated, rows};
 use crate::wire::json_string;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::{self, Write};
+use std::fmt;
+use std::io::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct ObjectName<'a> {
@@ -337,11 +338,14 @@ pub fn diff(
     let after_coverage = Coverage::new(&after, after_graph.definitions.len());
     let (before, after) = (before_graph, after_graph);
 
-    let mut report = if json_output {
-        Report::Json(Vec::new())
-    } else {
-        Report::Text(String::new())
+    let mut report = Report {
+        output: Vec::new(),
+        json: json_output,
+        changed: false,
     };
+    if json_output {
+        report.output.extend_from_slice(br#"{"changes":["#);
+    }
     structural_changes(
         before.objects.iter().copied(),
         after.objects.iter().copied(),
@@ -400,54 +404,50 @@ pub fn diff(
         }
     }
 
-    match report {
-        Report::Json(changes) => {
-            let changed = !changes.is_empty();
-            let mut output = json!({
-                "coverage": {
-                    "before": before_coverage,
-                    "after": after_coverage,
-                    "comparedDefinitions": definitions.then_some(compared),
-                    "unavailableDefinitions": definitions.then_some(unavailable),
-                },
-            });
-            output["changes"] = Value::Array(changes);
-            Ok((format!("{output}\n"), changed))
+    let mut output = report.output;
+    if json_output {
+        let coverage = json!({
+            "before": before_coverage,
+            "after": after_coverage,
+            "comparedDefinitions": definitions.then_some(compared),
+            "unavailableDefinitions": definitions.then_some(unavailable),
+        });
+        writeln!(output, "],\"coverage\":{coverage}}}").unwrap();
+    } else {
+        if !report.changed {
+            output.extend_from_slice(b"No changes.\n");
         }
-        Report::Text(mut text) => {
-            let changed = !text.is_empty();
-            if !changed {
-                text.push_str("No changes.\n");
-            }
-            writeln!(text, "Before: {before_coverage}").unwrap();
-            writeln!(text, "After: {after_coverage}").unwrap();
-            if definitions {
-                writeln!(
-                    text,
-                    "Definitions compared: {compared}. Available on only one side: {unavailable}."
-                )
-                .unwrap();
-            }
-            Ok((text, changed))
+        writeln!(output, "Before: {before_coverage}").unwrap();
+        writeln!(output, "After: {after_coverage}").unwrap();
+        if definitions {
+            writeln!(
+                output,
+                "Definitions compared: {compared}. Available on only one side: {unavailable}."
+            )
+            .unwrap();
         }
     }
+    Ok((String::from_utf8(output).unwrap(), report.changed))
 }
 
-enum Report {
-    Json(Vec<Value>),
-    Text(String),
+struct Report {
+    output: Vec<u8>,
+    json: bool,
+    changed: bool,
 }
 
 impl Report {
     fn push(&mut self, action: &str, kind: &str, key: &str, value: impl Serialize + fmt::Display) {
-        match self {
-            Self::Json(changes) => {
-                let mut change = json!({"action": action, "kind": kind});
-                change[key] = json!(value);
-                changes.push(change);
+        if self.json {
+            if self.changed {
+                self.output.push(b',');
             }
-            Self::Text(text) => writeln!(text, "{action} {kind}: {value}").unwrap(),
+            let change = json!({"action": action, "kind": kind, (key): value});
+            serde_json::to_writer(&mut self.output, &change).unwrap();
+        } else {
+            writeln!(self.output, "{action} {kind}: {value}").unwrap();
         }
+        self.changed = true;
     }
 }
 
