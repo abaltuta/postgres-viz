@@ -82,11 +82,7 @@ fn run() -> Result<ExitCode, String> {
                         )?
                     };
                     let report = query.review(&sql)?;
-                    print_output(if args.enabled("json") {
-                        format!("{report}\n")
-                    } else {
-                        review_text(&report)
-                    })
+                    print_review(&report, args.enabled("json")).map_err(|e| e.to_string())
                 }
                 _ => Err(format!("invalid arguments for {command}; see --help")),
             }
@@ -234,18 +230,27 @@ fn read_sql(source: impl Read) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-fn review_text(report: &serde_json::Value) -> String {
-    use std::fmt::Write;
-    let mut out = format!(
-        "{} · {}\n",
+fn print_review(report: &serde_json::Value, json: bool) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    if json {
+        serde_json::to_writer(&mut out, report)?;
+        writeln!(out)?;
+        return out.flush();
+    }
+    writeln!(
+        out,
+        "{} · {}",
         report["database"],
         report["scope"].as_str().unwrap()
-    );
+    )?;
     if report["partial"] == true {
-        out.push_str("Partial review. Check coverage before relying on these results.\n");
+        writeln!(
+            out,
+            "Partial review. Check coverage before relying on these results."
+        )?;
     }
     for issue in report["issues"].as_array().unwrap() {
-        writeln!(out, "! {}", issue["message"]).unwrap();
+        writeln!(out, "! {}", issue["message"])?;
     }
     for c in report["changes"].as_array().unwrap() {
         write!(
@@ -254,15 +259,14 @@ fn review_text(report: &serde_json::Value) -> String {
             c["statement"],
             c["operation"].as_str().unwrap(),
             c["target"]["name"]
-        )
-        .unwrap();
+        )?;
         if !c["after"].is_null() {
-            write!(out, "  {} -> {}", c["before"], c["after"]).unwrap();
+            write!(out, "  {} -> {}", c["before"], c["after"])?;
         }
-        out.push('\n');
+        writeln!(out)?;
         let rows = c["affected"].as_array().unwrap();
         if rows.is_empty() {
-            out.push_str("  No recorded dependents.\n");
+            writeln!(out, "  No recorded dependents.")?;
         }
         for r in rows {
             writeln!(
@@ -280,11 +284,10 @@ fn review_text(report: &serde_json::Value) -> String {
                 r["via"],
                 r["relationship"]["kind"],
                 r["reason"].as_str().unwrap()
-            )
-            .unwrap();
+            )?;
         }
     }
-    out
+    out.flush()
 }
 
 fn path_error(operation: &str, path: &str, error: std::io::Error) -> String {
