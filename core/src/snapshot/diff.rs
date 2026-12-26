@@ -210,6 +210,7 @@ impl<'a> Graph<'a> {
         }
 
         let column_rows = rows(snapshot, "columns");
+        let relationship_rows = rows(snapshot, "relationships");
         let mut columns_by_id = HashMap::with_capacity(column_rows.len());
         let mut columns = Vec::with_capacity(column_rows.len());
         for row in column_rows {
@@ -217,7 +218,9 @@ impl<'a> Graph<'a> {
                 owner: &objects_by_id[field(row, "objectId")],
                 name: field(row, "name"),
             };
-            columns_by_id.insert(field(row, "id"), name);
+            if !relationship_rows.is_empty() {
+                columns_by_id.insert(field(row, "id"), name);
+            }
             columns.push(Column {
                 name,
                 data_type: field(row, "type"),
@@ -233,7 +236,6 @@ impl<'a> Graph<'a> {
             Some(&name) => Endpoint::Column(name),
             None => Endpoint::Object(&objects_by_id[id]),
         };
-        let relationship_rows = rows(snapshot, "relationships");
         let mut relationships = Vec::with_capacity(relationship_rows.len());
         for row in relationship_rows {
             let constraint = match row["constraintId"].as_str().filter(|id| !id.is_empty()) {
