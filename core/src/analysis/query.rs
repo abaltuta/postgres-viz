@@ -134,6 +134,8 @@ pub(super) struct Catalog<'c> {
     calls: OnceCell<calls::Catalog<'c>>,
     indexes: OnceCell<Indexes<'c>>,
     relations: OnceCell<references::Relations<'c>>,
+    relation_columns: OnceCell<HashMap<&'c str, Vec<&'c Value>>>,
+    triggers: OnceCell<HashMap<&'c str, Vec<&'c Value>>>,
 }
 
 struct Indexes<'c> {
@@ -151,6 +153,8 @@ impl<'c> Catalog<'c> {
             calls: OnceCell::new(),
             indexes: OnceCell::new(),
             relations: OnceCell::new(),
+            relation_columns: OnceCell::new(),
+            triggers: OnceCell::new(),
         }
     }
 
@@ -161,6 +165,44 @@ impl<'c> Catalog<'c> {
     pub(super) fn relations(&self) -> &references::Relations<'c> {
         self.relations
             .get_or_init(|| references::Relations::new(self.capture))
+    }
+
+    pub(super) fn relation_columns(&self, relation: &str) -> Option<&Vec<&'c Value>> {
+        self.relation_columns
+            .get_or_init(|| {
+                let mut columns = HashMap::<_, Vec<_>>::new();
+                for column in list(&self.capture.snapshot["columns"]) {
+                    columns
+                        .entry(field(column, "objectId"))
+                        .or_default()
+                        .push(column);
+                }
+                columns
+            })
+            .get(relation)
+    }
+
+    pub(super) fn trigger_tables(&self, owner: &Value) -> Option<Vec<String>> {
+        let triggers = self.triggers.get_or_init(|| {
+            let mut triggers = HashMap::<_, Vec<_>>::new();
+            for edge in list(&self.capture.snapshot["relationships"]) {
+                if edge["kind"] == "executes"
+                    && let Some(target) = edge["target"].as_str()
+                {
+                    triggers.entry(target).or_default().push(edge);
+                }
+            }
+            triggers
+        });
+        let mut tables = Vec::new();
+        for edge in triggers.get(owner.as_str()?).into_iter().flatten() {
+            let parent =
+                self.relations().by_id.get(edge["source"].as_str()?)?["parentId"].as_str()?;
+            if !tables.iter().any(|table| table == parent) {
+                tables.push(parent.to_owned());
+            }
+        }
+        Some(tables)
     }
 
     pub(super) fn predicate_edges(&self) -> Vec<Value> {

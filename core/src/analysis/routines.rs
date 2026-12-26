@@ -192,7 +192,6 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
     if routines.is_empty() {
         return Some(Changes::default());
     }
-    let mut pl_batch = pl::Batch::default();
     routines.sort_by_key(|r| r["id"].as_str());
     let inserts = std::cell::LazyCell::new(|| catalog.insert_columns());
     let mut standard_dependencies = HashSet::new();
@@ -220,7 +219,7 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
         } else if simple(r, || inserts.as_ref(), &mut changes, &mut seen).is_some() {
             continue;
         } else if r["language"] == "plpgsql" {
-            pl::analyze(catalog, parser, r, &mut changes, &mut pl_batch, &mut seen)?;
+            pl::analyze(catalog, parser, r, &mut changes, &mut seen)?;
         } else if query::routine(catalog, parser, r, &mut changes, &mut seen).is_none() {
             if !parser.sql_rejected(r["body"].as_str()?)? {
                 return None;
@@ -629,19 +628,10 @@ mod tests {
         let capture = fixture("plpgsql", "BEGIN PERFORM e.actor FROM s.events AS e; END");
         let catalog = query::Catalog::new(&capture);
         let mut parser = Parser::new();
-        let mut batch = pl::Batch::default();
         let mut changes = Changes::default();
         let mut known = HashSet::from(["reads|f2|c2".to_owned()]);
         let mut routine = capture.metadata[0].1.clone();
-        pl::analyze(
-            &catalog,
-            &mut parser,
-            &routine,
-            &mut changes,
-            &mut batch,
-            &mut known,
-        )
-        .unwrap();
+        pl::analyze(&catalog, &mut parser, &routine, &mut changes, &mut known).unwrap();
         assert!(changes.edges.is_empty());
 
         routine["id"] = "f3".into();
@@ -650,15 +640,7 @@ mod tests {
         query::routine(&catalog, &mut parser, &sql, &mut changes, &mut known).unwrap();
         assert_eq!(changes.edges.len(), 1);
         assert_eq!(changes.edges[0]["id"], "reads|f3|c2");
-        pl::analyze(
-            &catalog,
-            &mut parser,
-            &routine,
-            &mut changes,
-            &mut batch,
-            &mut known,
-        )
-        .unwrap();
+        pl::analyze(&catalog, &mut parser, &routine, &mut changes, &mut known).unwrap();
         assert_eq!(changes.edges.len(), 1);
         assert_eq!(changes.proofs.len(), 3);
         assert_eq!(changes.proofs[0]["relationshipId"], "reads|f2|c2");

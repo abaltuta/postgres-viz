@@ -201,7 +201,6 @@ fn row_types_respect_schema_visibility_and_ambiguity() {
 
 pub(super) fn parse(
     catalog: &Catalog,
-    indexes: &super::Indexes,
     r: &Value,
     parser: &mut Parser,
     decls: &[Declaration],
@@ -228,7 +227,7 @@ pub(super) fn parse(
                         .filter_map(|v| v.get("PLpgSQL_recfield"))
                         .filter(|f| f["recparentno"].as_u64().unwrap_or(0) == no)
                     {
-                        if !indexes.columns.get(relation.as_str()).is_some_and(|cols| {
+                        if !catalog.relation_columns(&relation).is_some_and(|cols| {
                             cols.iter().any(|col| col["name"] == field["fieldname"])
                         }) {
                             return Some(Err(()));

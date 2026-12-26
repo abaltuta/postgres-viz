@@ -175,60 +175,12 @@ fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
     assert_eq!(commands.position(3, "perform", "b()"), None);
 }
 
-#[derive(Default)]
-pub(super) struct Batch<'c> {
-    indexes: Option<Indexes<'c>>,
-}
-
-struct Indexes<'c> {
-    columns: HashMap<&'c str, Vec<&'c Value>>,
-    triggers: HashMap<&'c str, Vec<&'c Value>>,
-}
-
-impl<'c> Indexes<'c> {
-    fn new(snapshot: &'c Value) -> Option<Self> {
-        let mut columns = HashMap::<_, Vec<_>>::new();
-        for column in array(&snapshot["columns"]) {
-            columns
-                .entry(column["objectId"].as_str()?)
-                .or_default()
-                .push(column);
-        }
-        let mut triggers = HashMap::<_, Vec<_>>::new();
-        for edge in array(&snapshot["relationships"]) {
-            if edge["kind"] == "executes"
-                && let Some(target) = edge["target"].as_str()
-            {
-                triggers.entry(target).or_default().push(edge);
-            }
-        }
-        Some(Self { columns, triggers })
-    }
-
-    fn trigger_tables(
-        &self,
-        catalog: &super::query::Catalog,
-        owner: &Value,
-    ) -> Option<Vec<String>> {
-        let mut tables = Vec::new();
-        for edge in self.triggers.get(owner.as_str()?).into_iter().flatten() {
-            let parent =
-                catalog.relations().by_id.get(edge["source"].as_str()?)?["parentId"].as_str()?;
-            if !tables.iter().any(|table| table == parent) {
-                tables.push(parent.to_owned());
-            }
-        }
-        Some(tables)
-    }
-}
-
 struct State<'a, 'c> {
     capture: &'a Capture,
     catalog: &'a super::query::Catalog<'c>,
     routine: &'a Value,
     changes: &'a mut Changes,
     variables: HashMap<String, Vec<String>>,
-    indexes: &'a Indexes<'c>,
     trigger_tables: Vec<String>,
     seen: &'a mut HashSet<String>,
     whole: BTreeSet<(String, String)>,
@@ -262,18 +214,9 @@ fn trigger_tables_preserve_catalog_order_and_validate_only_matching_triggers() {
         version: 160000,
     };
     let catalog = super::query::Catalog::new(&capture);
-    let indexes = Indexes::new(&capture.snapshot).unwrap();
-    assert_eq!(
-        indexes.trigger_tables(&catalog, &json!("f")).unwrap(),
-        ["x", "y"]
-    );
-    assert!(
-        indexes
-            .trigger_tables(&catalog, &json!("h"))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(indexes.trigger_tables(&catalog, &json!("g")).is_none());
+    assert_eq!(catalog.trigger_tables(&json!("f")).unwrap(), ["x", "y"]);
+    assert!(catalog.trigger_tables(&json!("h")).unwrap().is_empty());
+    assert!(catalog.trigger_tables(&json!("g")).is_none());
 }
 
 #[test]
@@ -323,7 +266,7 @@ impl State<'_, '_> {
 
     fn modifies(&mut self, field: Option<&str>) -> Option<()> {
         for rel in self.trigger_tables.clone() {
-            for col in self.indexes.columns.get(rel.as_str())? {
+            for col in self.catalog.relation_columns(&rel)? {
                 if field.is_none_or(|name| col["name"] == name) {
                     self.edge("modifies", col["id"].as_str()?, "fallback");
                 }
@@ -770,12 +713,11 @@ impl State<'_, '_> {
     }
 }
 
-pub(super) fn analyze<'c>(
-    catalog: &super::query::Catalog<'c>,
+pub(super) fn analyze(
+    catalog: &super::query::Catalog,
     parser: &mut Parser,
     r: &Value,
     changes: &mut Changes,
-    batch: &mut Batch<'c>,
     seen: &mut HashSet<String>,
 ) -> Option<()> {
     let capture = catalog.capture;
@@ -796,23 +738,18 @@ pub(super) fn analyze<'c>(
             _ => return None,
         },
     };
-    let indexes = match &mut batch.indexes {
-        Some(indexes) => indexes,
-        None => batch.indexes.insert(Indexes::new(&capture.snapshot)?),
-    };
-    let tree = match declarations::parse(catalog, indexes, r, parser, &decls)? {
+    let tree = match declarations::parse(catalog, r, parser, &decls)? {
         Ok(tree) => tree,
         Err(()) => return super::fallback::analyze(catalog, r, changes, seen),
     };
     let f = &tree.as_array()?.first()?["PLpgSQL_function"];
-    let tables = indexes.trigger_tables(catalog, &r["id"])?;
+    let tables = catalog.trigger_tables(&r["id"])?;
     let mut s = State {
         capture,
         catalog,
         routine: r,
         changes,
         variables: HashMap::new(),
-        indexes,
         trigger_tables: tables,
         seen,
         whole: BTreeSet::new(),
