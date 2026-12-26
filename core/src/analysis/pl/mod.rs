@@ -1,7 +1,6 @@
 use super::{Capture, Changes, Parser, Value, json};
 use crate::analysis::evidence::{EvidenceSource, unique_offset};
 use crate::analysis::{field as text, list as array};
-use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 mod declarations;
@@ -39,7 +38,7 @@ fn scoped_reads_preserve_column_evidence_and_suppress_table_fallback() {
 struct Source<'a> {
     evidence: EvidenceSource<'a>,
     delta: isize,
-    lexemes: OnceCell<Option<Vec<super::Lexeme>>>,
+    tokens: Option<Vec<[usize; 2]>>,
 }
 
 impl<'a> Source<'a> {
@@ -51,35 +50,8 @@ impl<'a> Source<'a> {
         Self {
             evidence,
             delta,
-            lexemes: OnceCell::new(),
+            tokens: None,
         }
-    }
-
-    fn identifier(&self, location: usize, parts: &[&str]) -> Option<(usize, usize)> {
-        let pos = location.checked_add_signed(self.delta)?;
-        let tokens = self
-            .lexemes
-            .get_or_init(|| super::tokens(self.evidence.sql))
-            .as_ref()?;
-        let i = tokens.binary_search_by_key(&pos, |t| t.range.start).ok()?;
-        let mut tokens = tokens[i..].iter();
-        let mut end = 0;
-        for (i, part) in parts.iter().enumerate() {
-            if i != 0 && tokens.next()?.token != sqlparser::tokenizer::Token::Period {
-                return None;
-            }
-            let token = tokens.next()?;
-            match &token.token {
-                sqlparser::tokenizer::Token::Word(w)
-                    if w.value == *part
-                        || w.quote_style.is_none() && w.value.eq_ignore_ascii_case(part) => {}
-                sqlparser::tokenizer::Token::Placeholder(p) if p == part => {}
-                sqlparser::tokenizer::Token::Mul if *part == "*" => {}
-                _ => return None,
-            }
-            end = token.range.end;
-        }
-        Some((pos, end))
     }
 
     fn snippet(&self, location: usize) -> Option<&str> {
@@ -132,7 +104,12 @@ impl<'a> Commands<'a> {
         }
     }
 
-    fn position(&mut self, line: usize, command: &'static str, tail: &str) -> Option<usize> {
+    fn position(
+        &mut self,
+        line: usize,
+        command: &'static str,
+        tail: &str,
+    ) -> Option<(usize, Vec<[usize; 2]>)> {
         let body = self.body.sql;
         let candidates = self.by_line.get_mut(&(line, command))?;
         let index = candidates.iter().position(|&i| {
@@ -143,7 +120,14 @@ impl<'a> Commands<'a> {
                     .get(self.spans.partition_point(|[a, _]| *a < start + tail.len()))
                     .is_some_and(|[a, b]| &body[*a..*b] == ";")
         })?;
-        self.body.position(self.spans[candidates.remove(index)?][0])
+        let i = candidates.remove(index)?;
+        let start = self.spans[i][0];
+        let tokens = self.spans[i..]
+            .iter()
+            .take_while(|[a, _]| *a < start + tail.len())
+            .map(|[a, b]| [a - start, b - start])
+            .collect();
+        Some((self.body.position(start)?, tokens))
     }
 }
 
@@ -156,19 +140,19 @@ fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
     let mut commands = Commands::new(body, &def, &spans);
     let position = |byte: usize| Some(def[..byte].encode_utf16().count());
     assert_eq!(
-        commands.position(2, "perform", "a() + 1"),
+        commands.position(2, "perform", "a() + 1").map(|v| v.0),
         position(def.find("a() + 1").unwrap())
     );
     assert_eq!(
-        commands.position(2, "perform", "a()"),
+        commands.position(2, "perform", "a()").map(|v| v.0),
         position(def.find("a()").unwrap())
     );
     assert_eq!(
-        commands.position(2, "perform", "a()"),
+        commands.position(2, "perform", "a()").map(|v| v.0),
         position(def.rfind("a()").unwrap())
     );
     assert_eq!(
-        commands.position(2, "call", "p()"),
+        commands.position(2, "call", "p()").map(|v| v.0),
         position(def.find("p()").unwrap())
     );
     assert_eq!(commands.position(2, "perform", "a()"), None);
@@ -256,7 +240,10 @@ impl State<'_, '_> {
         let mut proof = json!({"id":format!("e{}",self.changes.proofs.len()),"ownerId":self.routine["id"],
             "relationshipId":id,"provenance":"parsed","snippet":snippet});
         if source.evidence.definition_start.is_some() {
-            let (start, end) = source.identifier(location, parts)?;
+            let pos = location.checked_add_signed(source.delta)?;
+            let (start, end) = source
+                .evidence
+                .span(source.tokens.as_deref()?, pos, parts, true)?;
             proof["start"] = json!(source.evidence.position(start)?);
             proof["end"] = json!(source.evidence.position(end)?);
         }
@@ -329,7 +316,12 @@ impl State<'_, '_> {
         Some(())
     }
 
-    fn returned_copy(&mut self, f: &Value, mut initial: HashSet<u64>) -> Option<()> {
+    fn returned_copy(
+        &mut self,
+        parser: &mut Parser,
+        f: &Value,
+        mut initial: HashSet<u64>,
+    ) -> Option<()> {
         if self.trigger_tables.is_empty() {
             return Some(());
         }
@@ -344,7 +336,7 @@ impl State<'_, '_> {
                         .trim()
                         .eq_ignore_ascii_case(name)
                         // PG18 omits the expression for a direct variable return.
-                        || (ret["expr"].is_null() && self.command_position(ret, "return", name).is_some())
+                        || (ret["expr"].is_null() && self.command_source(ret, "return", name, 0).is_some())
                     {
                         for field in fields {
                             self.modifies(Some(field))?;
@@ -373,12 +365,13 @@ impl State<'_, '_> {
                     .is_some_and(|n| n > 0)
                 {
                     let sql = text(&assign["expr"]["PLpgSQL_expr"], "query");
-                    let toks = super::tokens(sql)?;
-                    if let [lhs, op, rhs] = toks.as_slice()
-                        && super::identifier(lhs).as_deref()
+                    let toks = parser.scan(sql)?;
+                    if let &[[a, b], [c, d], [e, f]] = toks.as_slice()
+                        && declarations::ident(&sql[a..b]).as_deref()
                             == datum["PLpgSQL_rec"]["refname"].as_str()
-                        && matches!(&sql[op.range.clone()], ":=" | "=")
-                        && (super::keyword(rhs, "new") || super::keyword(rhs, "old"))
+                        && matches!(&sql[c..d], ":=" | "=")
+                        && (sql[e..f].eq_ignore_ascii_case("new")
+                            || sql[e..f].eq_ignore_ascii_case("old"))
                     {
                         copy = Some(id);
                     }
@@ -404,18 +397,7 @@ impl State<'_, '_> {
         parser: &mut Parser,
         expr: &Value,
         dynamic: bool,
-        perform: bool,
-    ) -> Option<()> {
-        self.fragment_at(parser, expr, dynamic, perform, None)
-    }
-
-    fn fragment_at(
-        &mut self,
-        parser: &mut Parser,
-        expr: &Value,
-        dynamic: bool,
-        perform: bool,
-        position: Option<usize>,
+        source: Option<Source>,
     ) -> Option<()> {
         let sql = expr["query"].as_str()?;
         let mode = expr["parseMode"].as_i64().unwrap_or(0);
@@ -435,17 +417,7 @@ impl State<'_, '_> {
             }
             _ => return None,
         };
-        let source = if perform {
-            let args = sql.strip_prefix("SELECT")?.trim_start();
-            Source::new(
-                args,
-                definition,
-                -((sql.len() - args.len()) as isize),
-                position,
-            )
-        } else {
-            Source::new(sql, definition, delta, position)
-        };
+        let source = source.unwrap_or_else(|| Source::new(sql, definition, delta, None));
         let Some(tree) = parser.sql(&input) else {
             if !parser.sql_rejected(&input)? {
                 return None;
@@ -460,7 +432,7 @@ impl State<'_, '_> {
             );
             return Some(());
         };
-        self.scoped_query(parser, &source, &tree)?;
+        self.scoped_query(parser, source, &tree)?;
         if dynamic {
             let arg = &tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"][0]["ResTarget"]["val"];
             if let Some(command) = arg["A_Const"]["sval"]["sval"].as_str() {
@@ -477,7 +449,7 @@ impl State<'_, '_> {
                 }
                 let old = std::mem::take(&mut self.variables);
                 let tables = std::mem::take(&mut self.trigger_tables);
-                let outcome = self.scoped_query(parser, &src, &commands);
+                let outcome = self.scoped_query(parser, src, &commands);
                 self.variables = old;
                 self.trigger_tables = tables;
                 outcome?;
@@ -488,12 +460,9 @@ impl State<'_, '_> {
         Some(())
     }
 
-    fn scoped_query(&mut self, parser: &mut Parser, src: &Source, tree: &Value) -> Option<()> {
-        let tokens = match super::tokens(src.evidence.sql) {
-            Some(tokens) => tokens
-                .into_iter()
-                .map(|t| [t.range.start, t.range.end])
-                .collect(),
+    fn scoped_query(&mut self, parser: &mut Parser, src: Source, tree: &Value) -> Option<()> {
+        let tokens = match src.tokens {
+            Some(tokens) => tokens,
             None => parser.scan(src.evidence.sql)?,
         };
         let result = super::query::pl_fragment(
@@ -548,7 +517,7 @@ impl State<'_, '_> {
                                     .as_str(),
                                 "new" | "old"
                             ) => {}
-                    "PLpgSQL_expr" => self.fragment(parser, n, dynamic, false)?,
+                    "PLpgSQL_expr" => self.fragment(parser, n, dynamic, None)?,
                     "PLpgSQL_stmt_if" => {
                         for key in ["cond", "then_body", "elsif_list", "else_body"] {
                             self.walk(parser, &n[key], false)?;
@@ -556,24 +525,19 @@ impl State<'_, '_> {
                     }
                     "PLpgSQL_stmt_perform" => {
                         let expr = &n["expr"]["PLpgSQL_expr"];
-                        let tail = expr["query"].as_str()?.strip_prefix("SELECT")?.trim_start();
-                        let position = self.command_position(n, "perform", tail)?;
-                        self.fragment_at(parser, expr, false, true, Some(position))?
+                        let sql = expr["query"].as_str()?;
+                        let tail = sql.strip_prefix("SELECT")?.trim_start();
+                        let source =
+                            self.command_source(n, "perform", tail, sql.len() - tail.len())?;
+                        self.fragment(parser, expr, false, Some(source))?
                     }
                     "PLpgSQL_stmt_call" if n["is_call"] == true => {
                         let sql = n["expr"]["PLpgSQL_expr"]["query"].as_str()?;
                         let tree = parser.sql(sql)?;
                         let f = &tree["stmts"][0]["stmt"]["CallStmt"]["funccall"];
                         let start = f["location"].as_u64()? as usize;
-                        let tail = sql.get(start..)?;
-                        let position = self.command_position(n, "call", tail)?;
-                        let src = Source::new(
-                            tail,
-                            text(self.routine, "definition"),
-                            -(start as isize),
-                            Some(position),
-                        );
-                        self.procedure(parser, f, &src)?;
+                        let src = self.command_source(n, "call", sql.get(start..)?, start)?;
+                        self.procedure(parser, f, src)?;
                     }
                     "PLpgSQL_stmt_block" => {
                         self.block(parser, n)?;
@@ -616,12 +580,13 @@ impl State<'_, '_> {
         Some(())
     }
 
-    fn command_position(
+    fn command_source<'s>(
         &mut self,
         stmt: &Value,
         command: &'static str,
-        tail: &str,
-    ) -> Option<usize> {
+        tail: &'s str,
+        prefix: usize,
+    ) -> Option<Source<'s>> {
         let line = stmt["lineno"].as_u64()? as usize;
         let commands = self.commands.get_or_insert_with(|| {
             Commands::new(
@@ -630,7 +595,12 @@ impl State<'_, '_> {
                 self.body_spans,
             )
         });
-        commands.position(line, command, tail)
+        let (position, tokens) = commands.position(line, command, tail)?;
+        Some(Source {
+            evidence: EvidenceSource::at(tail, Some(position)),
+            delta: -(prefix as isize),
+            tokens: Some(tokens),
+        })
     }
 
     fn block(&mut self, parser: &mut Parser, n: &Value) -> Option<()> {
@@ -660,12 +630,11 @@ impl State<'_, '_> {
                     let expr = &body[range.clone()];
                     let position = unique_offset(def, body)
                         .map(|i| def[..i + range.start].encode_utf16().count());
-                    self.fragment_at(
+                    self.fragment(
                         parser,
                         &json!({"query":expr,"parseMode":2}),
                         false,
-                        false,
-                        position,
+                        Some(Source::new(expr, def, -7, position)),
                     )?;
                     if self
                         .trigger_vars
@@ -698,7 +667,7 @@ impl State<'_, '_> {
             self.variables.insert(d.name, rows);
         }
         if root {
-            self.returned_copy(self.function, copies)?;
+            self.returned_copy(parser, self.function, copies)?;
         }
         self.walk(parser, &n["body"], false)?;
         if !n["exceptions"].is_null() {

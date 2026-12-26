@@ -18,8 +18,6 @@ regex = { version = "1.13.2", default-features = false, features = ["std", "perf
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.11"
-# Only the tokenizer is used. Recursive stack growth applies to the AST parser.
-sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 whoami = "2.1.3"
 
 [dev-dependencies]

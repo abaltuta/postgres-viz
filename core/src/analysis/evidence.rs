@@ -94,6 +94,61 @@ impl<'a> EvidenceSource<'a> {
         })
     }
 
+    pub(super) fn span(
+        &self,
+        tokens: &[[usize; 2]],
+        pos: usize,
+        parts: &[&str],
+        call: bool,
+    ) -> Option<(usize, usize)> {
+        let mut i = tokens.binary_search_by_key(&pos, |r| r[0]).ok()?;
+        let mut start = i;
+        let token = |i: usize| {
+            let &[a, b] = tokens.get(i)?;
+            self.sql.get(a..b)
+        };
+        for (j, part) in parts.iter().enumerate() {
+            if j > 0 {
+                while !call && start > 0 && token(i) == Some(")") && token(start - 1) == Some("(") {
+                    start -= 1;
+                    i += 1;
+                }
+                if token(i)? != "." {
+                    return None;
+                }
+                i += 1;
+            }
+            let raw = token(i)?;
+            i += 1;
+            if raw.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("U&\"")) {
+                if token(i).is_some_and(|t| t.eq_ignore_ascii_case("uescape")) {
+                    i += 2;
+                }
+                continue;
+            }
+            let mut word =
+                if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    inner.replace("\"\"", "\"")
+                } else {
+                    raw.to_ascii_lowercase()
+                };
+            if word.len() > 63 {
+                let mut end = 63;
+                while !word.is_char_boundary(end) {
+                    end -= 1;
+                }
+                word.truncate(end);
+            }
+            if word != *part {
+                return None;
+            }
+        }
+        if i <= start || call && token(i) != Some("(") {
+            return None;
+        }
+        Some((tokens[start][0], tokens.get(i - 1)?[1]))
+    }
+
     pub(super) fn position(&self, pos: usize) -> Option<usize> {
         let prefix = self.definition_start?;
         if !self.sql.is_char_boundary(pos) {

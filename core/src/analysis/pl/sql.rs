@@ -56,7 +56,7 @@ impl State<'_, '_> {
         &mut self,
         parser: &mut super::Parser,
         f: &Value,
-        source: &Source,
+        source: Source,
     ) -> Option<()> {
         let parts = names(&f["funcname"])?;
         let catalog = self.catalog.calls();
@@ -68,7 +68,7 @@ impl State<'_, '_> {
         self.proof(
             "calls",
             &id,
-            source,
+            &source,
             f["location"].as_u64()? as usize,
             &parts,
         )?;

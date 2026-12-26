@@ -1,12 +1,11 @@
 use super::{Changes, evidence::EvidenceSource, parser::Parser, query};
 use crate::catalog::Capture;
 use query::InsertColumns;
+use regex::{Match, Regex};
 use serde_json::{Value, json};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::LazyLock;
 #[cfg(test)]
 #[path = "../../bench/inserts.rs"]
 mod bench;
@@ -18,80 +17,48 @@ mod fallback;
 #[path = "pl/mod.rs"]
 mod pl;
 
-struct Lexeme {
-    token: Token,
-    range: Range<usize>,
+// The last alternative keeps unsupported punctuation visible so the
+// shortcut rejects the whole statement instead of skipping over it.
+static SIMPLE_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(?:[^"]|"")*"|'(?:[^'\\]|'')*'|[A-Za-z_][A-Za-z_0-9$]*|\$?[0-9]+|[^ \t\n]"#)
+        .unwrap()
+});
+
+fn keyword(t: &Match, k: &str) -> bool {
+    t.as_str().eq_ignore_ascii_case(k)
 }
 
-fn tokens(body: &str) -> Option<Vec<Lexeme>> {
-    // PL source matching uses LF lines. Send other line endings, compiler
-    // directives, and bodies with comments through the general analyzer.
-    if body.contains('\r') {
+fn identifier(t: &Match) -> Option<String> {
+    let raw = t.as_str();
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let name = inner.replace("\"\"", "\"");
+        return (!name.is_empty() && name.len() <= 63).then_some(name);
+    }
+    if raw.len() > 63 || !matches!(raw.as_bytes()[0], b'A'..=b'Z' | b'a'..=b'z' | b'_') {
         return None;
     }
-    let spans = Tokenizer::new(&PostgreSqlDialect {}, body)
-        .tokenize_with_location()
-        .ok()?;
-    let mut result = Vec::new();
-    let mut chars = body.chars();
-    let mut current = Location::new(1, 1);
-    let mut offset = |want: Location| {
-        while current < want {
-            if chars.next()? == '\n' {
-                current.line += 1;
-                current.column = 1;
-            } else {
-                current.column += 1;
-            }
-        }
-        (current == want).then_some(body.len() - chars.as_str().len())
-    };
-    for t in spans {
-        let range = offset(t.span.start)?..offset(t.span.end)?;
-        match t.token {
-            Token::Whitespace(Whitespace::Space | Whitespace::Tab | Whitespace::Newline)
-                if body[range.clone()]
-                    .bytes()
-                    .all(|c| matches!(c, b' ' | b'\t' | b'\n')) => {}
-            Token::Whitespace(_) => return None,
-            token => result.push(Lexeme { token, range }),
-        }
-    }
-    Some(result)
-}
-
-fn keyword(t: &Lexeme, k: &str) -> bool {
-    matches!(&t.token,Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
-}
-
-fn identifier(t: &Lexeme) -> Option<String> {
-    let Token::Word(w) = &t.token else {
-        return None;
-    };
-    if w.value.is_empty() || w.value.len() > 63 {
+    let upper = raw.to_ascii_uppercase();
+    // PostgreSQL uses names such as SELECT and END_P for keyword tokens.
+    if pg_query::protobuf::Token::from_str_name(&upper).is_some()
+        || pg_query::protobuf::Token::from_str_name(&format!("{upper}_P")).is_some()
+    {
         return None;
     }
-    match w.quote_style {
-        Some('"') => Some(w.value.clone()),
-        None if w.keyword == Keyword::NoKeyword && w.value.is_ascii() => {
-            Some(w.value.to_ascii_lowercase())
-        }
-        _ => None,
-    }
+    Some(raw.to_ascii_lowercase())
 }
 
-fn scalar(t: &Lexeme, input_count: u64) -> bool {
-    match &t.token {
-        Token::Placeholder(slot) => slot
-            .strip_prefix('$')
-            .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n > 0 && u64::from(n) <= input_count),
-        Token::SingleQuotedString(s) => !s.contains('\\'),
-        Token::Number(n, false) => n.len() < 100 && n.bytes().all(|c| c.is_ascii_digit()),
-        _ => ["true", "false", "null", "current_timestamp", "current_date"]
+fn scalar(t: &Match, input_count: u64) -> bool {
+    let s = t.as_str();
+    if let Some(slot) = s.strip_prefix('$') {
+        return slot
+            .parse::<u32>()
+            .is_ok_and(|n| n > 0 && u64::from(n) <= input_count);
+    }
+    (s.len() >= 2 && s.starts_with('\'') && s.ends_with('\''))
+        || (s.len() < 100 && s.bytes().all(|c| c.is_ascii_digit()))
+        || ["true", "false", "null", "current_timestamp", "current_date"]
             .iter()
-            .any(|k| keyword(t, k)),
-    }
+            .any(|k| keyword(t, k))
 }
 
 fn scalar_type(oid: &Value) -> bool {
@@ -122,14 +89,14 @@ struct InsertTarget<'a> {
 
 // Accept exactly one VALUES row of scalar constants and positional slots.
 fn insert<'a>(
-    stmt: &[Lexeme],
+    stmt: &[Match],
     columns: &InsertColumns<'a>,
     slots: u64,
 ) -> Option<Vec<InsertTarget<'a>>> {
     let [into, schema, dot, table, open, rest @ ..] = stmt else {
         return None;
     };
-    if !keyword(into, "into") || dot.token != Token::Period || open.token != Token::LParen {
+    if !keyword(into, "into") || dot.as_str() != "." || open.as_str() != "(" {
         return None;
     }
     let schema = identifier(schema)?;
@@ -141,30 +108,30 @@ fn insert<'a>(
         let id = *columns.get(&(schema.as_str(), table.as_str(), identifier(token)?.as_str()))?;
         targets.push(InsertTarget {
             id,
-            range: token.range.clone(),
+            range: token.range(),
         });
-        match toks.next()?.token {
-            Token::Comma => (),
-            Token::RParen => break,
+        match toks.next()?.as_str() {
+            "," => (),
+            ")" => break,
             _ => return None,
         }
     }
-    if !keyword(toks.next()?, "values") || toks.next()?.token != Token::LParen {
+    if !keyword(toks.next()?, "values") || toks.next()?.as_str() != "(" {
         return None;
     }
     for i in 0..targets.len() {
-        if i > 0 && toks.next()?.token != Token::Comma {
+        if i > 0 && toks.next()?.as_str() != "," {
             return None;
         }
         if !scalar(toks.next()?, slots) {
             return None;
         }
     }
-    (toks.next()?.token == Token::RParen && toks.next().is_none()).then_some(targets)
+    (toks.next()?.as_str() == ")" && toks.next().is_none()).then_some(targets)
 }
 
-fn statement(tokens: &[Lexeme], pl: bool) -> Option<&[Lexeme]> {
-    let tokens = if tokens.last()?.token == Token::SemiColon {
+fn statement<'a>(tokens: &'a [Match<'a>], pl: bool) -> Option<&'a [Match<'a>]> {
+    let tokens = if tokens.last()?.as_str() == ";" {
         &tokens[..tokens.len() - 1]
     } else {
         tokens
@@ -175,8 +142,7 @@ fn statement(tokens: &[Lexeme], pl: bool) -> Option<&[Lexeme]> {
     let [begin, rest @ .., semi, end] = tokens else {
         return None;
     };
-    (keyword(begin, "begin") && keyword(end, "end") && semi.token == Token::SemiColon)
-        .then_some(rest)
+    (keyword(begin, "begin") && keyword(end, "end") && semi.as_str() == ";").then_some(rest)
 }
 
 pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<Changes> {
@@ -256,7 +222,7 @@ fn simple<'a>(
     if pl && !body.trim_start().get(..5)?.eq_ignore_ascii_case("begin") {
         return None;
     }
-    let toks = tokens(body)?;
+    let toks: Vec<_> = SIMPLE_TOKENS.find_iter(body).collect();
     let stmt = statement(&toks, pl)?;
     if let [op, value] = stmt
         && keyword(op, if pl { "return" } else { "select" })
@@ -273,8 +239,8 @@ fn simple<'a>(
     }
     let targets = insert(rest, catalog()?, slots)?;
     let def = r["definition"].as_str()?;
-    let stmt_start = op.range.start;
-    let stmt_end = stmt.last()?.range.end;
+    let stmt_start = op.start();
+    let stmt_end = stmt.last()?.end();
     let source = if pl {
         &body[stmt_start..stmt_end]
     } else {
@@ -441,6 +407,10 @@ mod tests {
             "INSERT INTO s.events(actor) SELECT actor FROM s.events",
             "SELECT 1; SELECT 2",
             "SELECT $2",
+            "SELECT 1 + 2",
+            "SELECT 'unclosed",
+            "INSERT INTO s.events(actor) VALUES (/* comment */ $1)",
+            "INSERT INTO s.events(actor) VALUES ($1::bigint)",
         ] {
             let cap = fixture("sql", body);
             let catalog = query::Catalog::new(&cap).insert_columns().unwrap();
@@ -646,6 +616,29 @@ mod tests {
         assert_eq!(changes.proofs[0]["relationshipId"], "reads|f2|c2");
         assert_eq!(changes.proofs[1]["relationshipId"], "reads|f3|c2");
         assert_eq!(changes.proofs[2]["relationshipId"], "reads|f3|c2");
+    }
+
+    #[test]
+    fn quoted_call_uses_the_body_scan_and_preserves_the_name_range() {
+        let name = r#"s."log""🗺""#;
+        let body = format!("BEGIN /* 🎯 */ CALL {name}(); END");
+        let mut cap = fixture("plpgsql", &body);
+        cap.metadata.push((
+            "routine".into(),
+            json!({
+                "id":"p","kind":"p","schema":"s","name":"log\"🗺","inputCount":0,
+                "argTypes":[],"inputTypes":""
+            }),
+        ));
+        let mut parser = Parser::new();
+        let changes = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
+        assert_eq!(parser.scans, 1);
+        let proof = &changes.proofs[0];
+        assert_eq!(proof["relationshipId"], "calls|f2|p");
+        let def = cap.metadata[0].1["definition"].as_str().unwrap();
+        let start = def[..def.find(name).unwrap()].encode_utf16().count();
+        assert_eq!(proof["start"], start);
+        assert_eq!(proof["end"], start + name.encode_utf16().count());
     }
 
     #[test]
