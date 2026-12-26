@@ -140,7 +140,7 @@ pub(super) struct Catalog<'c> {
 
 struct Indexes<'c> {
     base: HashMap<&'c str, Rc<Vec<Slot>>>,
-    parents: HashMap<&'c str, &'c str>,
+    columns_by_id: HashMap<&'c str, &'c Value>,
     unordered: HashSet<&'c str>,
     existing: HashSet<&'c str>,
     dependencies: HashMap<(&'c str, &'c str), Vec<&'c Value>>,
@@ -236,7 +236,10 @@ impl<'c> Catalog<'c> {
     }
 
     pub(super) fn column_parent(&self, id: &str) -> Option<&'c str> {
-        self.indexes().parents.get(id).copied()
+        self.indexes()
+            .columns_by_id
+            .get(id)
+            .map(|&col| field(col, "objectId"))
     }
 
     pub(super) fn insert_columns(&self) -> Option<InsertColumns<'c>> {
@@ -265,14 +268,12 @@ impl<'c> Catalog<'c> {
         self.indexes.get_or_init(|| {
             let mut base: HashMap<_, Rc<Vec<Slot>>> = HashMap::new();
             let columns = list(&self.capture.snapshot["columns"]);
-            let mut parents = HashMap::with_capacity(columns.len());
+            let mut columns_by_id = HashMap::with_capacity(columns.len());
             let mut unordered = HashSet::new();
-            let calls = self.calls();
             for col in columns {
                 let id = field(col, "id");
                 let parent = field(col, "objectId");
-                parents.insert(id, parent);
-                let oid = calls.columns.get(id).copied().unwrap_or_default();
+                columns_by_id.insert(id, col);
                 let slots = Rc::make_mut(base.entry(parent).or_default());
                 if col["position"].as_u64() != Some((slots.len() + 1) as u64) {
                     unordered.insert(parent);
@@ -281,7 +282,7 @@ impl<'c> Catalog<'c> {
                     name: field(col, "name").into(),
                     ids: vec![id.into()],
                     shape: composite::Shape {
-                        oid: oid.into(),
+                        oid: field(col, "typeOID").into(),
                         fields: None,
                     },
                     ..Slot::default()
@@ -302,7 +303,7 @@ impl<'c> Catalog<'c> {
             }
             Indexes {
                 base,
-                parents,
+                columns_by_id,
                 unordered,
                 existing,
                 dependencies,
@@ -384,7 +385,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             }
             let id = field(e, "target");
             catalog_deps.insert(id, field(e, "id"));
-            catalog_relations.insert(*indexes.parents.get(id).unwrap_or(&id));
+            catalog_relations.insert(catalog.column_parent(id).unwrap_or(id));
         }
         Self {
             pl: None,
@@ -438,7 +439,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             self.whole_events.extend(ids.iter().cloned());
         }
         for target in ids {
-            let parent = *self.indexes.parents.get(target.as_str())?;
+            let parent = self.catalog.column_parent(target)?;
             let kind = if self.mode == Mode::View {
                 "selects"
             } else {
@@ -963,9 +964,8 @@ fn analyze_view(
         for target in slot.ids {
             let corroborated = a.catalog_deps.contains_key(target.as_str())
                 || slot.whole.contains(&target)
-                    && a.indexes
-                        .parents
-                        .get(target.as_str())
+                    && a.catalog
+                        .column_parent(&target)
                         .is_some_and(|parent| a.catalog_relations.contains(parent));
             if source == &target || !corroborated {
                 continue;

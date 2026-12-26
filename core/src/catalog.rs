@@ -19,14 +19,6 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn column_types(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.snapshot["columns"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|column| Some((field(column, "id"), column.get("typeOID")?.as_str()?)))
-    }
-
     pub fn strip_column_types(&mut self) {
         for column in self.snapshot["columns"].as_array_mut().unwrap() {
             column.as_object_mut().unwrap().remove("typeOID");
@@ -630,7 +622,8 @@ mod tests {
             result.snapshot["objects"][1],
             json!({"id":"r2","schema":"s","name":"v","kind":"view"})
         );
-        assert_eq!(result.column_types().collect::<Vec<_>>(), [("c2_1", "23")]);
+        assert_eq!(result.snapshot["columns"][0]["id"], "c2_1");
+        assert_eq!(result.snapshot["columns"][0]["typeOID"], "23");
         result.strip_column_types();
         assert!(result.snapshot["columns"][0].get("typeOID").is_none());
         assert_eq!(

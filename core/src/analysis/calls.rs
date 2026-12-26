@@ -95,7 +95,6 @@ pub(in crate::analysis) struct Catalog<'a> {
     types: HashMap<&'a str, Vec<NamedType<'a>>>,
     flags: HashMap<&'a str, TypeFlags>,
     pub(super) shapes: HashMap<&'a str, &'a Value>,
-    pub(in crate::analysis) columns: HashMap<&'a str, &'a str>,
     pub(in crate::analysis) relation_types: HashMap<&'a str, &'a str>,
     casts: HashMap<(&'a str, &'a str), &'a str>,
     ancestors: HashSet<(&'a str, &'a str)>,
@@ -116,10 +115,7 @@ struct TypeFlags {
 
 impl<'a> Catalog<'a> {
     pub(in crate::analysis) fn new(c: &'a Capture) -> Self {
-        let mut result = Self {
-            columns: c.column_types().collect(),
-            ..Self::default()
-        };
+        let mut result = Self::default();
         for (category, row) in &c.metadata {
             match category.as_str() {
                 "scalar_builtin_function" | "pinned_set_function" | "set_returning_operator" => {
@@ -701,11 +697,9 @@ pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Optio
     if let Some(ids) = scope.lookup(&names(&arg["ColumnRef"]["fields"]))
         && let [id] = ids.as_slice()
     {
-        return a
-            .calls
-            .columns
-            .get(id.as_str())
-            .map(|oid| (*oid).to_owned());
+        return a.indexes.columns_by_id.get(id.as_str())?["typeOID"]
+            .as_str()
+            .map(str::to_owned);
     }
     if let Some(oid) = parameter_type(a, arg) {
         return Some(oid.into());

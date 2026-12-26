@@ -309,8 +309,8 @@ impl<'a> Resolver<'a, '_> {
                 }
                 if hits == 0 {
                     for id in r.slots.iter().flat_map(|c| &c.ids) {
-                        if let Some(p) = self.indexes.parents.get(id.as_str()) {
-                            merge(&mut candidates, vec![(*p).into()]);
+                        if let Some(p) = self.catalog.column_parent(id) {
+                            merge(&mut candidates, vec![p.into()]);
                         }
                     }
                 }
@@ -381,13 +381,7 @@ impl<'a> Resolver<'a, '_> {
         );
         if self.mode == Mode::Routine {
             for id in candidates {
-                let target = self
-                    .indexes
-                    .parents
-                    .get(id.as_str())
-                    .copied()
-                    .unwrap_or(&id)
-                    .to_owned();
+                let target = self.catalog.column_parent(&id).unwrap_or(&id).to_owned();
                 self.uncertain.insert(target.clone());
                 self.tables.insert(("reads".into(), target));
             }
