@@ -199,25 +199,24 @@ impl<'c> Catalog<'c> {
 
     pub(super) fn insert_columns(&self) -> Option<InsertColumns<'c>> {
         let objects = &self.relations().by_id;
-        self.capture.snapshot["columns"]
-            .as_array()?
-            .iter()
-            .map(|column| {
-                let owner = objects.get(column["objectId"].as_str()?)?;
-                if !matches!(
-                    owner["kind"].as_str(),
-                    Some("table" | "foreign" | "view" | "matview")
-                ) {
-                    return None;
-                }
-                let key = (
-                    owner["schema"].as_str()?,
-                    owner["name"].as_str()?,
-                    column["name"].as_str()?,
-                );
-                Some((key, column["id"].as_str()?))
-            })
-            .collect()
+        let columns = self.capture.snapshot["columns"].as_array()?;
+        let mut index = InsertColumns::with_capacity(columns.len());
+        for column in columns {
+            let owner = objects.get(column["objectId"].as_str()?)?;
+            if !matches!(
+                owner["kind"].as_str(),
+                Some("table" | "foreign" | "view" | "matview")
+            ) {
+                return None;
+            }
+            let key = (
+                owner["schema"].as_str()?,
+                owner["name"].as_str()?,
+                column["name"].as_str()?,
+            );
+            index.insert(key, column["id"].as_str()?);
+        }
+        Some(index)
     }
 
     fn indexes(&self) -> &Indexes<'c> {
