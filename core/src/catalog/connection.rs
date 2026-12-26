@@ -1,4 +1,5 @@
 use super::{CONNECT_ERROR, stage};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use postgres::config::{ChannelBinding, Host, LoadBalanceHosts, SslMode};
 use postgres::{Client, Config, SimpleQueryMessage};
 use postgres_native_tls::MakeTlsConnector;
@@ -212,23 +213,16 @@ fn resolve_settings(uri: &str, mut settings: Settings) -> Result<Settings, Strin
             );
         }
     }
-    if !query.is_empty() && query.split('&').any(|p| p.split_once('=').is_none()) {
-        return Err(fail());
-    }
-    // PostgreSQL connection URIs use percent encoding without HTML form's
-    // special treatment of '+', which can occur in unescaped passwords.
-    let escaped;
-    let query = if query.contains('+') {
-        escaped = query.replace('+', "%2B");
-        &escaped
-    } else {
-        query
-    };
-    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-        if name == "ssl" && value == "true" {
-            put(&mut explicit, "sslmode", "require");
-        } else if name != "user" || !value.is_empty() {
-            put(&mut explicit, &name, value);
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=').ok_or_else(fail)?;
+            let name = percent_decode_str(name).decode_utf8_lossy();
+            let value = percent_decode_str(value).decode_utf8_lossy();
+            if name == "ssl" && value == "true" {
+                put(&mut explicit, "sslmode", "require");
+            } else if name != "user" || !value.is_empty() {
+                put(&mut explicit, &name, value);
+            }
         }
     }
     let get = |name| explicit.get(name).or_else(|| settings.get(name));
@@ -252,7 +246,7 @@ fn resolve_settings(uri: &str, mut settings: Settings) -> Result<Settings, Strin
 
 fn driver_configs(settings: &Settings) -> Result<Vec<Config>, String> {
     let fail = || CONNECT_ERROR.to_owned();
-    let mut query = form_urlencoded::Serializer::new(String::new());
+    let mut query = Vec::new();
     let local_options = [
         "host",
         "hostaddr",
@@ -305,7 +299,10 @@ fn driver_configs(settings: &Settings) -> Result<Vec<Config>, String> {
             continue;
         }
         if driver_options.contains(&name.as_str()) {
-            query.append_pair(name, value);
+            query.push(format!(
+                "{name}={}",
+                utf8_percent_encode(value, NON_ALPHANUMERIC)
+            ));
         } else {
             if name.is_empty()
                 || !name
@@ -327,7 +324,7 @@ fn driver_configs(settings: &Settings) -> Result<Vec<Config>, String> {
             }
         }
     }
-    let mut config: Config = format!("postgresql:///?{}", query.finish().replace('+', "%20"))
+    let mut config: Config = format!("postgresql:///?{}", query.join("&"))
         .parse()
         .map_err(stage(CONNECT_ERROR))?;
     if !startup.is_empty() {
@@ -698,13 +695,14 @@ mod tests {
     }
 
     #[test]
-    fn query_password_preserves_literal_plus() {
+    fn query_password_preserves_literal_plus_and_encoded_delimiters() {
         let (config, _) = options(
-            "postgresql://test@localhost/test?password=a+b%2Bc%20d",
+            "postgresql://test@localhost/test?password=a+b%2Bc%20d%26user%3Dx=%25é",
             defaults(None),
         )
         .unwrap();
-        assert_eq!(config.get_password(), Some(b"a+b+c d".as_slice()));
+        assert_eq!(config.get_password(), Some("a+b+c d&user=x=%é".as_bytes()));
+        assert_eq!(config.get_user(), Some("test"));
     }
 
     #[test]
@@ -866,6 +864,7 @@ mod tests {
         for uri in [
             "postgresql://user:secret%00@localhost/",
             "postgresql://user:secret@localhost/?bad",
+            "postgresql://user:secret@localhost/?user=ok&",
             "postgresql://user:secret@localhost/?port=%invalid",
         ] {
             let err = options(uri, defaults(None)).err().unwrap();
