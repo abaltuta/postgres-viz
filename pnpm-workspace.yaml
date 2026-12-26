@@ -1,3 +1,6 @@
 allowBuilds:
   "@vscode/vsce-sign": false
   esbuild: true
+
+overrides:
+  "@vscode/vsce>minimatch@10": "11.0.24"
