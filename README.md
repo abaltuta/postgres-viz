@@ -2,7 +2,7 @@
 
 Find what reads or writes a PostgreSQL column before you change it. Follow the dependency from a column through a function to a view, then inspect the SQL behind each link. A read-only scan produces a snapshot you can explore offline in a local browser, in VS Code, or from the terminal.
 
-![Orbital map of the commerce database showing the invoice-total function and the SQL that reads billing.invoices.total.](examples/commerce/commerce-dependencies.png)
+![Three-hop dependency map from billing.net to reporting.receivables, with the call to billing.invoice_total highlighted in the SQL for reporting.open_invoices.](examples/commerce/commerce-dependencies.png)
 
 ## What it can trace
 
