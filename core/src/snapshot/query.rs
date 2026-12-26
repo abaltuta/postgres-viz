@@ -251,8 +251,8 @@ impl<'a> Report<'a> {
 
     fn hop(&self, edge: &'a Node<'a>) -> Hop<'a> {
         let source = field(edge, "source");
-        let items = &self.evidence[field(edge, "id")];
-        let definition = if items.is_empty() && field(edge, "kind") == "selects" {
+        let items = self.evidence.get(field(edge, "id"));
+        let definition = if items.is_none_or(Vec::is_empty) && field(edge, "kind") == "selects" {
             self.columns
                 .get(source)
                 .and_then(|column| self.definitions.get(field(*column, "objectId")))
@@ -261,7 +261,8 @@ impl<'a> Report<'a> {
             None
         };
         let evidence = items
-            .iter()
+            .into_iter()
+            .flatten()
             .map(|&row| Evidence {
                 row,
                 definition: if field(row, "snippet").is_empty() {
@@ -385,14 +386,17 @@ pub(super) fn refs(
         .map(|d| (field(d, "ownerId"), field(d, "sql")))
         .filter(|(_, sql)| !sql.is_empty())
         .collect();
-    let mut evidence: HashMap<_, Vec<_>> = first_edges
-        .iter()
-        .chain(second_edges.values().flatten())
-        .map(|&edge| (field(edge, "id"), Vec::new()))
-        .collect();
-    for e in rows(s, "evidence") {
-        if let Some(items) = evidence.get_mut(field(e, "relationshipId")) {
-            items.push(e);
+    let mut evidence = HashMap::new();
+    let proofs = rows(s, "evidence");
+    if !proofs.is_empty() {
+        evidence.reserve(first_edges.len());
+        for &edge in first_edges.iter().chain(second_edges.values().flatten()) {
+            evidence.insert(field(edge, "id"), Vec::new());
+        }
+        for e in proofs {
+            if let Some(items) = evidence.get_mut(field(e, "relationshipId")) {
+                items.push(e);
+            }
         }
     }
     let columns = rows(s, "columns")
