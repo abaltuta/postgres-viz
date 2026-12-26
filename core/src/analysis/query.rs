@@ -222,10 +222,11 @@ impl<'c> Catalog<'c> {
     fn indexes(&self) -> &Indexes<'c> {
         self.indexes.get_or_init(|| {
             let mut base: HashMap<_, Rc<Vec<Slot>>> = HashMap::new();
-            let mut parents = HashMap::new();
+            let columns = list(&self.capture.snapshot["columns"]);
+            let mut parents = HashMap::with_capacity(columns.len());
             let mut unordered = HashSet::new();
             let calls = self.calls();
-            for col in list(&self.capture.snapshot["columns"]) {
+            for col in columns {
                 let id = field(col, "id");
                 let parent = field(col, "objectId");
                 parents.insert(id, parent);
