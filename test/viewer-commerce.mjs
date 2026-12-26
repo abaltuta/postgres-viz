@@ -94,8 +94,62 @@ export default async function commerce({ frame, doc, assert }) {
   palette.dispatchEvent(new Event("input"));
   find("dialog button","billing.net(numeric)").click();
   assert(one(".trace-map")?.textContent.includes("receivables"),"Missing third hop");
+  const nav = title => find("nav button", title).click();
+  const traceNode = name => find(".trace-node strong", name).parentElement;
+  traceNode("receivables").click();
+  const hops = () => doc.querySelectorAll(".route-steps button");
+  assert(hops().length === 3, "Expected three pinned hops");
+  hops()[0].click();
+  assert(one(".trace-detail .proof")?.textContent.includes("billing.net(numeric)"), "Missing first hop proof");
+  assert(one('.trace-detail [aria-label="Highlighted SQL: billing.net"], .trace-detail mark'), "Missing SQL highlight");
+  assert(traceNode("receivables").ariaPressed === "true" && traceNode("invoice_open_amount").ariaPressed === "false", "Lost the selected route");
   find("nav button","Routes").click();
   assert(one(".routes")?.textContent.includes("open_invoices"),"Missing intermediate route");
+  assert(hops()[0].ariaPressed === "true", "Lost inspected hop on switching to Routes");
+  const trace = () => {
+    find("#workspace button", "View trace JSON").click();
+    const json = JSON.parse(one(".trace-json textarea").value);
+    find(".trace-json button", "Close").click();
+    return json;
+  };
+  const pinned = trace();
+  const call = pinned.hops[0].relationships[0];
+  assert(pinned.hops.length === 3 && pinned.direction === "incoming" &&
+    call.sourceName === "billing.invoice_total(bigint, bigint)" && call.targetName === other &&
+    call.provenance === "catalog" && call.evidence[0].provenance === "parsed", "Wrong trace direction or evidence");
+  nav("Schema overview");
+  assert(one(".pan table"), "Schema dependencies must remain available outside focus");
+  nav("Schema focus");
+  assert(!one(".pan table") && fits(doc.documentElement), "Schema focus should have its own responsive tab");
+  const focus = one(".schema-focus select");
+  focus.value = "billing";
+  focus.dispatchEvent(new Event("change"));
+  const neighbor = name => find(".schema-in strong", name).parentElement;
+  assert(neighbor("reporting").textContent.includes("4 object pairs") &&
+    neighbor("reporting").textContent.includes("10 relationships"), "Incorrect schema pair counts");
+  neighbor("reporting").click();
+  find(".schema-focus button", "Show reverse").click();
+  assert(one(".schema-focus .proof").textContent.includes("reporting.record_credit()"), "Missing reverse trigger");
+  neighbor("payments").click();
+  assert(one(".schema-focus .proof").textContent.includes("invoice_id") &&
+    one(".schema-focus .proof").textContent.includes("tenant_id"), "Composite key split across proofs");
+  find(".schema-focus button", "Inspect in Map").click();
+  const fk = trace();
+  assert(fk.direction === "outgoing" && fk.hops.length === 1 &&
+    fk.hops[0].relationships.length === 2, "Wrong direct pair handoff");
+  assert(fits(doc.documentElement), "Pinned trace overflows on mobile");
+  doc.dispatchEvent(new frame.contentWindow.KeyboardEvent("keydown",{key:"k",metaKey:true}));
+  palette.value = "reporting.receivables.outstanding";
+  palette.dispatchEvent(new Event("input"));
+  find("dialog button", palette.value).click();
+  assert(trace().grouping === "column-first", "Column start grouped with unrelated columns");
+  const scope = one('select[aria-label="Endpoint grouping"]');
+  scope.value = "exact";
+  scope.dispatchEvent(new Event("change"));
+  hops()[0].click();
+  assert(one(".trace-detail .proof").textContent.includes("no SQL span recorded") &&
+    !one('.trace-detail [aria-label^="Highlighted SQL:"], .trace-detail mark') &&
+    trace().hops[0].relationships[0].evidence.length === 0, "Inferred column link must only show context");
   find("nav button","Migration review").click();
   assert(one("textarea"),"No migration input for CLI snapshot");
   const sql = one("textarea");

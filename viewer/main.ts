@@ -9,7 +9,12 @@ import { append, type Pair, SnapshotIndex } from "./snapshot-index";
 import { createLabeler, identifier, objectLabel } from "./reference-label";
 import { foldCase } from "./case-fold";
 import { el, button } from "./dom";
-import { migrationReview, type ReviewState, traceView } from "./trace";
+import {
+  migrationReview,
+  type ReviewState,
+  type Settings as TraceSettings,
+  traceView,
+} from "./trace";
 
 declare const acquireVsCodeApi: undefined | (() => { postMessage(value: unknown): void });
 const host = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : undefined;
@@ -23,6 +28,7 @@ const tabs = [
   "Visual neighborhood",
   "Map",
   "Routes",
+  "Schema focus",
   "Migration review",
 ] as const;
 type Tab = (typeof tabs)[number];
@@ -48,7 +54,8 @@ type Disclosure = {
 let disclosures = new Map<string, Disclosure>();
 let data: Snapshot;
 let reviewState: ReviewState = { sql: "", available: false };
-let traceSettings = { incoming: true, depth: 3, exact: false };
+let traceSettings: TraceSettings = { incoming: true, depth: 3, exact: false };
+let focusedPair: Pick<Pair, "source" | "target"> | undefined;
 let index: SnapshotIndex;
 let objects: ReadonlyMap<string, SnapshotObject> = new Map();
 let columns: SnapshotIndex["columns"] = new Map();
@@ -220,7 +227,8 @@ function swatch(name: string) {
   return colors[[...groups.keys()].indexOf(name) % colors.length]!;
 }
 
-function openEndpoint(id: string, next: Tab = tab) {
+function openEndpoint(id: string, next: Tab = tab, destination?: string) {
+  traceSettings.pin = destination ? { path: [id, destination], step: 1 } : undefined;
   const column = columns.get(id);
   objectId = column?.objectId ?? id;
   columnId = column?.id ?? "";
@@ -318,6 +326,15 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number, fr
     append(groups, o.schema, o);
   }
   const pairs = index.objectPairs;
+  if (
+    !preserve ||
+    (focusedPair && (!sameEndpoint(focusedPair.source) || !sameEndpoint(focusedPair.target)))
+  ) {
+    focusedPair = undefined;
+  }
+  if (traceSettings.pin && !traceSettings.pin.path.every(sameEndpoint)) {
+    traceSettings.pin = undefined;
+  }
 
   if (!preserve) {
     traceSettings = { incoming: true, depth: 3, exact: false };
@@ -632,16 +649,20 @@ function draw(preservePane = false) {
   }
   disclosures = new Map();
   $<HTMLDetailsElement>("#visibility").hidden =
-    !objects.size || tab === tabs[5] || tabs.indexOf(tab) >= 7;
+    !objects.size ||
+    tab === tabs[5] ||
+    tab === "Map" ||
+    tab === "Routes" ||
+    tab === "Migration review";
 
   if (!objects.size) {
     el(workspace, "p", "This snapshot contains no objects.", "muted");
     return;
   }
 
-  if (tab === tabs[0]) {
+  if (tab === tabs[0] || tab === "Schema focus") {
     overview();
-  } else if (tab === tabs[9]) {
+  } else if (tab === "Migration review") {
     migrationReview(workspace, reviewState, data.database === "commerce", (id) => {
       traceSettings = { incoming: true, depth: 3, exact: false };
       openEndpoint(id, tabs[7]);
@@ -657,6 +678,7 @@ function draw(preservePane = false) {
       label,
       (id) => openEndpoint(id, tab),
       openPalette,
+      inspectRelationships,
     );
   } else if (pane === ".catalog") {
     if (explorerView) {
@@ -707,6 +729,24 @@ function catalogSections(
 function overview() {
   const shownGroups = visibleGroups();
   const links = new Map<string, Map<string, Pair[]>>();
+  const degree = new Map<string, number>();
+  for (const p of index.objectPairs) {
+    if (!crossesOwners(p) || !visiblePair(p)) {
+      continue;
+    }
+    for (const id of [p.source, p.target]) {
+      degree.set(id, (degree.get(id) ?? 0) + 1);
+    }
+    const source = objects.get(p.source)!.schema;
+    let row = links.get(source);
+    if (!row) {
+      links.set(source, (row = new Map()));
+    }
+    append(row, objects.get(p.target)!.schema, p);
+  }
+  if (tab === "Schema focus") {
+    return schemaFocus(shownGroups, links);
+  }
   const [main, aside] = layout();
   let selected: HTMLButtonElement | null;
 
@@ -724,22 +764,6 @@ function overview() {
   el(main, "h2", "Schemas");
   const cards = el(main, "div", undefined, "cards");
   const kinds = [...snapshotKinds].filter((kind) => !hiddenKinds.has(kind));
-  const degree = new Map<string, number>();
-  for (const p of index.objectPairs) {
-    if (!crossesOwners(p) || !visiblePair(p)) {
-      continue;
-    }
-    for (const id of [p.source, p.target]) {
-      degree.set(id, (degree.get(id) ?? 0) + 1);
-    }
-    const source = objects.get(p.source)!.schema;
-    let row = links.get(source);
-    if (!row) {
-      links.set(source, (row = new Map()));
-    }
-    append(row, objects.get(p.target)!.schema, p);
-  }
-
   if (!shownGroups.size) {
     el(main, "p", "No visible objects.", "muted");
   }
@@ -811,10 +835,169 @@ function overview() {
   schemaDetails(aside, links);
 }
 
+function count(n: number, noun: string) {
+  return n + " " + noun + (n === 1 ? "" : "s");
+}
+
+function schemaFocus(
+  shown: Map<string, SnapshotObject[]>,
+  links: Map<string, Map<string, Pair[]>>,
+) {
+  const panel = el(workspace, "section", undefined, "trace-panel schema-focus");
+  const names = [...shown.keys()];
+  if (!names.length) {
+    el(panel, "p", "No visible objects.", "muted");
+    return;
+  }
+  const center = shown.has(schema) ? schema : names[0]!;
+  const heading = el(panel, "div", undefined, "tools");
+  el(heading, "h2", "Schema focus");
+  options(
+    heading,
+    "Focus schema",
+    names.map((n) => [n, n]),
+    center,
+    (n) => {
+      schema = n;
+      targetSchema = undefined;
+      focusedPair = undefined;
+      draw();
+    },
+  );
+  button(heading, "Schema overview", () => selectTab("Schema overview"));
+  button(heading, "Orbital map", () => selectTab("Orbital map"));
+  el(
+    panel,
+    "p",
+    "Direct dependencies only. Each arrow points to the schema being used. One object pair can include several column relationships.",
+    "muted",
+  );
+  if (data.diagnostics.warnings.length || data.diagnostics.unresolved.length) {
+    el(
+      panel,
+      "p",
+      "Coverage may be incomplete. See analysis diagnostics in Schema overview.",
+      "muted",
+    );
+  }
+  const neighbors = names.filter((n) => n !== center);
+  const incoming = neighbors.map((n) => links.get(n)?.get(center)).filter((p) => p !== undefined);
+  const outgoing = neighbors.map((n) => links.get(center)?.get(n)).filter((p) => p !== undefined);
+  const within = links.get(center)?.get(center) ?? [];
+  const buckets = [...incoming, ...outgoing, within];
+  const matches = (p: Pair) => p.source === focusedPair?.source && p.target === focusedPair.target;
+  const active = buckets.find((ps) => ps.some(matches)) ?? buckets[0]!;
+  const selected = active.find(matches) ?? active[0];
+  const flow = el(panel, "div", undefined, "schema-flow");
+  function summary(ps: Pair[]) {
+    const total = ps.reduce((n, p) => n + p.relationships.length, 0);
+    return count(ps.length, "object pair") + " · " + count(total, "relationship");
+  }
+  function choose(p: Pair) {
+    focusedPair = { source: p.source, target: p.target };
+    draw();
+  }
+  function lane(groups: Pair[][], incoming: boolean) {
+    const side = el(flow, "div", undefined, incoming ? "schema-in" : "schema-out");
+    el(
+      side,
+      "h3",
+      (incoming ? "Uses " + center : center + " uses") +
+        " · " +
+        count(
+          groups.reduce((sum, g) => sum + g.length, 0),
+          "pair",
+        ),
+    );
+    if (!groups.length) {
+      el(side, "p", "None recorded", "muted");
+    }
+    for (const ps of groups.sort((a, b) => b.length - a.length)) {
+      const p = ps[0]!;
+      const name = objects.get(incoming ? p.source : p.target)!.schema;
+      const mutual = links.get(center)?.has(name) && links.get(name)?.has(center);
+      const b = mapButton(
+        side,
+        "",
+        JSON.stringify(["neighbor", center, incoming, name]),
+        () => choose(p),
+        "entry",
+        ps === active,
+      );
+      el(b, "strong", name);
+      if (mutual) {
+        el(b, "span", "Both ways", "reciprocal");
+      }
+      el(b, "small", summary(ps));
+    }
+  }
+  lane(incoming, true);
+  const hub = el(flow, "div", undefined, "schema-hub");
+  el(hub, "strong", center, "mono");
+  el(hub, "span", count(shown.get(center)!.length, "object"));
+  if (within.length) {
+    mapButton(
+      hub,
+      "Within " + center + " · " + count(within.length, "pair"),
+      "within",
+      () => choose(within[0]!),
+      undefined,
+      active === within,
+    );
+  }
+  lane(outgoing, false);
+  if (!selected) {
+    return;
+  }
+  const from = objects.get(selected.source)!.schema;
+  const to = objects.get(selected.target)!.schema;
+  const reverse = from === to ? undefined : links.get(to)?.get(from);
+  if (reverse) {
+    const p = reverse[0]!;
+    const bar = el(panel, "div", undefined, "tools reverse");
+    const note =
+      reverse.length === 1 && p.relationships.length === 1
+        ? label(p.source) + " " + p.relationships[0]!.kind + " " + label(p.target)
+        : to + " uses " + from + " · " + summary(reverse);
+    el(bar, "span", "Also in reverse · " + note);
+    mapButton(bar, "Show reverse", "reverse", () => choose(p));
+  }
+  const bar = el(panel, "div", undefined, "tools");
+  el(bar, "h2", from === to ? "Within " + from : from + " uses " + to);
+  el(bar, "small", summary(active));
+  button(bar, "Inspect in Map", () => {
+    traceSettings = { incoming: false, depth: 3, exact: false };
+    openEndpoint(selected.source, "Map", selected.target);
+  });
+  const grid = el(panel, "div", undefined, "inspection");
+  const choices = el(grid, "div", undefined, "list");
+  for (const p of active) {
+    const b = mapButton(
+      choices,
+      "",
+      JSON.stringify(["boundary", p.source, p.target]),
+      () => choose(p),
+      "entry",
+      p === selected,
+      [p.source, p.target],
+    );
+    el(b, "strong", label(p.source) + " → " + label(p.target));
+    el(
+      b,
+      "small",
+      [...new Set(p.relationships.map((r) => r.kind))].join(", ") +
+        " · " +
+        count(p.relationships.length, "relationship"),
+    );
+  }
+  inspectRelationships(el(grid, "div"), selected.relationships);
+}
+
 function schemaDetails(aside: HTMLElement, links: Map<string, Map<string, Pair[]>>) {
   el(aside, "h2", targetSchema === undefined ? schema : schema + " → " + targetSchema.name);
   const list = el(aside, "div", undefined, "list");
   if (targetSchema === undefined) {
+    button(aside, "Focus schema", () => selectTab("Schema focus"));
     catalogSections(list, groups.get(schema) ?? [], (group, o) => {
       button(group, objectLabel(o, objects, false), () => openEndpoint(o.id, tabs[6]), "entry");
     });
@@ -1410,6 +1593,42 @@ function objectDetail(parent: Element) {
   }
 }
 
+function inspectRelationships(parent: HTMLElement, edges: Relationship[]) {
+  const groups = new Map<string, Relationship[]>();
+  for (const edge of edges) {
+    append(groups, edge.kind === "fk" ? "fk:" + edge.constraintId : "edge:" + edge.id, edge);
+  }
+  const sets = [...groups.values()];
+  const describe = (r: Relationship) => label(r.source) + " " + r.kind + " " + label(r.target);
+  if (sets.length > 1) {
+    options(
+      parent,
+      "Relationship",
+      sets.map(([r], i) => [String(i), r!.kind === "fk" ? label(r!.constraintId!) : describe(r!)]),
+      "0",
+      (v) => show(sets[Number(v)]!),
+    );
+  }
+  const body = el(parent, "div");
+  function show(rows: Relationship[]) {
+    evidenceHighlights?.delete(evidenceHighlightName);
+    disclosures.clear();
+    body.replaceChildren();
+    const first = rows[0]!;
+    if (first.kind === "fk") {
+      const proof = el(body, "section", undefined, "proof");
+      el(proof, "small", first.provenance + " · foreign key");
+      el(proof, "h3", label(first.constraintId!));
+      for (const r of rows.sort((a, b) => a.position! - b.position!)) {
+        el(proof, "p", label(r.source) + " → " + label(r.target), "mono");
+      }
+    } else {
+      evidence(body, first, "trace");
+    }
+  }
+  show(sets[0]!);
+}
+
 function relationshipEndpoints(r: Relationship) {
   return r.constraintId ? [r.source, r.target, r.constraintId] : [r.source, r.target];
 }
@@ -1422,7 +1641,11 @@ function evidence(
 ) {
   const proof = el(parent, "section", undefined, "proof");
   el(proof, "small", rel.provenance + " · " + rel.kind);
-  el(proof, "h3", label(rel.source) + " → " + label(rel.target));
+  el(
+    proof,
+    "h3",
+    label(rel.source) + (context === "trace" ? " " + rel.kind + " " : " → ") + label(rel.target),
+  );
   if (rel.constraintId) {
     el(
       proof,
@@ -1437,8 +1660,14 @@ function evidence(
 
   function capturedDefinition(owner: string, sql: string, record?: Evidence) {
     const details = el(proof, "details");
-    const summary = el(details, "summary", "Captured definition");
-    details.open = !record?.snippet;
+    const summary = el(
+      details,
+      "summary",
+      context === "trace" && record?.start === undefined
+        ? "Definition for context · no SQL span recorded"
+        : "Captured definition",
+    );
+    details.open = context === "trace" ? record === records[0] : !record?.snippet;
 
     // A relationship can appear in both a selected path and same-object details.
     disclosures.set(JSON.stringify(["definition", context, rel.id, record?.id]), {
@@ -1509,7 +1738,7 @@ function evidence(
   const snapshotRevision = hostedRevision;
   for (const rec of records) {
     el(proof, "small", label(rec.ownerId) + " · " + rec.provenance);
-    if (rec.snippet) {
+    if (rec.snippet && (context !== "trace" || rec.start === undefined)) {
       el(proof, "pre", rec.snippet);
     }
     const def = index.definition(rec.ownerId);

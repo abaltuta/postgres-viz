@@ -2,7 +2,12 @@ import { el, button } from "./dom";
 import type { Snapshot, Relationship } from "./snapshot";
 import { append, type Pair, type SnapshotIndex } from "./snapshot-index";
 
-type Settings = { incoming: boolean; depth: number; exact: boolean };
+export type Settings = {
+  incoming: boolean;
+  depth: number;
+  exact: boolean;
+  pin?: { path: string[]; step: number };
+};
 type Parents = Map<string, Map<string, Relationship[]>>;
 
 function relationshipKinds(groups: Iterable<Relationship[]>) {
@@ -67,12 +72,14 @@ export function traceView(
   label: (id: string) => string,
   go: (id: string) => void,
   search: () => void,
+  inspect: (host: HTMLElement, edges: Relationship[]) => void,
 ) {
   const { layers, parents } = graph(data, index, root, settings);
   const panel = el(host, "section", undefined, "trace-panel");
   const redraw = () => {
+    settings.pin = undefined;
     panel.remove();
-    traceView(host, data, index, root, routes, settings, label, go, search);
+    traceView(host, data, index, root, routes, settings, label, go, search, inspect);
   };
   const heading = el(panel, "div", undefined, "tools");
   el(heading, "h2", label(root), "mono");
@@ -121,64 +128,144 @@ export function traceView(
       1 +
       " reached · " +
       intro +
-      " Select an item to inspect its shortest route and SQL.",
+      (settings.incoming
+        ? " Follow the arrows to see who uses this."
+        : " Follow the arrows to see dependencies."),
     "muted",
   );
   const board = el(panel, "div", undefined, routes ? "routes" : "trace-map pan");
   const detail = el(panel, "section", undefined, "trace-detail");
   const buttons = new Map<string, HTMLButtonElement>();
-  let active: string[] = [];
+  const lines: [SVGPathElement, string, string][] = [];
   function pick(id: string, tail: string[] = []) {
     const path = [id, ...tail];
     while (path[0] !== root) {
       path.unshift(parents.get(path[0]!)!.keys().next().value!);
     }
+    pin(path, path.length - 1);
+  }
+
+  function pin(path: string[], step: number) {
     const selected = path.at(-1)!;
+    for (const [key, b] of buttons) {
+      b.setAttribute("aria-pressed", String(path.includes(key)));
+      b.classList.toggle("off-route", path.length > 1 && !path.includes(key));
+    }
+    for (const [line, a, b] of lines) {
+      line.classList.toggle("off-route", path.length > 1 && path[path.indexOf(b) - 1] !== a);
+    }
     detail.replaceChildren();
-    const trail = el(detail, "div", undefined, "tools");
-    for (const [i, key] of path.entries()) {
-      const via = parents.get(key)!;
-      if (i) {
-        const previous = path[i - 1]!;
-        const kinds = relationshipKinds([via.get(previous)!]);
-        el(trail, "small", settings.incoming ? "← " + kinds : kinds + " →");
-        if (via.size > 1) {
-          const s = el(trail, "select");
-          s.setAttribute("aria-label", "Route via");
-          for (const a of via.keys()) {
-            s.add(new Option("via " + label(a), a, false, a === previous));
-          }
-          s.onchange = () => pick(s.value, path.slice(i));
+    const header = el(detail, "div", undefined, "tools");
+    if (path.length === 1) {
+      settings.pin = { path, step };
+      const sql = index.definition(index.columns.get(root)?.objectId ?? root)?.sql;
+      if (sql) {
+        el(detail, "pre", sql, "object-detail");
+      } else {
+        el(header, "span", "Select a destination to pin a route.", "muted");
+      }
+      return;
+    }
+    const hops = path.slice(1).map((id, i) => parents.get(id)!.get(path[i]!)!);
+    el(
+      header,
+      "h2",
+      "Pinned route · " +
+        hops.length +
+        (hops.length === 1 ? " hop to " : " hops to ") +
+        label(selected),
+    );
+    button(header, "View trace JSON", () => {
+      const endpoint = (id: string) => ({
+        id,
+        name: label(id),
+        kind: index.objects.get(id)?.kind ?? "column",
+      });
+      const trace = {
+        database: data.database,
+        capturedAt: data.capturedAt,
+        direction: settings.incoming ? "incoming" : "outgoing",
+        grouping: settings.exact ? "exact" : index.columns.has(root) ? "column-first" : "object",
+        route: path.map(endpoint),
+        hops: hops.map((edges, i) => ({
+          hop: i + 1,
+          relationships: edges.map((r) => ({
+            ...r,
+            sourceName: label(r.source),
+            targetName: label(r.target),
+            evidence: index.evidenceFor(r),
+          })),
+        })),
+      };
+      const dialog = el(detail, "dialog", undefined, "palette trace-json");
+      el(dialog, "h2", hops.length === 1 ? "Direct relationships only" : "Selected route only");
+      el(dialog, "p", "Includes captured SQL evidence. Review before sharing.", "muted");
+      const text = el(dialog, "textarea");
+      text.readOnly = true;
+      text.setAttribute("aria-label", "Trace JSON");
+      text.value = JSON.stringify(trace, null, 2);
+      const actions = el(dialog, "div", undefined, "tools");
+      const copy = button(actions, "Copy JSON", async () => {
+        try {
+          await navigator.clipboard.writeText(text.value);
+          copy.textContent = "Copied";
+        } catch {
+          text.select();
+          copy.textContent = "Selected · use Ctrl/Cmd+C";
         }
+      });
+      button(actions, "Close", () => dialog.close());
+      dialog.onclose = () => dialog.remove();
+      dialog.showModal();
+    });
+    button(header, "Clear route", () => pick(root));
+    const grid = el(detail, "div", undefined, "inspection");
+    const rail = el(grid, "div", undefined, "route-steps list");
+    const proof = el(grid, "div");
+    function show(i: number) {
+      settings.pin = { path, step: i };
+      const key = path[i]!;
+      const via = parents.get(key)!;
+      for (const [j, control] of controls.entries()) {
+        control.setAttribute("aria-pressed", String(j + 1 === i));
       }
-      button(trail, label(key), () => pick(key), "mono");
-    }
-    for (const key of active) {
-      buttons.get(key)?.setAttribute("aria-pressed", "false");
-    }
-    for (const key of path) {
-      buttons.get(key)?.setAttribute("aria-pressed", "true");
-    }
-    active = path;
-    if (selected !== root) {
-      for (const r of parents.get(selected)!.get(path.at(-2)!)!) {
-        el(
-          detail,
-          "p",
-          label(r.source) + " " + r.kind + " " + label(r.target) + " · " + r.provenance,
-          "muted",
-        );
+      proof.replaceChildren();
+      const tools = el(proof, "div", undefined, "tools");
+      el(tools, "h3", "Hop " + i + " · " + label(key));
+      if (via.size > 1) {
+        const s = el(tools, "select");
+        s.setAttribute("aria-label", "Route via");
+        for (const a of via.keys()) {
+          s.add(new Option("via " + label(a), a, false, a === path[i - 1]));
+        }
+        s.onchange = () => pick(s.value, path.slice(i));
       }
-      button(detail, "Start from " + label(selected), () => go(selected));
+      button(tools, "Start from " + label(key), () => go(key));
+      inspect(proof, hops[i - 1]!);
     }
-    const owner = index.columns.get(selected)?.objectId ?? selected;
-    const sql = index.definition(owner)?.sql;
-    if (sql) {
-      el(detail, "pre", sql);
-    }
+    const controls = hops.map((edges, j) => {
+      const b = button(rail, "", () => show(j + 1), "entry");
+      el(b, "small", "Hop " + (j + 1) + " · " + relationshipKinds([edges]));
+      el(b, "strong", label(path[j + 1]!));
+      return b;
+    });
+    show(step);
   }
   function node(p: Element, id: string) {
-    const b = button(p, "", () => pick(id), "trace-node", false);
+    const b = button(
+      p,
+      "",
+      () => {
+        const current = settings.pin?.path;
+        if (current && current.indexOf(id) > 0) {
+          pin(current, current.indexOf(id));
+        } else {
+          pick(id);
+        }
+      },
+      "trace-node",
+      false,
+    );
     b.title = label(id);
     buttons.set(id, b);
     const col = index.columns.get(id);
@@ -214,7 +301,6 @@ export function traceView(
     const svg = document.createElementNS(ns, "svg");
     canvas.append(svg);
     const positions = new Map<string, [number, number]>();
-    const lines: Array<[SVGPathElement, string]> = [];
     function highlight(id: string) {
       const seen = new Set([id]);
       for (const key of seen) {
@@ -225,7 +311,7 @@ export function traceView(
       for (const [k, b] of buttons) {
         b.classList.toggle("dim", id !== root && !seen.has(k));
       }
-      for (const [line, k] of lines) {
+      for (const [line, , k] of lines) {
         line.classList.toggle("dim", id !== root && !seen.has(k));
       }
     }
@@ -239,7 +325,7 @@ export function traceView(
         b.style.left = x + "px";
         b.style.top = y - 46 + "px";
         b.onfocus = b.onmouseenter = () => highlight(id);
-        b.onblur = b.onmouseleave = () => highlight(active.at(-1) ?? root);
+        b.onblur = b.onmouseleave = () => highlight(root);
         positions.set(id, [x, y]);
         for (const prev of parents.get(id)!.keys()) {
           const [px, py] = positions.get(prev)!;
@@ -249,12 +335,21 @@ export function traceView(
             `M${px + 220} ${py} C${x - 25} ${py} ${x - 25} ${y} ${x} ${y} m-7 -4 l6 4 -6 4`,
           );
           svg.append(line);
-          lines.push([line, id]);
+          lines.push([line, prev, id]);
         }
       });
     });
   }
-  pick(routes ? layers.at(-1)![0]! : root);
+  const saved = settings.pin;
+  if (
+    saved &&
+    saved.path[0] === root &&
+    saved.path.every((id, i) => !i || parents.get(id)?.has(saved.path[i - 1]!))
+  ) {
+    pin(saved.path, saved.step);
+  } else {
+    pick(layers.at(-1)![0]!);
+  }
 }
 
 type Endpoint = { id: string; name: string; kind: string };

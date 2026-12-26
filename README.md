@@ -53,6 +53,10 @@ To keep tracing a dependency, select a path in **Object explorer** or **Visual n
 
 Press **Cmd+K** or **Ctrl+K** to switch views or find an object or column. Try `billing.net(numeric)` in **Map**, then switch to **Routes** to follow a shortest path to `reporting.receivables`. Choose up to six hops. Grouping by object includes dependencies on its columns. Choose **Exact endpoints** to keep column references separate.
 
+Select a destination to pin the route across **Map** and **Routes**. Select a hop to inspect its relationships and any captured SQL. **View trace JSON** exports only the pinned route and its evidence. Review the SQL before sharing.
+
+Use **Schema overview** for the full schema dependency grid. In the separate **Schema focus** tab, choose `billing` to see which schemas use it and which schemas it uses. Select a neighbor, then an object pair, and choose **Inspect in Map** to follow that dependency.
+
 ## Scan and query your database
 
 Set `DATABASE_URL` to a PostgreSQL connection URI, then save, open, or query the snapshot.
