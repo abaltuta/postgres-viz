@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 
 pub(super) type Entry = Rc<RefCell<Binding>>;
 pub(super) struct Binding {
-    definition: Value,
+    definition: Rc<Value>,
     depth: usize,
     resolving: bool,
     done: bool,
@@ -75,7 +75,7 @@ impl Resolver<'_, '_> {
                 s.lazy.insert(
                     name,
                     Rc::new(RefCell::new(Binding {
-                        definition: c.clone(),
+                        definition: Rc::new(c.clone()),
                         depth: s.levels.len(),
                         resolving: false,
                         done: false,
