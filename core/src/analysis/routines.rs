@@ -196,8 +196,9 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
     routines.sort_by_key(|r| r["id"].as_str());
     let inserts = std::cell::LazyCell::new(|| catalog.insert_columns());
     let mut standard_dependencies = HashSet::new();
-    let mut seen = HashSet::new();
-    for edge in capture.snapshot["relationships"].as_array()? {
+    let relationships = capture.snapshot["relationships"].as_array()?;
+    let mut seen = HashSet::with_capacity(relationships.len());
+    for edge in relationships {
         if let Some(id) = edge["id"].as_str() {
             seen.insert(id.to_owned());
         }

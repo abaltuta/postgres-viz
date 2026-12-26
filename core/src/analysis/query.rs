@@ -245,9 +245,10 @@ impl<'c> Catalog<'c> {
                     ..Slot::default()
                 });
             }
-            let mut existing = HashSet::new();
+            let relationships = list(&self.capture.snapshot["relationships"]);
+            let mut existing = HashSet::with_capacity(relationships.len());
             let mut dependencies: HashMap<_, Vec<_>> = HashMap::new();
-            for e in list(&self.capture.snapshot["relationships"]) {
+            for e in relationships {
                 existing.insert(field(e, "id"));
                 let kind = field(e, "kind");
                 if matches!(kind, "selects" | "depends-on") && e["provenance"] == "catalog" {
