@@ -22,12 +22,11 @@ impl Resolver<'_, '_> {
         self.table_use(kind, rel);
         for item in list(list_value) {
             let t = &item["ResTarget"];
-            for id in cols
-                .iter()
-                .filter(|x| x.name == field(t, "name"))
-                .flat_map(|x| &x.ids)
-            {
-                self.write_column(kind, rel, id, Some(t))?;
+            let name = field(t, "name");
+            if let Some(col) = cols.iter().find(|x| x.name == name) {
+                for id in &col.ids {
+                    self.write_column(kind, rel, id, Some(t))?;
+                }
             }
         }
         Some(())
