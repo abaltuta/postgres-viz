@@ -342,7 +342,7 @@ struct Resolver<'a, 'c> {
 }
 
 impl<'a, 'c> Resolver<'a, 'c> {
-    fn new(
+    fn parse(
         catalog: &'a Catalog<'c>,
         owner: &'a Value,
         mode: Mode,
@@ -350,11 +350,10 @@ impl<'a, 'c> Resolver<'a, 'c> {
         parser: &mut Parser,
         changes: &'a mut Changes,
         existing: &'a mut AddedEdges,
-    ) -> Option<Self> {
-        let tokens = parser.scan(src)?;
-        Some(Self::with_tokens(
-            catalog, owner, mode, src, tokens, changes, existing,
-        ))
+    ) -> Option<(Value, Self)> {
+        let (tree, tokens) = parser.sql_scan(src)?;
+        let resolver = Self::with_tokens(catalog, owner, mode, src, tokens, changes, existing);
+        Some((tree, resolver))
     }
 
     fn with_tokens(
@@ -853,8 +852,7 @@ pub(super) fn standard(
     existing: &mut AddedEdges,
 ) -> Option<()> {
     let src = field(r, "definition");
-    let tree = p.sql(src)?;
-    let mut a = Resolver::new(catalog, r, Mode::Standard, src, p, changes, existing)?;
+    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Standard, src, p, changes, existing)?;
     for stmt in list(&tree["stmts"]) {
         let body = stmt["stmt"]["CreateFunctionStmt"].get("sql_body")?;
         a.call_walk(body)?;
@@ -872,9 +870,8 @@ pub(super) fn routine(
     changes: &mut Changes,
     existing: &mut AddedEdges,
 ) -> Option<()> {
-    let tree = p.sql(field(r, "body"))?;
     let src = field(r, "body");
-    let mut a = Resolver::new(catalog, r, Mode::Routine, src, p, changes, existing)?;
+    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Routine, src, p, changes, existing)?;
     for stmt in list(&tree["stmts"]) {
         a.statement(&stmt["stmt"])?;
     }
@@ -942,13 +939,11 @@ fn analyze_view(
         "view" | "matview" => {}
         _ => return Some(()),
     }
-    let tree = p.sql(sql)?;
+    let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
+    let (tree, mut a) = Resolver::parse(catalog, &r, Mode::View, sql, p, changes, existing)?;
     let [stmt] = list(&tree["stmts"]) else {
         return None;
     };
-    let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
-    let tokens = p.scan(sql)?;
-    let mut a = Resolver::with_tokens(catalog, &r, Mode::View, sql, tokens, changes, existing);
     let slots = a.select(&stmt["stmt"]["SelectStmt"], &Scope::default())?;
     let outputs = a
         .indexes
@@ -1044,8 +1039,7 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
         let owner = json!({"id":"f","definition":sql});
         let mut changes = Changes::default();
         let mut existing = AddedEdges::default();
-        let tree = parser.sql(&sql).unwrap();
-        let mut resolver = Resolver::new(
+        let (tree, mut resolver) = Resolver::parse(
             &catalog,
             &owner,
             Mode::Routine,
@@ -1094,11 +1088,10 @@ fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
     ) deduplicated HAVING count(*) > 0";
     let owner = json!({"id":"f","definition":sql});
     let mut parser = Parser::new();
-    let tree = parser.sql(sql).unwrap();
     let catalog = Catalog::new(&capture);
     let mut changes = Changes::default();
     let mut existing = AddedEdges::default();
-    let mut resolver = Resolver::new(
+    let (tree, mut resolver) = Resolver::parse(
         &catalog,
         &owner,
         Mode::Routine,

@@ -86,7 +86,8 @@ fn native_worker_accepts_sql_and_pl_and_recovers_from_a_syntax_error() {
     );
     assert!(responses[4].is_null());
     assert_eq!(
-        responses[5]["stmts"][0]["stmt"]["DeleteStmt"]["returningAliases"]["old"],
+        responses[5]["stmts"][0]["stmt"]["DeleteStmt"]["returningClause"]["options"][0]["ReturningOption"]
+            ["value"],
         "o"
     );
     assert_eq!(
@@ -109,10 +110,12 @@ fn native_worker_keeps_sql_and_scan_replies_in_order_after_parse_errors() {
     let modern = "DELETE FROM t RETURNING WITH (OLD AS o) o.id";
     let deep = format!("SELECT {}1{}", "f(".repeat(96), ")".repeat(96));
     for sql in [quoted, modern, &deep, "SELECT ("] {
-        for mode in ["sql", "scan"] {
-            writeln!(input, "{}", json!([mode, 190000, sql])).unwrap();
-        }
+        writeln!(input, "{}", json!(["sql_scan", 190000, sql])).unwrap();
     }
+    let nested = "WITH gone AS (DELETE FROM t RETURNING WITH (OLD AS o) o.id) SELECT * FROM gone";
+    writeln!(input, "{}", json!(["sql", 170000, nested])).unwrap();
+    writeln!(input, "{}", json!(["scan", 180000, "SELECT 1"])).unwrap();
+    writeln!(input, "{}", json!(["sql", 180000, nested])).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -120,7 +123,7 @@ fn native_worker_keeps_sql_and_scan_replies_in_order_after_parse_errors() {
         .into_iter()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(responses.len(), 8);
+    assert_eq!(responses.len(), 11);
     let spans: Vec<[usize; 2]> = serde_json::from_value(responses[1].clone()).unwrap();
     assert_eq!(
         spans
@@ -130,11 +133,15 @@ fn native_worker_keeps_sql_and_scan_replies_in_order_after_parse_errors() {
         ["SELECT", "'é'", "AS", "label"]
     );
     assert_eq!(
-        responses[2]["stmts"][0]["stmt"]["DeleteStmt"]["returningAliases"]["old"],
+        responses[2]["stmts"][0]["stmt"]["DeleteStmt"]["returningClause"]["options"][0]["ReturningOption"]
+            ["value"],
         "o"
     );
     assert!(responses[4].is_null());
     assert!(responses[5].is_array());
     assert!(responses[6].is_null());
     assert_eq!(responses[7], json!([[0, 6], [7, 8]]));
+    assert!(responses[8].is_null());
+    assert_eq!(responses[9], json!([[0, 6], [7, 8]]));
+    assert!(responses[10]["stmts"][0]["stmt"]["SelectStmt"].is_object());
 }

@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 #[path = "modern.rs"]
 mod modern;
+pub(super) use modern::returning_aliases;
 
 // pg_query's safe SQL entry point serializes to protobuf. The underlying
 // library also exports its original, sparse JSON AST used by the Go resolver.
@@ -105,7 +106,7 @@ fn write_sql(output: &mut impl Write, sql: &str, version: i32) -> io::Result<()>
         // Handle deep trees here so they do not interrupt the worker protocol.
         let mut depth = 0;
         let mut in_string = false;
-        let mut returning = false;
+        let mut aliases = false;
         let mut bytes = tree.iter();
         while let Some(&byte) = bytes.next() {
             match byte {
@@ -114,7 +115,7 @@ fn write_sql(output: &mut impl Write, sql: &str, version: i32) -> io::Result<()>
                     bytes.next();
                 }
                 b'"' => {
-                    returning |= !in_string && bytes.as_slice().starts_with(b"returningClause\":");
+                    aliases |= !in_string && bytes.as_slice().starts_with(b"ReturningOption\":");
                     in_string = !in_string;
                 }
                 b'{' | b'[' if !in_string => {
@@ -127,9 +128,10 @@ fn write_sql(output: &mut impl Write, sql: &str, version: i32) -> io::Result<()>
                 _ => {}
             }
         }
-        if returning {
-            let normalized = modern::normalize(serde_json::from_slice(tree).ok()?, version);
-            return Some(serde_json::to_writer(&mut *output, &normalized).map_err(Into::into));
+        if aliases
+            && modern::validate_aliases(serde_json::from_slice(tree).ok()?, version).is_none()
+        {
+            return Some(output.write_all(b"null"));
         }
         Some(output.write_all(tree))
     });
@@ -146,7 +148,11 @@ pub fn worker() -> io::Result<()> {
     while input.read_line(&mut line)? != 0 {
         let (request, version, sql): (Request, i32, String) = serde_json::from_str(&line)?;
         match request {
-            Request::Scan => {
+            Request::Scan | Request::SqlScan => {
+                if matches!(request, Request::SqlScan) {
+                    write_sql(&mut output, &sql, version)?;
+                    output.write_all(b"\n")?;
+                }
                 serde_json::to_writer(&mut output, &scan_tokens(&sql))?;
             }
             Request::Sql => write_sql(&mut output, &sql, version)?,
@@ -178,7 +184,7 @@ fn scan_tokens(sql: &str) -> Option<Vec<[usize; 2]>> {
 fn parse_request(request: Request, sql: &str, version: i32) -> Option<Value> {
     match request {
         Request::Sql => match sql_json(sql) {
-            Some(tree) => modern::normalize(tree, version),
+            Some(tree) => modern::validate_aliases(tree, version),
             None => modern::sql(sql, version),
         },
         Request::SqlRejected => match pg_query::parse(sql, 0) {
@@ -201,7 +207,7 @@ fn parse_request(request: Request, sql: &str, version: i32) -> Option<Value> {
             }
             Some(reply)
         }
-        Request::Scan => unreachable!(),
+        Request::Scan | Request::SqlScan => unreachable!(),
     }
 }
 
@@ -209,6 +215,7 @@ fn parse_request(request: Request, sql: &str, version: i32) -> Option<Value> {
 #[serde(rename_all = "snake_case")]
 enum Request {
     Sql,
+    SqlScan,
     Scan,
     SqlRejected,
     PlResult,
@@ -216,16 +223,21 @@ enum Request {
 
 impl Request {
     fn read(self, input: &mut impl BufRead, line: &mut String) -> io::Result<Response> {
-        Ok(match self {
-            Self::Scan => Response::Scan(read_reply(input, line)?),
-            _ => Response::Json(read_reply(input, line)?),
-        })
+        let json = match self {
+            Self::Scan => None,
+            _ => read_reply(input, line)?,
+        };
+        let tokens = match self {
+            Self::Scan | Self::SqlScan => read_reply(input, line)?,
+            _ => None,
+        };
+        Ok(Response { json, tokens })
     }
 }
 
-enum Response {
-    Json(Option<Value>),
-    Scan(Option<Vec<[usize; 2]>>),
+struct Response {
+    json: Option<Value>,
+    tokens: Option<Vec<[usize; 2]>>,
 }
 
 fn read_reply<T: DeserializeOwned>(input: &mut impl BufRead, line: &mut String) -> io::Result<T> {
@@ -350,14 +362,18 @@ impl Parser {
         if cfg!(test) {
             return parse_request(request, sql, self.version);
         }
-        match self.request(request, sql)? {
-            Response::Json(value) => value,
-            Response::Scan(_) => None,
-        }
+        self.request(request, sql)?.json
     }
 
     pub(crate) fn sql(&mut self, sql: &str) -> Option<Value> {
         self.json(Request::Sql, sql)
+    }
+    pub(super) fn sql_scan(&mut self, sql: &str) -> Option<(Value, Vec<[usize; 2]>)> {
+        if cfg!(test) {
+            return Some((self.sql(sql)?, self.scan(sql)?));
+        }
+        let reply = self.request(Request::SqlScan, sql)?;
+        Some((reply.json?, reply.tokens?))
     }
     pub(super) fn sql_rejected(&mut self, sql: &str) -> Option<bool> {
         self.json(Request::SqlRejected, sql)?.as_bool()
@@ -383,9 +399,6 @@ impl Parser {
             }
             return scan_tokens(sql);
         }
-        match self.request(Request::Scan, sql)? {
-            Response::Scan(spans) => spans,
-            Response::Json(_) => None,
-        }
+        self.request(Request::Scan, sql)?.tokens
     }
 }

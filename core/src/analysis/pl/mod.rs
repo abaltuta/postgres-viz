@@ -61,6 +61,16 @@ impl<'a> Source<'a> {
             .is_char_boundary(pos)
             .then(|| self.evidence.snippet(pos))
     }
+
+    fn parse(&mut self, parser: &mut Parser, input: &str) -> Option<Value> {
+        // Rewritten fragments need offsets in the original SQL.
+        if self.tokens.is_some() || self.evidence.sql != input {
+            return parser.sql(input);
+        }
+        let (tree, tokens) = parser.sql_scan(input)?;
+        self.tokens = Some(tokens);
+        Some(tree)
+    }
 }
 
 struct Commands<'a> {
@@ -417,8 +427,8 @@ impl State<'_, '_> {
             }
             _ => return None,
         };
-        let source = source.unwrap_or_else(|| Source::new(sql, definition, delta, None));
-        let Some(tree) = parser.sql(&input) else {
+        let mut source = source.unwrap_or_else(|| Source::new(sql, definition, delta, None));
+        let Some(tree) = source.parse(parser, &input) else {
             if !parser.sql_rejected(&input)? {
                 return None;
             }
@@ -436,14 +446,14 @@ impl State<'_, '_> {
         if dynamic {
             let arg = &tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"][0]["ResTarget"]["val"];
             if let Some(command) = arg["A_Const"]["sval"]["sval"].as_str() {
-                let Some(commands) = parser.sql(command) else {
+                let mut src = Source::new(command, definition, 0, None);
+                let Some(commands) = src.parse(parser, command) else {
                     if !parser.sql_rejected(command)? {
                         return None;
                     }
                     self.diagnostic("EXECUTE", sql);
                     return Some(());
                 };
-                let mut src = Source::new(command, definition, 0, None);
                 if !sql.contains(command) {
                     src.evidence.definition_start = None;
                 }

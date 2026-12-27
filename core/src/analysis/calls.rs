@@ -1023,7 +1023,7 @@ mod tests {
         let mut changes = super::super::Changes::default();
         let catalog = super::super::Catalog::new(&c);
         let mut existing = Default::default();
-        let a = Resolver::new(
+        let (_, a) = Resolver::parse(
             &catalog,
             &owner,
             Mode::Routine,
@@ -1059,12 +1059,10 @@ mod tests {
             c.metadata.push(("routine".into(),json!({"kind":"f","schema":schema,"name":"pick","id":id,"inputCount":1,"inputTypes":types})));
         }
         let mut parser = super::super::Parser::new();
-        let tree = parser.sql(src).unwrap();
-        let calls = list(&tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"]);
         let mut changes = super::super::Changes::default();
         let catalog = super::super::Catalog::new(&c);
         let mut existing = Default::default();
-        let mut a = Resolver::new(
+        let (tree, mut a) = Resolver::parse(
             &catalog,
             &owner,
             Mode::Routine,
@@ -1074,7 +1072,7 @@ mod tests {
             &mut existing,
         )
         .unwrap();
-        for call in calls {
+        for call in list(&tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"]) {
             resolve(&mut a, &call["ResTarget"]["val"]["FuncCall"], None, false).unwrap();
         }
         assert_eq!(a.changes.edges[0]["target"], "f2");

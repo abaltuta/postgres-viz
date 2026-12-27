@@ -1,6 +1,6 @@
 use super::sql_json;
 use pg_query::protobuf::{Token, node::Node};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -147,31 +147,31 @@ fn walk(v: &mut Value, f: &mut impl FnMut(&mut Value) -> Option<()>) -> Option<(
     Some(())
 }
 
-// Keep the resolver's wire format while using PostgreSQL 18's native aliases.
-pub(super) fn normalize(mut tree: Value, version: i32) -> Option<Value> {
-    walk(&mut tree, &mut |node| {
-        let Some(mut clause) = node.as_object_mut()?.remove("returningClause") else {
-            return Some(());
+pub(in crate::analysis) fn returning_aliases(clause: &Value) -> Option<[Option<&str>; 2]> {
+    let mut aliases = [None, None];
+    for entry in super::super::list(&clause["options"]) {
+        let option = &entry["ReturningOption"];
+        let index = match option["option"].as_str()? {
+            "RETURNING_OPTION_OLD" => 0,
+            "RETURNING_OPTION_NEW" => 1,
+            _ => return None,
         };
-        node["returningList"] = clause["exprs"].take();
-        if let Some(options) = clause["options"].as_array() {
+        if aliases[index].replace(option["value"].as_str()?).is_some() {
+            return None;
+        }
+    }
+    Some(aliases)
+}
+
+pub(super) fn validate_aliases(mut tree: Value, version: i32) -> Option<Value> {
+    walk(&mut tree, &mut |node| {
+        if let Some(clause) = node.get("returningClause")
+            && clause.get("options").is_some()
+        {
             if version != 0 && version < 180000 {
                 return None;
             }
-            let mut aliases = json!({});
-            for entry in options {
-                let option = &entry["ReturningOption"];
-                let role = match option["option"].as_str()? {
-                    "RETURNING_OPTION_OLD" => "old",
-                    "RETURNING_OPTION_NEW" => "new",
-                    _ => return None,
-                };
-                if !aliases[role].is_null() {
-                    return None;
-                }
-                aliases[role] = option["value"].clone();
-            }
-            node["returningAliases"] = aliases;
+            returning_aliases(clause)?;
         }
         Some(())
     })?;
@@ -180,14 +180,16 @@ pub(super) fn normalize(mut tree: Value, version: i32) -> Option<Value> {
 
 pub(super) fn sql(sql: &str, version: i32) -> Option<Value> {
     let (input, edits) = edits(sql, version)?;
-    let mut tree = normalize(sql_json(&input)?, version)?;
+    let mut tree = validate_aliases(sql_json(&input)?, version)?;
     let markers: HashMap<_, _> = edits.iter().map(|e| (e.marker.as_str(), e)).collect();
     let mut restored = HashSet::new();
     walk(&mut tree, &mut |n| {
         if let Some(loc) = n["location"].as_u64() {
             n["location"] = original_location(&edits, loc as usize).into();
         }
-        if n["returningList"].as_array().is_some_and(|v| !v.is_empty())
+        if n["returningClause"]["exprs"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
             && let Some(c) = n.get_mut("onConflictClause")
             && let Some([target]) = c["targetList"].as_array().map(Vec::as_slice)
             && let Some(e) = target["ResTarget"]["name"]
@@ -280,7 +282,6 @@ pub(super) fn pl(def: &str, version: i32, error: &str) -> Option<Result<Value, p
 #[cfg(test)]
 mod tests {
     use super::super::Parser;
-    use serde_json::json;
 
     #[test]
     fn decoder_limits_do_not_report_valid_nested_sql_as_rejected() {
@@ -289,15 +290,14 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_returning_aliases_conflict_action_and_locations() {
+    fn preserves_native_returning_clause_and_restores_conflict_action_and_locations() {
         let sql = r#"INSERT INTO t(id) VALUES(1) ON CONFLICT ( id /*,*/, "key" ) DO SELECT FOR NO KEY UPDATE WHERE excluded.a > t.a RETURNING WITH (OLD AS prev, NEW AS "After") prev.id, "After".a"#;
         let mut p = Parser::for_version(190000);
         let tree = p.sql(sql).unwrap();
         let stmt = &tree["stmts"][0]["stmt"]["InsertStmt"];
-        assert_eq!(
-            stmt["returningAliases"],
-            json!({"old":"prev","new":"After"})
-        );
+        let clause = &stmt["returningClause"];
+        assert_eq!(clause["options"][0]["ReturningOption"]["value"], "prev");
+        assert_eq!(clause["options"][1]["ReturningOption"]["value"], "After");
         let c = &stmt["onConflictClause"];
         assert_eq!(c["action"], "ONCONFLICT_SELECT");
         assert!(c["targetList"].is_null());
@@ -310,7 +310,7 @@ mod tests {
             sql.find("excluded.a").unwrap()
         );
         assert_eq!(
-            stmt["returningList"][1]["ResTarget"]["val"]["ColumnRef"]["location"],
+            clause["exprs"][1]["ResTarget"]["val"]["ColumnRef"]["location"],
             sql.rfind("\"After\"").unwrap()
         );
     }
@@ -319,6 +319,10 @@ mod tests {
     fn rejects_invalid_and_future_grammar() {
         for (ver, sql) in [
             (170000, "DELETE FROM t RETURNING WITH (OLD AS o) o.id"),
+            (
+                170000,
+                "WITH gone AS (DELETE FROM t RETURNING WITH (OLD AS o) o.id) SELECT * FROM gone",
+            ),
             (
                 180000,
                 "INSERT INTO t DEFAULT VALUES ON CONFLICT(id) DO SELECT RETURNING id",

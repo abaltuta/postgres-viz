@@ -242,21 +242,20 @@ impl Resolver<'_, '_> {
                 self.children(n, &s)?;
             }
         }
-        if !list(&n["returningList"]).is_empty() && self.catalog.capture.version >= 180000 {
-            for role in ["old", "new"] {
-                let alias = n["returningAliases"][role].as_str().unwrap_or(role);
-                if n["returningAliases"][role].as_str().is_some()
-                    || !s.levels.iter().flatten().any(|r| r.name == role)
-                {
+        let returning = &n["returningClause"];
+        if !list(&returning["exprs"]).is_empty() && self.catalog.capture.version >= 180000 {
+            let aliases = super::super::parser::returning_aliases(returning)?;
+            for (role, alias) in ["old", "new"].into_iter().zip(aliases) {
+                if alias.is_some() || !s.levels.iter().flatten().any(|r| r.name == role) {
                     let mut r = base.clone();
-                    r.name = alias.into();
+                    r.name = alias.unwrap_or(role).into();
                     r.schema.clear();
                     r.qualified_only = true;
                     s.levels.last_mut()?.push(r);
                 }
             }
         }
-        self.outputs(&n["returningList"], &s)
+        self.outputs(&returning["exprs"], &s)
     }
     pub(super) fn statement(&mut self, v: &Value) -> Option<()> {
         if let Some(block) = v.get("List") {
