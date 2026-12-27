@@ -882,7 +882,7 @@ fn impact_object_scope_expands_reached_views_at_their_recorded_depth() {
 }
 
 #[test]
-fn empty_impact_reports_snapshot_diagnostics_without_sql() {
+fn structure_export_marks_diagnostics_unknown_in_impact_and_review() {
     let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["diagnostics"] = json!({
         "warnings": ["private warning"],
@@ -891,9 +891,12 @@ fn empty_impact_reports_snapshot_diagnostics_without_sql() {
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     let query = read_query(&bytes).unwrap();
     let selector = r#"billing."Invoices".memo"#;
-    let json = query
-        .impact(selector, true, "incoming", None, true, Default::default())
-        .unwrap();
+    let impact = |query: &Query<'_>, json| {
+        query
+            .impact(selector, true, "incoming", None, json, Default::default())
+            .unwrap()
+    };
+    let json = impact(&query, true);
     let report: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(report["links"], json!([]));
     assert_eq!(
@@ -909,9 +912,7 @@ fn empty_impact_reports_snapshot_diagnostics_without_sql() {
             }],
         })
     );
-    let text = query
-        .impact(selector, true, "incoming", None, false, Default::default())
-        .unwrap();
+    let text = impact(&query, false);
     assert!(text.contains("EXECUTE\\r"));
     assert!(!text.contains('\r'));
     for output in [json, text] {
@@ -923,13 +924,16 @@ fn empty_impact_reports_snapshot_diagnostics_without_sql() {
         .unwrap()
         .write(&mut redacted)
         .unwrap();
-    let json = read_query(&redacted)
-        .unwrap()
-        .impact(selector, true, "incoming", None, true, Default::default())
-        .unwrap();
-    let report: Value = serde_json::from_str(&json).unwrap();
+    let query = read_query(&redacted).unwrap();
+    let report: Value = serde_json::from_str(&impact(&query, true)).unwrap();
     assert_eq!(report["diagnostics"]["unresolvedCount"], 0);
-    assert!(report["diagnostics"]["notice"].is_string());
+    let notice = report["diagnostics"]["notice"].as_str().unwrap();
+    let text = impact(&query, false);
+    assert!(text.contains(notice) && !text.contains("0 warnings"));
+    let review = query.review("DROP VIEW billing.summary").unwrap();
+    assert_eq!(review["partial"], true);
+    assert_eq!(review["issues"][0]["message"], notice);
+    assert_eq!(review["changes"][0]["target"]["id"], "v");
 }
 
 #[test]

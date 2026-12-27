@@ -56,6 +56,21 @@ fn rows<'a, V: JsonValue>(s: &'a V, collection: &str) -> &'a [V] {
     s[collection].as_array().unwrap_or_default()
 }
 
+const UNKNOWN_DIAGNOSTICS: &str =
+    "Diagnostic coverage is unknown. Structure exports omit warnings and unresolved references.";
+
+// Version 1 has no export flag. Look for data that export-structure removes.
+fn diagnostics_known(s: &Node<'_>) -> bool {
+    s.get("databaseIdentity").is_some()
+        || !rows(s, "definitions").is_empty()
+        || !rows(s, "evidence").is_empty()
+        || !rows(&s["diagnostics"], "warnings").is_empty()
+        || !rows(&s["diagnostics"], "unresolved").is_empty()
+        || rows(s, "objects")
+            .iter()
+            .any(|o| !field(o, "detail").is_empty())
+}
+
 fn group_rows<'a>(rows: &'a [Node<'a>], key: &str) -> HashMap<&'a str, Vec<&'a Node<'a>>> {
     let mut groups: HashMap<_, Vec<_>> = HashMap::new();
     for row in rows {

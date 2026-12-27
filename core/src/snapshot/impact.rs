@@ -106,20 +106,13 @@ pub(super) fn impact(
             entry
         })
         .collect();
-    let unresolved_count = unresolved.len();
     let mut diagnostics = json!({
         "warningCount": warning_count,
-        "unresolvedCount": unresolved_count,
+        "unresolvedCount": unresolved.len(),
     });
     diagnostics["unresolved"] = Value::Array(unresolved);
-    if warning_count == 0
-        && unresolved_count == 0
-        && rows(snapshot, "definitions").is_empty()
-        && rows(snapshot, "evidence").is_empty()
-    {
-        diagnostics["notice"] = json!(
-            "This snapshot records no SQL definitions, evidence, or diagnostics. Structure exports omit these records."
-        );
+    if !super::diagnostics_known(snapshot) {
+        diagnostics["notice"] = json!(super::UNKNOWN_DIAGNOSTICS);
     }
 
     let mut scope_expansions = Vec::new();
@@ -374,21 +367,17 @@ fn text_report(
         )
         .unwrap();
     }
+    if let Some(notice) = diagnostics["notice"].as_str() {
+        writeln!(out, "{notice}").unwrap();
+        return out;
+    }
+    let warnings = &diagnostics["warningCount"];
+    let unresolved = &diagnostics["unresolvedCount"];
     writeln!(
         out,
-        "Snapshot-wide diagnostics: {} warning{}, {} unresolved SQL reference{}.",
-        diagnostics["warningCount"],
-        if diagnostics["warningCount"] == 1 {
-            ""
-        } else {
-            "s"
-        },
-        diagnostics["unresolvedCount"],
-        if diagnostics["unresolvedCount"] == 1 {
-            ""
-        } else {
-            "s"
-        }
+        "Snapshot-wide diagnostics: {warnings} warning{}, {unresolved} unresolved SQL reference{}.",
+        if warnings == 1 { "" } else { "s" },
+        if unresolved == 1 { "" } else { "s" }
     )
     .unwrap();
     for diagnostic in rows(diagnostics, "unresolved") {
@@ -413,9 +402,6 @@ fn text_report(
             )
             .unwrap();
         }
-    }
-    if let Some(notice) = diagnostics["notice"].as_str() {
-        writeln!(out, "{notice}").unwrap();
     }
     out
 }

@@ -340,7 +340,9 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
     let mut issues = Vec::new();
     let warnings = rows(&s["diagnostics"], "warnings").len();
     let unresolved = rows(&s["diagnostics"], "unresolved").len();
-    if warnings + unresolved > 0 {
+    if !super::diagnostics_known(s) {
+        issues.push(json!({"message":super::UNKNOWN_DIAGNOSTICS}));
+    } else if warnings + unresolved > 0 {
         issues.push(json!({"message":format!("Snapshot contains {warnings} warnings and {unresolved} unresolved references")}));
     }
     let mut actions = 0;

@@ -140,15 +140,7 @@ impl Coverage {
     fn new(snapshot: &Node<'_>, definitions: usize) -> Self {
         let warnings = rows(&snapshot["diagnostics"], "warnings").len();
         let unresolved = rows(&snapshot["diagnostics"], "unresolved").len();
-        // Version 1 has no marker to distinguish an empty capture from an export
-        // with the private records stripped.
-        let recorded = definitions > 0
-            || warnings > 0
-            || unresolved > 0
-            || !rows(snapshot, "evidence").is_empty()
-            || rows(snapshot, "objects")
-                .iter()
-                .any(|row| row.get("detail").is_some());
+        let recorded = super::diagnostics_known(snapshot);
         Self {
             definitions,
             warnings: recorded.then_some(warnings),

@@ -73,7 +73,7 @@ Use `find --file FILE TERM` to look up selectors for `refs --column` or `refs --
 
 Pass the second field of a `find` result unchanged to `refs` or `impact`. Use `--column` for column results and `--object` for all other kinds. For names containing control characters such as tabs or line breaks, `find` prefixes a JSON string with `@`. If multiple objects or multiple columns share a label, `find` returns their snapshot IDs prefixed with `@id:`. In a shell, preserve the double quotes with single quotes, as in `--object '@id:"f123"'` or `--column '@id:"c42"'`. Escaped selectors use JSON syntax. Regenerate selectors that used Go-specific escapes with `find`.
 
-Snapshots contain schema names and captured SQL. Use `postgres-viz export-structure database.pgviz.json --out shared.pgviz.json` to share the graph without SQL or evidence.
+Use `postgres-viz export-structure database.pgviz.json --out shared.pgviz.json` to share the graph without SQL, evidence or diagnostics. Database, schema and object names remain visible. Version 1 snapshots have no export marker. When a full capture is indistinguishable from an export, `diff` reports unknown diagnostic counts, `impact` adds a notice and migration review sets `partial` to true.
 
 Try a saved snapshot from [Commerce](examples/commerce/commerce.pgviz.json), [Simple ledger](examples/simple/simple.pgviz.json), or [Ledger routines](examples/routines/routines.pgviz.json). Editor setup is available for [VS Code](editors/vscode), [Zed](editors/zed/README.md), and [Vim](editors/vim/README.md).
 
