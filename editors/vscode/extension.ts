@@ -154,26 +154,22 @@ export function activate(context: vscode.ExtensionContext): void {
         .update(JSON.stringify([connection.profile?.id, connection.conn]))
         .digest("hex");
       const origin = original && origins.get(original.toString());
-      const originalSettings = original && captureSettings(original);
+      const originalSettings = original && origin && captureSettings(original);
       const inPlace =
         original &&
         origin &&
         origin.connectionId === connectionId &&
         origin.settings === JSON.stringify(originalSettings) &&
-        (await matchesSnapshot(original, origin.digest)) &&
-        (await supportsInPlaceRefresh(original));
+        (await supportsInPlaceRefresh(original, origin.digest));
 
-      const selected = inPlace ? { uri: original, digest: origin.digest } : await chooseOutput();
+      const selected = inPlace
+        ? { uri: original, digest: origin.digest }
+        : await chooseOutput(original);
       if (!selected) {
         return;
       }
       const output = selected.uri;
-      if (!inPlace && original && (await sameFile(original, output))) {
-        throw new Error("Choose a different file to preserve the open snapshot.");
-      }
-
       const settings = (inPlace && originalSettings) || captureSettings(output);
-      const settingsKey = JSON.stringify(settings);
 
       latestBytes = await vscode.window.withProgress(
         {
@@ -201,7 +197,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
             origins.set(output.toString(), {
               connectionId,
-              settings: settingsKey,
+              settings: inPlace ? origin.settings : JSON.stringify(settings),
               digest,
             });
             return bytes;
@@ -353,11 +349,10 @@ export function activate(context: vscode.ExtensionContext): void {
     register("postgresViz.load", () => capture()),
     register("postgresViz.refreshGraph", () => {
       const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-      const destination =
-        input instanceof vscode.TabInputCustom && input.viewType === PRISM_EDITOR
-          ? input.uri
-          : undefined;
-      return capture(destination);
+      if (!(input instanceof vscode.TabInputCustom) || input.viewType !== PRISM_EDITOR) {
+        throw new Error("Open a snapshot in postgres-viz before refreshing.");
+      }
+      return capture(input.uri);
     }),
     register("postgresViz.exportGraphJson", exportSnapshot),
     register("postgresViz.connectionMenu", manageConnections),
@@ -404,20 +399,23 @@ async function matchesSnapshot(uri: vscode.Uri, digest: string): Promise<boolean
   }
 }
 
-async function chooseOutput(): Promise<{ uri: vscode.Uri; digest?: string } | undefined> {
+async function chooseOutput(original?: vscode.Uri) {
   const workspace = vscode.workspace.workspaceFolders?.[0]?.uri;
   const defaultUri = workspace ? vscode.Uri.joinPath(workspace, "database.pgviz.json") : undefined;
   const output = await vscode.window.showSaveDialog({
     defaultUri,
     filters: { "postgres-viz Snapshot": ["json"] },
   });
-  if (output && !output.path.endsWith(".pgviz.json")) {
-    throw new Error("Choose a file name ending in .pgviz.json.");
-  }
   if (!output) {
     return;
   }
+  if (!output.path.endsWith(".pgviz.json")) {
+    throw new Error("Choose a file name ending in .pgviz.json.");
+  }
   await rejectSymlinkOutput(output);
+  if (original && (await sameFile(original, output))) {
+    throw new Error("Choose a different file to preserve the open snapshot.");
+  }
   try {
     const bytes = await vscode.workspace.fs.readFile(output);
     return { uri: output, digest: snapshotDigest(bytes) };
@@ -431,30 +429,27 @@ async function chooseOutput(): Promise<{ uri: vscode.Uri; digest?: string } | un
 
 const symlinkDestination = "The snapshot destination is a symbolic link. Choose a different file.";
 
-async function isSymlinkOutput(uri: vscode.Uri): Promise<boolean> {
+async function rejectSymlinkOutput(uri: vscode.Uri): Promise<void> {
   if (uri.scheme !== "file") {
-    return false;
+    return;
   }
   const stat = await lstat(uri.fsPath).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") {
       throw error;
     }
   });
-  return stat?.isSymbolicLink() ?? false;
-}
-
-async function rejectSymlinkOutput(uri: vscode.Uri): Promise<void> {
-  if (await isSymlinkOutput(uri)) {
+  if (stat?.isSymbolicLink()) {
     throw new Error(symlinkDestination);
   }
 }
 
-async function supportsInPlaceRefresh(uri: vscode.Uri): Promise<boolean> {
-  if (uri.scheme !== "file" || (await isSymlinkOutput(uri))) {
-    return false;
-  }
+async function supportsInPlaceRefresh(uri: vscode.Uri, digest: string): Promise<boolean> {
   const probe = join(dirname(uri.fsPath), `.pgviz-${randomUUID()}.probe`);
   try {
+    await rejectSymlinkOutput(uri);
+    if (uri.scheme !== "file" || !(await matchesSnapshot(uri, digest))) {
+      return false;
+    }
     await link(uri.fsPath, probe);
   } catch {
     return false;

@@ -40,7 +40,7 @@
       },
       {
         "command": "postgresViz.exportGraphJson",
-        "title": "postgres-viz: Export Snapshot JSON"
+        "title": "postgres-viz: Export Last Successful Capture as JSON"
       },
       {
         "command": "postgresViz.connectionMenu",

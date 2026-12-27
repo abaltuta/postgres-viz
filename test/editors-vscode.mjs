@@ -832,8 +832,10 @@ Object.assign(vscode.workspace, {
   },
 });
 let lastWrite;
+let originalReads = 0;
 Object.assign(vscode.workspace.fs, {
   async readFile(target) {
+    if (target === file) originalReads++;
     try {
       return await readFile(target.fsPath);
     } catch (error) {
@@ -1127,10 +1129,12 @@ assert.equal(await snapshotText(file), originalBytes);
 
 const launchCount = launches.length;
 output = file;
+const readsBeforeRejection = originalReads;
 await refresh();
 assert.equal(saveDialogs, 5);
 assert.equal(launches.length, launchCount, "Save As must reject the original URI");
 assert.match(errors.at(-1), /different file/i);
+assert.equal(originalReads, readsBeforeRejection, "Reject the original before reading its contents");
 assert.equal(await snapshotText(file), originalBytes);
 
 output = undefined;
@@ -1275,6 +1279,7 @@ await test("Capture preserves existing relative and absolute destination symlink
 
 await test("Refresh offers Save As for an unchanged snapshot moved behind a symlink", async () => {
   const target = posix.join(diskRoot, "archived.pgviz.json");
+  const readsBefore = originalReads;
   const priorOutput = output;
   const dialogsBefore = saveDialogs;
   const errorsBefore = errors.length;
@@ -1285,6 +1290,7 @@ await test("Refresh offers Save As for an unchanged snapshot moved behind a syml
     output = undefined;
     await refresh();
     assert.equal(saveDialogs, dialogsBefore + 1);
+    assert.equal(originalReads, readsBefore, "Refresh must not read through the symlink");
     assert.equal(errors.length, errorsBefore);
     assert.equal(launches.length, scansBefore);
     output = refreshedFile;
@@ -1321,6 +1327,20 @@ await test("Save As preserves provider edits after the final digest check", asyn
     output.scheme = "file";
     filesystem.readFile = readSnapshotFile;
     vscode.Uri.joinPath = savedJoinPath;
+  }
+});
+
+await test("Refresh requires an active snapshot instead of starting Capture", async () => {
+  const group = vscode.window.tabGroups.activeTabGroup;
+  const tab = group.activeTab;
+  const before = saveDialogs;
+  try {
+    group.activeTab = undefined;
+    await refresh();
+    assert.equal(saveDialogs, before);
+    assert.match(errors.pop(), /open.*snapshot/i);
+  } finally {
+    group.activeTab = tab;
   }
 });
 
