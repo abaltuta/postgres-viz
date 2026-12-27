@@ -61,7 +61,7 @@ fn catalog_query(version: i32) -> String {
 
 // Connection errors can contain the connection string. Only report the stage
 // and the server's SQLSTATE/severity, never its original diagnostic.
-fn stage(name: &'static str) -> impl FnOnce(Error) -> String {
+fn stage(name: &'static str) -> impl Fn(Error) -> String {
     move |err| match err.as_db_error() {
         Some(db) => format!(
             "{name}: PostgreSQL error {} ({})",
@@ -140,35 +140,21 @@ fn capture(
             None
         }
     };
-    let params: [&(dyn ToSql + Sync); 3] = [&include, &exclude, &include_fk];
-    let rows = read_catalog(&mut tx, &catalog_query(version), params)?;
-    let capture = rows.finish(database, timestamp, identity, &include, &exclude, version);
+    let params: [(&(dyn ToSql + Sync), Type); 3] = [
+        (&include, Type::TEXT_ARRAY),
+        (&exclude, Type::TEXT_ARRAY),
+        (&include_fk, Type::BOOL),
+    ];
+    let stream = tx
+        .query_typed_raw(&catalog_query(version), params)
+        .map_err(stage("cannot query PostgreSQL catalogs"))?;
+    let mut rows = Rows::default();
+    stream
+        .map_err(stage("cannot read catalog snapshot"))
+        .for_each(|row| rows.add_json(row.get(0), row.get(1)))?;
     tx.commit()
         .map_err(stage("cannot complete catalog snapshot"))?;
-    Ok(capture)
-}
-
-fn read_catalog(
-    tx: &mut postgres::Transaction<'_>,
-    query: &str,
-    params: [&(dyn ToSql + Sync); 3],
-) -> Result<Rows, String> {
-    let mut rows = Rows::default();
-    let mut stream = tx
-        .query_typed_raw(
-            query,
-            params
-                .into_iter()
-                .zip([Type::TEXT_ARRAY, Type::TEXT_ARRAY, Type::BOOL]),
-        )
-        .map_err(stage("cannot query PostgreSQL catalogs"))?;
-    while let Some(row) = stream
-        .next()
-        .map_err(stage("cannot read catalog snapshot"))?
-    {
-        rows.add_json(row.get(0), row.get(1))?;
-    }
-    Ok(rows)
+    Ok(rows.finish(database, timestamp, identity, &include, &exclude, version))
 }
 
 #[derive(Default)]

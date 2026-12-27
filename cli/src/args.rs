@@ -17,8 +17,11 @@ With a connection, capture the database and open the viewer. DATABASE_URL suppli
 the connection when omitted. The viewer prints a loopback URL and serves until
 interrupted. Use double quotes around case-sensitive SQL identifiers.
 Use --flag=false to disable a switch, for example --json=false.
-Linked routines can come from other schemas. Use --exclude-schema to skip them.
+Repeat --schema NAME to select multiple schemas. Linked routines can come from
+other schemas. Use --exclude-schema NAME to skip them.
 --schema takes precedence over --exclude-schema for the same name.
+Foreign keys require both tables in scope.
+--no-fks omits foreign key constraints and their relationships.
 refs starts at the selected endpoint and shows paths up to two hops away.
 impact --object also starts at its columns and direct child objects.
 impact --to-column or --to-object returns one shortest recorded path.
@@ -95,6 +98,9 @@ impl Args {
                     .or_else(|| args.next())
                     .ok_or_else(|| format!("--{key} requires a value"))?
             };
+            if value.is_empty() && matches!(key, "schema" | "exclude-schema") {
+                return Err(format!("--{key} requires a non-empty schema name"));
+            }
             out.flags.entry(key.to_owned()).or_default().push(value);
         }
         Ok(out)

@@ -69,7 +69,11 @@ postgres-viz refs --file database.pgviz.json --column billing.invoices.total --d
 
 Use `find --file FILE TERM` to look up selectors for `refs --column` or `refs --object`. References are incoming by default. Use `--direction outgoing` to follow dependencies or `--json` for scripts.
 
-`--schema` selects where a scan starts. In Commerce, `--schema reporting` also captures the `billing.invoice_total` routine used by a reporting view. Add `--exclude-schema billing` to skip those routines. If you include and exclude the same schema, inclusion wins.
+Repeat `--schema NAME` to select tables and views from multiple schemas. Omit it for the default selection. Schema names must be nonempty. For a name that starts with dashes, use `--schema=--name`.
+
+A scan follows linked routines across schemas and can include their SQL definitions. In Commerce, `--schema reporting` also captures `billing.invoice_total` because a reporting view calls it. Add `--exclude-schema billing` to skip routines in that schema. If you include and exclude the same schema, inclusion wins.
+
+Foreign keys appear only when both tables are in scope. Use `--no-fks` to omit both the constraints and their relationships.
 
 Pass the second field of a `find` result unchanged to `refs` or `impact`. Use `--column` for column results and `--object` for all other kinds. For names containing control characters such as tabs or line breaks, `find` prefixes a JSON string with `@`. If multiple objects or multiple columns share a label, `find` returns their snapshot IDs prefixed with `@id:`. In a shell, preserve the double quotes with single quotes, as in `--object '@id:"f123"'` or `--column '@id:"c42"'`. Escaped selectors use JSON syntax. Regenerate selectors that used Go-specific escapes with `find`.
 
@@ -174,7 +178,9 @@ postgres-viz diff before.pgviz.json after.pgviz.json
 postgres-viz diff before.pgviz.json after.pgviz.json --definitions --json --check
 ```
 
-Use the same schema filters for both captures. The comparison matches objects by their names, kinds and parents, including routine signatures. It compares columns and recorded relationships across databases even when local IDs, timestamps or array order change. A rename appears as a removal and an addition.
+Use the same schema filters and foreign key setting for both captures. Snapshots don't record `--no-fks`, so changing that option can look like adding or removing constraints.
+
+The comparison matches objects by their names, kinds and parents, including routine signatures. It compares columns and recorded relationships across databases even when local IDs, timestamps or array order change. A rename appears as a removal and an addition.
 
 By default the comparison covers structure. Add `--definitions` to check captured SQL text for changes, including formatting and constraint definitions such as composite primary key order. The generic `FOREIGN KEY` label doesn't count as a definition. Reports name the affected owners and omit SQL bodies, snippets and diagnostic text. Names and types are still visible. A snapshot can only show what was captured. For example, an expression change that preserves the same dependencies is invisible if the expression was never saved.
 

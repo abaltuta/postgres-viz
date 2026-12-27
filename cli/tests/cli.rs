@@ -13,6 +13,30 @@ fn help_command_accepts_a_topic() {
     assert!(help.contains("impact --object also starts at its columns and direct child objects"));
     assert!(help.contains("--require-definitions implies --definitions"));
     assert!(help.contains("--schema takes precedence over --exclude-schema"));
+    assert!(help.contains("--no-fks omits foreign key constraints and their relationships"));
+}
+
+#[test]
+fn empty_schema_filters_fail_before_connecting() {
+    for flag in ["--schema", "--exclude-schema"] {
+        for args in [
+            vec![flag.to_owned(), String::new()],
+            vec![format!("{flag}=")],
+        ] {
+            let result = Command::new(env!("CARGO_BIN_EXE_postgres-viz"))
+                .args(["scan", "--out", "snapshot.json"])
+                .args(args)
+                .env_remove("DATABASE_URL")
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            let message = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                message.contains(&format!("{flag} requires a non-empty schema name")),
+                "{message}"
+            );
+        }
+    }
 }
 
 #[test]

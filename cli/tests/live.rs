@@ -389,6 +389,18 @@ fn fixture(name: &str, explicit_not_null: &[(&str, &str, &str)]) {
                     .iter()
                     .all(|e| e["kind"] != "fk")
             );
+            let has_constraint = |snapshot: &Value, name: &str| {
+                rows(snapshot, "objects")
+                    .iter()
+                    .any(|o| o["kind"] == "constraint" && o["name"] == name)
+            };
+            assert!(!has_constraint(&without_fks, "bins_warehouse_id_fkey"));
+            assert!(has_constraint(&without_fks, "bins_pkey"));
+            let stock = db.scan(&subset, &["--schema", "stock"]);
+            assert!(has_constraint(&stock, "bins_warehouse_id_fkey"));
+            // warehouses.address_id references identity.addresses outside the selected schema.
+            assert!(has_constraint(&actual, "warehouses_address_id_fkey"));
+            assert!(!has_constraint(&stock, "warehouses_address_id_fkey"));
             let filtered = db.scan(&subset, &["--schema", "reporting", "--no-fks"]);
             assert!(
                 rows(&filtered, "objects")

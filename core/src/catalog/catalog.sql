@@ -1,3 +1,5 @@
+-- $1 selects starting schemas (NULL uses the defaults), $2 excludes schemas
+-- even when following routine dependencies, and $3 enables foreign keys.
 WITH RECURSIVE
 rels AS (
   SELECT c.oid,c.relname,n.nspname,c.relkind FROM pg_class c
