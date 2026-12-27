@@ -1,6 +1,6 @@
 use super::{Resolver, Rows, Scope, Slot, field, list, merge, names, rename};
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 pub(super) type Entry = Rc<RefCell<Binding>>;
 pub(super) struct Binding {
@@ -9,7 +9,7 @@ pub(super) struct Binding {
     resolving: bool,
     done: bool,
     referenced: bool,
-    slots: Rc<Vec<Slot>>,
+    slots: Arc<Vec<Slot>>,
     rows: Rows,
     mark: Vec<String>,
 }
@@ -56,7 +56,7 @@ fn bind(entry: &Entry, mut slots: Vec<Slot>, rows: &Rows) -> Option<()> {
         });
     }
     slots.extend(generated);
-    entry.slots = Rc::new(slots);
+    entry.slots = Arc::new(slots);
     entry.rows = rows.clone();
     Some(())
 }
@@ -80,7 +80,7 @@ impl Resolver<'_, '_> {
                         resolving: false,
                         done: false,
                         referenced: false,
-                        slots: Rc::default(),
+                        slots: Arc::default(),
                         rows: Rows::default(),
                         mark: Vec::new(),
                     })),
@@ -93,7 +93,7 @@ impl Resolver<'_, '_> {
                 };
                 rename(&mut slots, &c["aliascolnames"])?;
                 s.lazy.remove(&name);
-                s.ctes.insert(name, (Rc::new(slots), rows));
+                s.ctes.insert(name, (Arc::new(slots), rows));
             }
         }
         if recursive {
@@ -103,7 +103,7 @@ impl Resolver<'_, '_> {
         }
         Some(())
     }
-    pub(super) fn resolve_cte(&mut self, name: &str, s: &Scope) -> Option<(Rc<Vec<Slot>>, Rows)> {
+    pub(super) fn resolve_cte(&mut self, name: &str, s: &Scope) -> Option<(Arc<Vec<Slot>>, Rows)> {
         let entry = s.lazy.get(name)?.clone();
         let (def, depth) = {
             let mut b = entry.borrow_mut();

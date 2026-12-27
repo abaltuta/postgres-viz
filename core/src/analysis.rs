@@ -24,6 +24,40 @@ struct Changes {
     fallbacks: usize,
 }
 
+fn batch(
+    items: &[&Value],
+    parser: &mut parser::Parser,
+    changes: &mut Changes,
+    run: impl Fn(&[&Value], &mut parser::Parser, &mut Changes) -> Option<()> + Sync,
+) -> Option<()> {
+    // Starting another isolated parser costs more than it saves on small batches.
+    if items.len() < 64 {
+        return run(items, parser, changes);
+    }
+    let (first, last) = items.split_at(items.len() / 2);
+    let mut second = parser.fork();
+    let mut tail = Changes::default();
+    let (tail_result, first_result) = crate::join(
+        || run(last, &mut second, &mut tail),
+        || run(first, parser, changes),
+    );
+    first_result?;
+    tail_result?;
+
+    // Keep catalog order, including evidence IDs, regardless of completion order.
+    let seen: HashSet<_> = changes.edges.iter().map(|e| field(e, "id")).collect();
+    tail.edges.retain(|e| !seen.contains(field(e, "id")));
+    changes.edges.extend(tail.edges);
+    for mut proof in tail.proofs {
+        proof["id"] = format!("e{}", changes.proofs.len()).into();
+        changes.proofs.push(proof);
+    }
+    changes.diagnostics.extend(tail.diagnostics);
+    changes.removed.extend(tail.removed);
+    changes.fallbacks += tail.fallbacks;
+    Some(())
+}
+
 fn native(capture: &Capture, worker: &std::path::Path) -> Option<Changes> {
     let mut parser = parser::Parser::with_worker(capture.version, worker);
     let catalog = query::Catalog::new(capture);

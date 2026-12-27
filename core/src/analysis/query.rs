@@ -1,9 +1,8 @@
 use super::{Changes, evidence::EvidenceSource, field, list, parser::Parser};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
-use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 #[path = "calls.rs"]
 mod calls;
 #[path = "cardinality.rs"]
@@ -67,7 +66,7 @@ struct Slot {
 struct Range {
     schema: String,
     name: String,
-    slots: Rc<Vec<Slot>>,
+    slots: Arc<Vec<Slot>>,
     cardinality: Rows,
     unknown: bool,
     system: bool,
@@ -78,7 +77,7 @@ struct Range {
 #[derive(Clone, Default)]
 struct Scope {
     levels: Vec<Vec<Range>>,
-    ctes: HashMap<String, (Rc<Vec<Slot>>, Rows)>,
+    ctes: HashMap<String, (Arc<Vec<Slot>>, Rows)>,
     windows: HashMap<String, Vec<String>>,
     lazy: HashMap<String, cte::Entry>,
 }
@@ -131,15 +130,15 @@ pub(super) type InsertColumns<'a> = HashMap<(&'a str, &'a str, &'a str), &'a str
 
 pub(super) struct Catalog<'c> {
     pub(super) capture: &'c Capture,
-    calls: OnceCell<calls::Catalog<'c>>,
-    indexes: OnceCell<Indexes<'c>>,
-    relations: OnceCell<references::Relations<'c>>,
-    relation_columns: OnceCell<HashMap<&'c str, Vec<&'c Value>>>,
-    triggers: OnceCell<HashMap<&'c str, Vec<&'c Value>>>,
+    calls: OnceLock<calls::Catalog<'c>>,
+    indexes: OnceLock<Indexes<'c>>,
+    relations: OnceLock<references::Relations<'c>>,
+    relation_columns: OnceLock<HashMap<&'c str, Vec<&'c Value>>>,
+    triggers: OnceLock<HashMap<&'c str, Vec<&'c Value>>>,
 }
 
 struct Indexes<'c> {
-    base: HashMap<&'c str, Rc<Vec<Slot>>>,
+    base: HashMap<&'c str, Arc<Vec<Slot>>>,
     columns_by_id: HashMap<&'c str, &'c Value>,
     unordered: HashSet<&'c str>,
     existing: HashSet<&'c str>,
@@ -150,11 +149,11 @@ impl<'c> Catalog<'c> {
     pub(super) fn new(capture: &'c Capture) -> Self {
         Self {
             capture,
-            calls: OnceCell::new(),
-            indexes: OnceCell::new(),
-            relations: OnceCell::new(),
-            relation_columns: OnceCell::new(),
-            triggers: OnceCell::new(),
+            calls: OnceLock::new(),
+            indexes: OnceLock::new(),
+            relations: OnceLock::new(),
+            relation_columns: OnceLock::new(),
+            triggers: OnceLock::new(),
         }
     }
 
@@ -266,7 +265,7 @@ impl<'c> Catalog<'c> {
 
     fn indexes(&self) -> &Indexes<'c> {
         self.indexes.get_or_init(|| {
-            let mut base: HashMap<_, Rc<Vec<Slot>>> = HashMap::new();
+            let mut base: HashMap<_, Arc<Vec<Slot>>> = HashMap::new();
             let columns = list(&self.capture.snapshot["columns"]);
             let mut columns_by_id = HashMap::with_capacity(columns.len());
             let mut unordered = HashSet::new();
@@ -274,7 +273,7 @@ impl<'c> Catalog<'c> {
                 let id = field(col, "id");
                 let parent = field(col, "objectId");
                 columns_by_id.insert(id, col);
-                let slots = Rc::make_mut(base.entry(parent).or_default());
+                let slots = Arc::make_mut(base.entry(parent).or_default());
                 if col["position"].as_u64() != Some((slots.len() + 1) as u64) {
                     unordered.insert(parent);
                 }
@@ -662,7 +661,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
                 let (slots, cardinality) =
                     self.select_with_rows(&n["subquery"]["SelectStmt"], &visible)?;
                 Range {
-                    slots: Rc::new(slots),
+                    slots: Arc::new(slots),
                     cardinality,
                     ..Range::default()
                 }
@@ -690,7 +689,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
                 return None;
             }
             if !aliases.is_empty() {
-                apply_aliases(Rc::make_mut(&mut binding.slots).as_mut_slice(), aliases);
+                apply_aliases(Arc::make_mut(&mut binding.slots).as_mut_slice(), aliases);
             }
         }
         s.levels.last_mut()?.push(binding);
@@ -915,15 +914,24 @@ pub(super) fn pl_fragment(
 mod view_tests;
 
 pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) -> Option<()> {
-    let mut existing = changes
-        .edges
-        .iter()
-        .map(|edge| field(edge, "id").to_owned())
-        .collect();
+    let mut views = Vec::new();
     for def in list(&catalog.capture.snapshot["definitions"]) {
-        analyze_view(catalog, p, changes, def, &mut existing)?;
+        let object = catalog.relations().by_id.get(field(def, "ownerId"))?;
+        if matches!(field(object, "kind"), "view" | "matview") {
+            views.push(def);
+        }
     }
-    Some(())
+    super::batch(&views, p, changes, |defs, p, out| {
+        let mut existing = out
+            .edges
+            .iter()
+            .map(|edge| field(edge, "id").to_owned())
+            .collect();
+        for def in defs {
+            analyze_view(catalog, p, out, def, &mut existing)?;
+        }
+        Some(())
+    })
 }
 fn analyze_view(
     catalog: &Catalog,
@@ -935,10 +943,6 @@ fn analyze_view(
     let owner = field(def, "ownerId");
     let sql = field(def, "sql");
     let object = catalog.relations().by_id.get(owner)?;
-    match field(object, "kind") {
-        "view" | "matview" => {}
-        _ => return Some(()),
-    }
     let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
     let (tree, mut a) = Resolver::parse(catalog, &r, Mode::View, sql, p, changes, existing)?;
     let [stmt] = list(&tree["stmts"]) else {
@@ -973,7 +977,7 @@ fn analyze_view(
 
 #[test]
 fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
-    let capture = Capture {
+    let mut capture = Capture {
         version: 160000,
         metadata: Vec::new(),
         snapshot: json!({
@@ -997,6 +1001,9 @@ fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
             ],
         }),
     };
+    // Repeat the same owners across the split, including an odd last item.
+    let defs = capture.snapshot["definitions"].as_array_mut().unwrap();
+    *defs = defs.iter().cycle().take(65).cloned().collect();
     let mut changes = Changes {
         edges: vec![json!({"id":"selects|w1|c"})],
         ..Changes::default()
@@ -1010,7 +1017,8 @@ fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
             .collect::<Vec<_>>(),
         ["selects|w1|c", "selects|v|c"]
     );
-    assert_eq!(changes.proofs.len(), 3);
+    assert_eq!(changes.proofs.len(), 65);
+    assert_eq!(changes.proofs[64]["id"], "e64");
 }
 
 #[test]

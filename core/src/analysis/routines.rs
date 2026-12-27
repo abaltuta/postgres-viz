@@ -159,9 +159,22 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
         return Some(Changes::default());
     }
     routines.sort_by_key(|r| r["id"].as_str());
+    let mut changes = Changes::default();
+    super::batch(&routines, parser, &mut changes, |rows, p, out| {
+        analyze_routines(catalog, p, rows, out)
+    })?;
+    Some(changes)
+}
+
+fn analyze_routines(
+    catalog: &query::Catalog,
+    parser: &mut Parser,
+    routines: &[&Value],
+    changes: &mut Changes,
+) -> Option<()> {
     let inserts = std::cell::LazyCell::new(|| catalog.insert_columns());
     let mut standard_dependencies = HashSet::new();
-    let relationships = capture.snapshot["relationships"].as_array()?;
+    let relationships = catalog.capture.snapshot["relationships"].as_array()?;
     let mut seen = HashSet::with_capacity(relationships.len());
     for edge in relationships {
         if let Some(id) = edge["id"].as_str() {
@@ -174,26 +187,25 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
             standard_dependencies.insert(source);
         }
     }
-    let mut changes = Changes::default();
-    for r in routines {
+    for &r in routines {
         if r["hasSQLBody"] == true {
             if standard_dependencies.contains(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
-                query::standard(catalog, parser, r, &mut changes, &mut seen)?;
+                query::standard(catalog, parser, r, changes, &mut seen)?;
             }
-        } else if simple(r, || inserts.as_ref(), &mut changes, &mut seen).is_some() {
+        } else if simple(r, || inserts.as_ref(), changes, &mut seen).is_some() {
             continue;
         } else if r["language"] == "plpgsql" {
-            pl::analyze(catalog, parser, r, &mut changes, &mut seen)?;
-        } else if query::routine(catalog, parser, r, &mut changes, &mut seen).is_none() {
+            pl::analyze(catalog, parser, r, changes, &mut seen)?;
+        } else if query::routine(catalog, parser, r, changes, &mut seen).is_none() {
             if !parser.sql_rejected(r["body"].as_str()?)? {
                 return None;
             }
-            fallback::analyze(catalog, r, &mut changes, &mut seen)?;
+            fallback::analyze(catalog, r, changes, &mut seen)?;
         }
     }
-    Some(changes)
+    Some(())
 }
 
 fn simple<'a>(
@@ -331,6 +343,26 @@ mod tests {
                    "relationships":[],"evidence":[]}),
         }
     }
+    #[test]
+    fn parallel_routines_keep_proofs_in_catalog_order() {
+        let mut capture = fixture("sql", "SELECT actor FROM s.events");
+        let routine = capture.metadata.pop().unwrap();
+        for i in (0..64).rev() {
+            let mut row = routine.clone();
+            row.1["id"] = format!("f{i:02}").into();
+            capture.metadata.push(row);
+        }
+        let mut parser = Parser::new();
+        let changes = super::analyze(&query::Catalog::new(&capture), &mut parser).unwrap();
+        assert_eq!(parser.scans, 32);
+        assert_eq!(changes.proofs.len(), 64);
+        for (i, proof) in changes.proofs.iter().enumerate() {
+            assert_eq!(proof["id"], format!("e{i}"));
+            assert_eq!(proof["ownerId"], format!("f{i:02}"));
+            assert_eq!(proof["relationshipId"], changes.edges[i]["id"]);
+        }
+    }
+
     #[test]
     fn shadowed_declarations_preserve_lines_and_block_bindings() {
         let body = "DECLARE\n a bigint; b text;\nBEGIN\n DECLARE a text;\n BEGIN PERFORM actor FROM s.events; END;\n INSERT INTO s.events(actor) VALUES (a);\nEND";

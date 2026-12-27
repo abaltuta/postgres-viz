@@ -340,6 +340,9 @@ impl Parser {
             ..Self::default()
         }
     }
+    pub(super) fn fork(&self) -> Self {
+        Self::with_worker(self.version, &self.executable)
+    }
     fn request(&mut self, request: Request, sql: &str) -> Option<Response> {
         if self.worker.as_ref().is_none_or(|w| w.count >= 500) {
             self.worker = Worker::start(&self.executable);

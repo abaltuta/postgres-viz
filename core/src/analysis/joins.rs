@@ -1,6 +1,6 @@
 use super::{Range, Resolver, Rows, Scope, Slot, cardinality, field, merge, names, rename};
 use serde_json::{Value, json};
-use std::rc::Rc;
+use std::sync::Arc;
 
 fn visible_slots(ranges: &[Range]) -> Vec<&Slot> {
     ranges
@@ -99,7 +99,7 @@ impl Resolver<'_, '_> {
         rename(&mut slots, &n["alias"]["colnames"])?;
         let output = Range {
             name: field(&n["alias"], "aliasname").into(),
-            slots: Rc::new(slots),
+            slots: Arc::new(slots),
             unknown: ranges[start..].iter().any(|r| r.unknown),
             row_type: "2249".into(),
             cardinality,
@@ -116,7 +116,7 @@ impl Resolver<'_, '_> {
             if let Some(alias) = n["join_using_alias"]["aliasname"].as_str() {
                 ranges.push(Range {
                     name: alias.into(),
-                    slots: Rc::new(merged),
+                    slots: Arc::new(merged),
                     row_type: "2249".into(),
                     qualified_only: true,
                     ..Range::default()

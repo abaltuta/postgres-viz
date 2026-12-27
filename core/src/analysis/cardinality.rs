@@ -2,7 +2,7 @@ use super::select_expr::merge_dependencies;
 use super::{Mode, Range, Resolver, Scope, Slot, calls, field, list, merge, names};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Rows {
@@ -234,7 +234,7 @@ fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
 pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Option<Range> {
     let funcs = list(&n["functions"]);
     let mut range = Range::default();
-    let slots = Rc::make_mut(&mut range.slots);
+    let slots = Arc::make_mut(&mut range.slots);
     let mut unknown_width = false;
     for (i, function) in funcs.iter().enumerate() {
         let [expr, definitions] = list(&function["List"]["items"]) else {
@@ -353,7 +353,7 @@ pub(super) fn xml_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Ra
     }
     Some(Range {
         name: "xmltable".into(),
-        slots: Rc::new(slots),
+        slots: Arc::new(slots),
         cardinality: Rows {
             existence: ids.clone(),
             count: ids,
@@ -402,7 +402,7 @@ fn json_columns(
         let col = column.get("JsonTableColumn")?;
         let kind = field(col, "coltype");
         if kind == "JTC_FOR_ORDINALITY" {
-            Rc::make_mut(&mut out.slots).push(Slot {
+            Arc::make_mut(&mut out.slots).push(Slot {
                 name: field(col, "name").into(),
                 ids: Vec::new(),
                 ..Slot::default()
@@ -421,7 +421,7 @@ fn json_columns(
             json_columns(a, col, scope, passing, &ids, out)?;
             merge(&mut out.cardinality.count, path_ids);
         } else {
-            Rc::make_mut(&mut out.slots).push(Slot {
+            Arc::make_mut(&mut out.slots).push(Slot {
                 name: field(col, "name").into(),
                 ids,
                 ..Slot::default()
@@ -750,7 +750,7 @@ mod tests {
     fn optional_range_affects_count_and_filters_but_not_plain_existence() {
         let mut optional = Range {
             name: "optional".into(),
-            slots: Rc::new(vec![Slot {
+            slots: Arc::new(vec![Slot {
                 name: "constant_value".into(),
                 ids: Vec::new(),
                 ..Slot::default()
