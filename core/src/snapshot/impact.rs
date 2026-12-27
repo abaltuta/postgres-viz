@@ -4,7 +4,7 @@ use super::{
     rows,
 };
 use crate::wire::{json_string, value::JsonValue};
-use serde::Serializer;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::fmt::Write;
@@ -13,6 +13,22 @@ use std::fmt::Write;
 pub struct ImpactOptions<'a> {
     pub target: Option<(&'a str, bool)>,
     pub object_scope: bool,
+}
+
+#[derive(Serialize)]
+struct Endpoint<'a> {
+    id: &'a str,
+    kind: &'a str,
+    name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Expansion<'a> {
+    columns: Vec<Endpoint<'a>>,
+    distance: usize,
+    object_id: &'a str,
+    object_name: String,
 }
 
 pub(super) fn impact(
@@ -57,7 +73,11 @@ pub(super) fn impact(
     let columns = rows(snapshot, "columns");
     let column_lookup = columns.iter().map(|c| (field(c, "id"), c)).collect();
     let label = |id: &str| labels.endpoint(id, &column_lookup);
-    let named_endpoint = |id: &str| json!({"id": id, "name": label(id), "kind": labels.kind(id)});
+    let named_endpoint = |id| Endpoint {
+        id,
+        kind: labels.kind(id),
+        name: label(id),
+    };
     let subject = if column { "column" } else { "object" };
     let mut seeds = vec![id];
     if !column {
@@ -161,12 +181,12 @@ pub(super) fn impact(
                         }
                     }
                     if !included.is_empty() {
-                        scope_expansions.push(json!({
-                            "objectId": next,
-                            "objectName": label(next),
-                            "distance": distance,
-                            "columns": included,
-                        }));
+                        scope_expansions.push(Expansion {
+                            columns: included,
+                            distance,
+                            object_id: next,
+                            object_name: label(next),
+                        });
                     }
                 }
             }
@@ -181,15 +201,14 @@ pub(super) fn impact(
         "depth": depth,
         "truncated": truncated,
     });
-    report["scope"] = Value::Array(scope);
     report["diagnostics"] = diagnostics;
     if let Some(id) = destination {
-        report["destination"] = named_endpoint(id);
+        report["destination"] = json!(named_endpoint(id));
         report["found"] = json!(found);
     }
     if options.object_scope {
         report["objectScope"] = json!(true);
-        report["scopeExpansions"] = Value::Array(scope_expansions);
+        report["scopeExpansions"] = Value::Null;
     }
     let mut selected = selected.to_value();
     if column {
@@ -201,7 +220,13 @@ pub(super) fn impact(
     }
     report[subject] = selected;
     if !json_output {
-        return Ok(text_report(&report, &links, label));
+        return Ok(text_report(
+            &report,
+            &scope,
+            &scope_expansions,
+            &links,
+            label,
+        ));
     }
     let mut links = links.into_iter().map(|(edge, distance)| {
         let mut link = edge.to_value();
@@ -210,8 +235,9 @@ pub(super) fn impact(
         link["distance"] = json!(distance);
         link
     });
-    // Keep the report's key order without retaining every expanded link.
+    // Keep the report's key order without building JSON trees for large arrays.
     report["links"] = Value::Null;
+    report["scope"] = Value::Null;
     let mut out = vec![b'{'];
     for (i, (key, value)) in report.as_object().unwrap().iter().enumerate() {
         if i > 0 {
@@ -219,13 +245,13 @@ pub(super) fn impact(
         }
         serde_json::to_writer(&mut out, key).unwrap();
         out.push(b':');
-        if key == "links" {
-            serde_json::Serializer::new(&mut out)
-                .collect_seq(&mut links)
-                .unwrap();
-        } else {
-            serde_json::to_writer(&mut out, value).unwrap();
+        match key.as_str() {
+            "links" => serde_json::Serializer::new(&mut out).collect_seq(&mut links),
+            "scope" => serde_json::to_writer(&mut out, &scope),
+            "scopeExpansions" => serde_json::to_writer(&mut out, &scope_expansions),
+            _ => serde_json::to_writer(&mut out, value),
         }
+        .unwrap();
     }
     out.extend_from_slice(b"}\n");
     Ok(String::from_utf8(out).unwrap())
@@ -269,11 +295,12 @@ fn shortest_path<'a, 'data>(
 
 fn text_report(
     report: &Value,
+    scope: &[Endpoint<'_>],
+    expansions: &[Expansion<'_>],
     links: &[(&Node<'_>, usize)],
     label: impl Fn(&str) -> String,
 ) -> String {
     let direction = field(report, "direction");
-    let scope = rows(report, "scope");
     let diagnostics = &report["diagnostics"];
     let depth = report["depth"].as_u64().map_or_else(
         || "all reachable".to_owned(),
@@ -281,7 +308,7 @@ fn text_report(
     );
     let mut out = format!(
         "Impact for {} ({direction}, {depth})\n",
-        text(field(&scope[0], "name"))
+        text(&scope[0].name)
     );
     if report["column"].is_object() {
         writeln!(out, "Exact column of {}.", text(field(report, "ownerName"))).unwrap();
@@ -299,16 +326,17 @@ fn text_report(
             "Object scope broadens reached views and materialized views to their columns at the same depth."
         )
         .unwrap();
-        for expansion in rows(report, "scopeExpansions") {
-            let columns: Vec<_> = rows(expansion, "columns")
+        for expansion in expansions {
+            let columns: Vec<_> = expansion
+                .columns
                 .iter()
-                .map(|column| text(field(column, "name")))
+                .map(|column| text(&column.name))
                 .collect();
             writeln!(
                 out,
                 "  At depth {}, object scope widened {} to {}.",
-                expansion["distance"],
-                text(field(expansion, "objectName")),
+                expansion.distance,
+                text(&expansion.object_name),
                 columns.join(", ")
             )
             .unwrap();
