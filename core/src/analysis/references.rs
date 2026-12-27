@@ -1,4 +1,4 @@
-use super::{Mode, Range, Resolver, Scope, calls, field, list, merge, names};
+use super::{Mode, Range, Resolver, Scope, calls, field, list, merge, names, oid};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -238,8 +238,9 @@ impl<'a> Resolver<'a, '_> {
         if name == "*" {
             let slots = self.expand_star(n, s)?;
             let ranges = qualifier(s, qual);
-            let base_row =
-                ranges.len() == 1 && !ranges[0].row_type.is_empty() && ranges[0].row_type != "2249";
+            let base_row = ranges.len() == 1
+                && !ranges[0].row_type.is_empty()
+                && ranges[0].row_type != oid::RECORD;
             let mut ids = Vec::new();
             for slot in slots {
                 if self.mode == Mode::View {
@@ -293,7 +294,7 @@ impl<'a> Resolver<'a, '_> {
                 let ranges = qualifier(s, &[name]);
                 hits = ranges.len();
                 for r in ranges {
-                    whole = !r.row_type.is_empty() && r.row_type != "2249";
+                    whole = !r.row_type.is_empty() && r.row_type != oid::RECORD;
                     for c in r.slots.iter() {
                         merge(&mut ids, c.ids.clone());
                         merge(&mut whole_ids, c.whole.clone());

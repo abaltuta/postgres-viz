@@ -1,4 +1,4 @@
-use super::{Changes, evidence::EvidenceSource, field, list, parser::Parser};
+use super::{Changes, evidence::EvidenceSource, field, list, oid, parser::Parser};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -622,7 +622,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
                         name: name.into(),
                         slots,
                         cardinality,
-                        row_type: "2249".into(),
+                        row_type: oid::RECORD.into(),
                         ..Range::default()
                     }
                 } else {

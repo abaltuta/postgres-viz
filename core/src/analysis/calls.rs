@@ -1,4 +1,4 @@
-use super::{Mode, Resolver, Scope, field, list, names};
+use super::{Mode, Resolver, Scope, field, list, names, oid};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -352,15 +352,15 @@ fn raw<'a>(a: &Lookup<'a, '_>, arg: &Value) -> Option<&'a str> {
     }
     let literal = &arg["A_Const"];
     if literal.get("ival").is_some() {
-        Some("23")
+        Some(oid::INT4)
     } else if literal.get("boolval").is_some() {
-        Some("16")
+        Some(oid::BOOL)
     } else {
         literal["fval"]["fval"].as_str().map(|n| {
             if n.parse::<i64>().is_ok() {
-                "20"
+                oid::INT8
             } else {
-                "1700"
+                oid::NUMERIC
             }
         })
     }
@@ -484,7 +484,7 @@ fn type_or_exact<'a>(
         None if !string_type(source) && !string_type(base) => return None,
         _ => (),
     }
-    let composite = oid == "2249"
+    let composite = oid == oid::RECORD
         || a.calls
             .shapes
             .get(source)
@@ -513,8 +513,16 @@ fn composite<'a>(a: &Lookup<'a, '_>, parts: &[&str], oid: &str) -> Vec<&'a Routi
             let shape = a.calls.shapes.get(a.calls.base(typ));
             typ == oid
                 || typ == base
-                || matches!(typ, "2249" | "2276" | "2283" | "2776" | "5077" | "5079")
-                || (oid == "2249"
+                || matches!(
+                    typ,
+                    oid::RECORD
+                        | oid::ANY
+                        | oid::ANYELEMENT
+                        | oid::ANYNONARRAY
+                        | oid::ANYCOMPATIBLE
+                        | oid::ANYCOMPATIBLENONARRAY
+                )
+                || (oid == oid::RECORD
                     && shape.is_some_and(|s| {
                         s["composite"] == true
                             || s["relation"].as_str().is_some_and(|r| !r.is_empty())
@@ -581,7 +589,7 @@ fn typed_candidates<'a>(
             return rows;
         }
         if let Some(oid) = oid.filter(|t| {
-            *t == "2249"
+            *t == oid::RECORD
                 || a.calls
                     .shapes
                     .get(a.calls.base(t))
@@ -713,7 +721,7 @@ pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Optio
             return None;
         }
         let result = field(r.row, "returnType");
-        if result == "2283" {
+        if result == oid::ANYELEMENT {
             let formals: Vec<_> = r.row["inputTypes"].as_str()?.split_whitespace().collect();
             let args = list(&f["args"]);
             if formals.len() != args.len() || expanded(r) {
@@ -723,18 +731,24 @@ pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Optio
             let mut element = None;
             for (arg, slot) in args.iter().zip(slots) {
                 match *formals.get(slot)? {
-                    "2283" => {
+                    oid::ANYELEMENT => {
                         let oid = expression_type(
                             a,
                             arg.pointer("/NamedArgExpr/arg").unwrap_or(arg),
                             scope,
                         )?;
-                        if oid == "2283" || element.as_ref().is_some_and(|prev| prev != &oid) {
+                        if oid == oid::ANYELEMENT
+                            || element.as_ref().is_some_and(|prev| prev != &oid)
+                        {
                             return None;
                         }
                         element = Some(oid);
                     }
-                    "2277" | "2776" | "3500" | "3831" | "4537" => return None,
+                    oid::ANYARRAY
+                    | oid::ANYNONARRAY
+                    | oid::ANYENUM
+                    | oid::ANYRANGE
+                    | oid::ANYMULTIRANGE => return None,
                     _ => (),
                 }
             }
@@ -743,7 +757,7 @@ pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Optio
         return (!result.is_empty()).then(|| result.to_owned());
     }
     if arg.get("RowExpr").is_some() {
-        return Some("2249".into());
+        return Some(oid::RECORD.into());
     }
     if let Some(collate) = arg.get("CollateClause") {
         return expression_type(a, &collate["arg"], scope);
@@ -853,9 +867,9 @@ pub(super) fn method_shape(a: &Resolver, name: &str, oid: &str) -> Option<(Strin
     let result = match rows.as_slice() {
         [r] if !r.hidden => {
             let declared = field(r.row, "returnType");
-            if declared == "2283" && input(r) == Some("2283") && !expanded(r) {
+            if declared == oid::ANYELEMENT && input(r) == Some(oid::ANYELEMENT) && !expanded(r) {
                 oid
-            } else if declared == "2283" {
+            } else if declared == oid::ANYELEMENT {
                 ""
             } else {
                 declared
@@ -907,7 +921,7 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
         let eligible = whole.is_some()
             || parameter
             || shape.fields.is_some()
-            || shape.oid == "2249"
+            || shape.oid == oid::RECORD
             || catalog_shape.is_some_and(|c| c["composite"] == true || !c["relation"].is_null());
         let methods = if eligible {
             composite(&lookup, &parts, &shape.oid)

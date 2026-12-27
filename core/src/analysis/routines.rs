@@ -1,4 +1,4 @@
-use super::{Changes, evidence::EvidenceSource, parser::Parser, query};
+use super::{Changes, evidence::EvidenceSource, oid, parser::Parser, query};
 use crate::catalog::Capture;
 use query::InsertColumns;
 use regex::{Match, Regex};
@@ -66,18 +66,19 @@ fn scalar_type(oid: &Value) -> bool {
     matches!(
         oid.as_str(),
         Some(
-            "16" | "20"
-                | "21"
-                | "23"
-                | "25"
-                | "700"
-                | "701"
-                | "1043"
-                | "1082"
-                | "1114"
-                | "1184"
-                | "1700"
-                | "2278"
+            oid::BOOL
+                | oid::INT8
+                | oid::INT2
+                | oid::INT4
+                | oid::TEXT
+                | oid::FLOAT4
+                | oid::FLOAT8
+                | oid::VARCHAR
+                | oid::DATE
+                | oid::TIMESTAMP
+                | oid::TIMESTAMPTZ
+                | oid::NUMERIC
+                | oid::VOID
         )
     )
 }
@@ -240,7 +241,7 @@ fn simple<'a>(
         && keyword(op, if pl { "return" } else { "select" })
         && scalar(value, slots)
     {
-        if pl && (r["kind"] != "f" || r["returnType"] == "2278") {
+        if pl && (r["kind"] != "f" || r["returnType"] == oid::VOID) {
             return None;
         }
         return Some(());

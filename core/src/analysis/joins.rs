@@ -1,4 +1,4 @@
-use super::{Range, Resolver, Rows, Scope, Slot, cardinality, field, merge, names, rename};
+use super::{Range, Resolver, Rows, Scope, Slot, cardinality, field, merge, names, oid, rename};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -101,7 +101,7 @@ impl Resolver<'_, '_> {
             name: field(&n["alias"], "aliasname").into(),
             slots: Arc::new(slots),
             unknown: ranges[start..].iter().any(|r| r.unknown),
-            row_type: "2249".into(),
+            row_type: oid::RECORD.into(),
             cardinality,
             ..Range::default()
         };
@@ -117,7 +117,7 @@ impl Resolver<'_, '_> {
                 ranges.push(Range {
                     name: alias.into(),
                     slots: Arc::new(merged),
-                    row_type: "2249".into(),
+                    row_type: oid::RECORD.into(),
                     qualified_only: true,
                     ..Range::default()
                 });

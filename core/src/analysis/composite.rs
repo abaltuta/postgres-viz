@@ -165,7 +165,7 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
             })
             .collect();
         return Shape {
-            oid: "2249".into(),
+            oid: oid::RECORD.into(),
             fields: Some(fields),
         };
     }
@@ -180,7 +180,7 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
             fields: None,
         };
         if a.mode == Mode::View
-            && previous.oid == "2249"
+            && previous.oid == oid::RECORD
             && let Some(fields) = previous.fields
             && let Some(declared) = declared_fields(a, oid)
             && fields.len() == declared.len()
@@ -210,7 +210,7 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
     if let Some(range) = calls::whole_range(v, scope) {
         return Shape {
             oid: if range.row_type.is_empty() {
-                "2249".into()
+                oid::RECORD.into()
             } else {
                 range.row_type.clone()
             },

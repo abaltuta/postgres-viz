@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 mod evidence;
+mod oid;
 pub(crate) mod parser;
 mod query;
 mod routines;

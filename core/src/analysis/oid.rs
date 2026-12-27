@@ -1,0 +1,24 @@
+// Built-in PostgreSQL type OIDs from src/include/catalog/pg_type.dat.
+pub(super) const BOOL: &str = "16";
+pub(super) const INT8: &str = "20";
+pub(super) const INT2: &str = "21";
+pub(super) const INT4: &str = "23";
+pub(super) const TEXT: &str = "25";
+pub(super) const FLOAT4: &str = "700";
+pub(super) const FLOAT8: &str = "701";
+pub(super) const VARCHAR: &str = "1043";
+pub(super) const DATE: &str = "1082";
+pub(super) const TIMESTAMP: &str = "1114";
+pub(super) const TIMESTAMPTZ: &str = "1184";
+pub(super) const NUMERIC: &str = "1700";
+pub(super) const RECORD: &str = "2249";
+pub(super) const ANY: &str = "2276";
+pub(super) const ANYARRAY: &str = "2277";
+pub(super) const VOID: &str = "2278";
+pub(super) const ANYELEMENT: &str = "2283";
+pub(super) const ANYNONARRAY: &str = "2776";
+pub(super) const ANYENUM: &str = "3500";
+pub(super) const ANYRANGE: &str = "3831";
+pub(super) const ANYMULTIRANGE: &str = "4537";
+pub(super) const ANYCOMPATIBLE: &str = "5077";
+pub(super) const ANYCOMPATIBLENONARRAY: &str = "5079";
