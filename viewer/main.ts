@@ -674,18 +674,14 @@ function draw(preservePane = false) {
       openEndpoint(id, tabs[7]);
     });
   } else if (tab === tabs[7] || tab === tabs[8]) {
-    traceView(
-      workspace,
-      data,
-      index,
-      columnId || objectId,
-      tab === tabs[8],
-      traceSettings,
+    traceView(workspace, data, index, columnId || objectId, tab === tabs[8], traceSettings, {
       label,
-      (id) => openEndpoint(id, tab),
-      openPalette,
-      inspectRelationships,
-    );
+      go: (id) => openEndpoint(id, tab),
+      search: openPalette,
+      inspect: inspectRelationships,
+      clearInspection,
+      redraw: draw,
+    });
   } else if (pane === ".catalog") {
     if (explorerView) {
       explorerView.update();
@@ -1173,8 +1169,7 @@ function maps() {
 
     highlight();
     aside.replaceChildren();
-    disclosures.clear();
-    evidenceHighlights?.delete(evidenceHighlightName);
+    clearInspection();
     mapDetails(aside, inspectPair);
   }
 
@@ -1599,6 +1594,11 @@ function objectDetail(parent: Element) {
   }
 }
 
+function clearInspection() {
+  evidenceHighlights?.delete(evidenceHighlightName);
+  disclosures.clear();
+}
+
 function inspectRelationships(parent: HTMLElement, edges: Relationship[]) {
   const groups = new Map<string, Relationship[]>();
   for (const edge of edges) {
@@ -1617,8 +1617,7 @@ function inspectRelationships(parent: HTMLElement, edges: Relationship[]) {
   }
   const body = el(parent, "div");
   function show(rows: Relationship[]) {
-    evidenceHighlights?.delete(evidenceHighlightName);
-    disclosures.clear();
+    clearInspection();
     body.replaceChildren();
     const first = rows[0]!;
     if (first.kind === "fk") {

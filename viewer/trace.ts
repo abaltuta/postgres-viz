@@ -69,17 +69,22 @@ export function traceView(
   root: string,
   routes: boolean,
   settings: Settings,
-  label: (id: string) => string,
-  go: (id: string) => void,
-  search: () => void,
-  inspect: (host: HTMLElement, edges: Relationship[]) => void,
+  actions: {
+    label: (id: string) => string;
+    go: (id: string) => void;
+    search: () => void;
+    inspect: (host: HTMLElement, edges: Relationship[]) => void;
+    clearInspection: () => void;
+    redraw: () => void;
+  },
 ) {
+  const { label, go, search, inspect, clearInspection, redraw } = actions;
   const { layers, parents } = graph(data, index, root, settings);
   const panel = el(host, "section", undefined, "trace-panel");
-  const redraw = () => {
+  const reverse = () => {
+    settings.incoming = !settings.incoming;
     settings.pin = undefined;
-    panel.remove();
-    traceView(host, data, index, root, routes, settings, label, go, search, inspect);
+    redraw();
   };
   const heading = el(panel, "div", undefined, "tools");
   el(heading, "h2", label(root), "mono");
@@ -90,8 +95,9 @@ export function traceView(
       tools,
       incoming ? "Who uses this?" : "What does it need?",
       () => {
-        settings.incoming = incoming;
-        redraw();
+        if (settings.incoming !== incoming) {
+          reverse();
+        }
       },
       undefined,
       settings.incoming === incoming,
@@ -119,7 +125,7 @@ export function traceView(
   const intro = settings.exact
     ? "Columns stay separate."
     : index.columns.has(root)
-      ? "First hop matches this column. Later hops group columns by object."
+      ? "Start from this column only. Group reached columns by object."
       : "Columns are grouped by object.";
   el(
     panel,
@@ -137,12 +143,25 @@ export function traceView(
   const detail = el(panel, "section", undefined, "trace-detail");
   const buttons = new Map<string, HTMLButtonElement>();
   const lines: [SVGPathElement, string, string][] = [];
-  function pick(id: string, tail: string[] = []) {
-    const path = [id, ...tail];
+  function pick(id: string) {
+    const path = [id];
     while (path[0] !== root) {
       path.unshift(parents.get(path[0]!)!.keys().next().value!);
     }
     pin(path, path.length - 1);
+  }
+
+  // For each ancestor, remember one shortest step toward the destination.
+  function stepsTo(id: string) {
+    const next = new Map([[id, id]]);
+    for (const node of next.keys()) {
+      for (const parent of parents.get(node)!.keys()) {
+        if (!next.has(parent)) {
+          next.set(parent, node);
+        }
+      }
+    }
+    return next;
   }
 
   function pin(path: string[], step: number) {
@@ -157,6 +176,7 @@ export function traceView(
     detail.replaceChildren();
     const header = el(detail, "div", undefined, "tools");
     if (path.length === 1) {
+      clearInspection();
       settings.pin = { path, step };
       const sql = index.definition(index.columns.get(root)?.objectId ?? root)?.sql;
       if (sql) {
@@ -170,10 +190,7 @@ export function traceView(
     el(
       header,
       "h2",
-      "Pinned route · " +
-        hops.length +
-        (hops.length === 1 ? " hop to " : " hops to ") +
-        label(selected),
+      hops.length + (hops.length === 1 ? " hop to " : " hops to ") + label(selected),
     );
     button(header, "View trace JSON", () => {
       const endpoint = (id: string) => ({
@@ -238,7 +255,17 @@ export function traceView(
         for (const a of via.keys()) {
           s.add(new Option("via " + label(a), a, false, a === path[i - 1]));
         }
-        s.onchange = () => pick(s.value, path.slice(i));
+        s.onchange = () => {
+          const next = stepsTo(s.value);
+          const prefix = path.slice(0, i);
+          while (!next.has(prefix.at(-1)!)) {
+            prefix.pop();
+          }
+          while (prefix.at(-1) !== s.value) {
+            prefix.push(next.get(prefix.at(-1)!)!);
+          }
+          pin(prefix.concat(path.slice(i)), i);
+        };
       }
       button(tools, "Start from " + label(key), () => go(key));
       inspect(proof, hops[i - 1]!);
@@ -277,10 +304,7 @@ export function traceView(
   }
   if (layers.length === 1) {
     el(board, "p", "No recorded paths in this direction.");
-    button(board, "Reverse direction", () => {
-      settings.incoming = !settings.incoming;
-      redraw();
-    });
+    button(board, "Reverse direction", reverse);
   } else if (routes) {
     for (const [i, ids] of layers.entries()) {
       if (!i) {
@@ -302,12 +326,7 @@ export function traceView(
     canvas.append(svg);
     const positions = new Map<string, [number, number]>();
     function highlight(id: string) {
-      const seen = new Set([id]);
-      for (const key of seen) {
-        for (const a of parents.get(key)!.keys()) {
-          seen.add(a);
-        }
-      }
+      const seen = stepsTo(id);
       for (const [k, b] of buttons) {
         b.classList.toggle("dim", id !== root && !seen.has(k));
       }
@@ -349,6 +368,8 @@ export function traceView(
     pin(saved.path, saved.step);
   } else {
     pick(layers.at(-1)![0]!);
+    // Let the preview follow the hop limit until the user picks a node or hop.
+    settings.pin = undefined;
   }
 }
 

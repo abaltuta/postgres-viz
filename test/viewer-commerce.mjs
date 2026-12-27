@@ -113,6 +113,16 @@ export default async function commerce({ frame, doc, assert, pick }) {
     return json;
   };
   const pinned = trace();
+  const changeTrace = (name, value) => {
+    const select = one(`.trace-panel select[aria-label="${name}"]`);
+    select.value = value;
+    select.dispatchEvent(new Event("change"));
+  };
+  find(".trace-panel button", "Who uses this?").click();
+  assert(hops()[0].ariaPressed === "true", "The active direction reset the inspected hop");
+  changeTrace("Hop depth", "4");
+  assert(hops()[0].ariaPressed === "true" && trace().route.at(-1).name === "reporting.receivables",
+    "Increasing depth should preserve the pinned destination and inspected hop");
   const call = pinned.hops[0].relationships[0];
   assert(pinned.hops.length === 3 && pinned.direction === "incoming" &&
     call.sourceName === "billing.invoice_total(bigint, bigint)" && call.targetName === other &&
@@ -203,4 +213,24 @@ export default async function commerce({ frame, doc, assert, pick }) {
   find("nav button", "Migration review").click();
   assert(!one("textarea") && one("#workspace").textContent.includes("postgres-viz open"),
     "A local file must not send SQL to the previous snapshot's reviewer");
+
+  // Both branches reach f. Changing d to e can keep b by going through y.
+  await pick({
+    ...local, columns: [], definitions: [], evidence: [], diagnostics: { warnings: [], unresolved: [] },
+    objects: Array.from("rabcdefgxy", id => ({ id, name: id, schema: "s", kind: "view" })),
+    relationships: ["ra","rb","ac","bc","ax","by","cd","xe","ye","df","ef","fg"].map(id => ({
+      id, source: id[1], target: id[0], kind: "reads", provenance: "catalog",
+    })),
+  });
+  nav("Map");
+  changeTrace("Hop depth", "5");
+  assert(hops().length === 5, "An automatic route should follow the new hop depth");
+  hops()[1].click();
+  changeTrace("Route via", "b");
+  hops()[3].click();
+  changeTrace("Route via", "e");
+  nav("Routes");
+  assert(trace().route.map(node => node.id).join("") === "rbyefg",
+    "A later branch choice changed the earlier branch in the exported route");
+  assert(hops()[3].ariaPressed === "true", "Changing Route via should keep the same hop open");
 }

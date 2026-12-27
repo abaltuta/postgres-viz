@@ -122,6 +122,11 @@ export default async function highlights({ frame, doc, assert, pick, hostedViewe
     selection.removeAllRanges();
     return pre;
   }
+  tab("Map");
+  assert(!native || registry.has(name), "Missing initial trace highlight");
+  [...doc.querySelectorAll(".trace-detail button")].find(b => b.textContent === "Clear route").click();
+  assert(!registry?.has(name) && !doc.querySelector(".trace-detail mark"),
+    "Clearing a route should release the inspected hop's SQL highlight");
   chooseColumn();
   const first = checkDefinition();
   choosePath();
