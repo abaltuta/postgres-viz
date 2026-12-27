@@ -21,6 +21,7 @@ try {
   const help = run("--help");
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /postgres-viz scan/);
+  assert.match(help.stdout, /postgres-viz redact FILE --out FILE/);
   assert.match(help.stdout, /postgres-viz demo/);
   const commandHelp = run("refs", "--depth", "1", "-h");
   assert.equal(commandHelp.status, 0, commandHelp.stderr);
@@ -333,14 +334,15 @@ try {
   ];
   const original = JSON.stringify(marked);
   const privateFile = join(cwd, "private.pgviz.json");
-  const sharedFile = join(cwd, "structure.pgviz.json");
+  const sharedFile = join(cwd, "redacted.pgviz.json");
   await writeFile(privateFile, original);
   const privateImpact = impact(privateFile, "--object", "ledger.invoices");
   assert.equal(privateImpact.diagnostics.warningCount, 1);
   assert(!("detail" in privateImpact.object));
   assert.deepEqual(privateImpact.links, table.links);
-  const structure = run("export-structure", privateFile, "--out", sharedFile);
-  assert.equal(structure.status, 0, structure.stderr);
+  assert.match(run("redact", privateFile).stderr, /redact requires --out FILE/);
+  const redaction = run("redact", privateFile, "--out", sharedFile);
+  assert.equal(redaction.status, 0, redaction.stderr);
   const shared = await readFile(sharedFile, "utf8");
   const sharedImpact = impact(sharedFile, "--object", "ledger.invoices");
   assert.deepEqual(sharedImpact.links, table.links);
@@ -451,8 +453,8 @@ try {
   procedure.kind = "function";
   await writeFile(after, JSON.stringify(legacy));
   assert.equal(compare(routines, "--check").status, 2);
-  const stripped = join(cwd, "legacy-structure.pgviz.json");
-  assert.equal(run("export-structure", after, "--out", stripped).status, 0);
+  const stripped = join(cwd, "legacy-redacted.pgviz.json");
+  assert.equal(run("redact", after, "--out", stripped).status, 0);
   const legacyDiff = compare(stripped, "--check", "--json");
   assert.equal(legacyDiff.status, 0, legacyDiff.stderr);
   assert.deepEqual(JSON.parse(legacyDiff.stdout).changes, []);
@@ -478,13 +480,13 @@ try {
   const sameSource = join(cwd, "alias.pgviz.json");
   await link(privateFile, sameSource);
   for (const out of [privateFile, sameSource]) {
-    const same = run("export-structure", privateFile, "--out", out);
+    const same = run("redact", privateFile, "--out", out);
     assert.equal(same.status, 1);
     assert.match(same.stderr, /different/);
     assert.equal(await readFile(out, "utf8"), original);
   }
   await writeFile(sameSource, "invalid snapshot");
-  assert.equal(run("export-structure", privateFile, "--out", sharedFile).status, 1);
+  assert.equal(run("redact", privateFile, "--out", sharedFile).status, 1);
   assert.equal(await readFile(sharedFile, "utf8"), shared);
   for (const depth of [undefined, "1", "2"]) {
     const result = run(...refArgs, ...(depth ? ["--depth", depth] : []));

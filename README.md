@@ -77,7 +77,15 @@ Foreign keys appear only when both tables are in scope. Use `--no-fks` to omit b
 
 Pass the second field of a `find` result unchanged to `refs` or `impact`. Use `--column` for column results and `--object` for all other kinds. For names containing control characters such as tabs or line breaks, `find` prefixes a JSON string with `@`. If multiple objects or multiple columns share a label, `find` returns their snapshot IDs prefixed with `@id:`. In a shell, preserve the double quotes with single quotes, as in `--object '@id:"f123"'` or `--column '@id:"c42"'`. Escaped selectors use JSON syntax. Regenerate selectors that used Go-specific escapes with `find`.
 
-Use `postgres-viz export-structure database.pgviz.json --out shared.pgviz.json` to share the graph without SQL, evidence or diagnostics. Database, schema and object names remain visible. Version 1 snapshots have no export marker. When a full capture is indistinguishable from an export, `diff` reports unknown diagnostic counts, `impact` adds a notice and migration review sets `partial` to true.
+To share the graph, write a redacted copy of the snapshot.
+
+```bash
+postgres-viz redact database.pgviz.json --out shared.pgviz.json
+```
+
+`redact` removes SQL definitions, object details, evidence, diagnostics and the database identity. Database, schema, object and column names remain visible.
+
+Version 1 snapshots have no redaction marker. When a full capture is indistinguishable from a redacted snapshot, `diff` reports unknown diagnostic counts, `impact` adds a notice and migration review sets `partial` to true.
 
 Try a saved snapshot from [Commerce](examples/commerce/commerce.pgviz.json), [Simple ledger](examples/simple/simple.pgviz.json), or [Ledger routines](examples/routines/routines.pgviz.json). Editor setup is available for [VS Code](editors/vscode), [Zed](editors/zed/README.md), and [Vim](editors/vim/README.md).
 
@@ -105,7 +113,7 @@ For example, the primary key points to the `tenant_id` column. Use `refs --colum
 
 For scripts, `--json` returns the starting endpoints in `scope`, the recorded relationships in `links`, and a `truncated` flag indicating whether the depth limit left links unexplored. The report omits SQL definitions and snippets but includes schema names and unresolved identifiers.
 
-An empty result means no recorded links in that direction. For a computed view column, inspect its owning view separately for calls that the analyzer could only establish at view level. Diagnostics cover the entire snapshot. If an unresolved reference has possible targets, the report lists them separately and marks candidates in the starting set with `[in scope]` (`inScope` in JSON). Traversal follows confirmed links only. Structure exports omit diagnostics, so empty counts in a shared file cannot establish complete analysis.
+An empty result means no recorded links in that direction. For a computed view column, inspect its owning view separately for calls that the analyzer could only establish at view level. Diagnostics cover the entire snapshot. If an unresolved reference has possible targets, the report lists them separately and marks candidates in the starting set with `[in scope]` (`inScope` in JSON). Traversal follows confirmed links only. Redacted snapshots omit diagnostics, so empty counts in a shared file cannot establish complete analysis.
 
 In VS Code, select a qualified column name and run **postgres-viz: Check Column Impact**. Confirm the name and choose a local snapshot to open the incoming report.
 
@@ -186,7 +194,7 @@ By default the comparison covers structure. Add `--definitions` to check capture
 
 JSON output separates `changes` from `coverage`. A column type or position change appears as a removal and an addition. A `null` warning or unresolved count means the file lacks enough information to tell whether diagnostics were stripped.
 
-With `--definitions`, check coverage even when there are no changes. For objects shared by both snapshots, `comparedDefinitions` counts SQL pairs, `unavailableDefinitions` counts owners with SQL on only one side, and `missingDefinitions` counts views, materialized views, routines, indexes and policies with SQL absent from both sides. All three counts are `null` for a structure-only comparison.
+With `--definitions`, check coverage even when there are no changes. For objects shared by both snapshots, `comparedDefinitions` counts SQL pairs, `unavailableDefinitions` counts owners with SQL on only one side, and `missingDefinitions` counts views, materialized views, routines, indexes and policies with SQL absent from both sides. All three counts are `null` when definition comparison is disabled.
 
 For CI, `--check` exits with status 2 when the comparison finds changes, 0 when it finds none, and 1 on error. Without `--check`, a successful comparison exits with status 0 either way. Coverage differences alone do not trigger status 2.
 

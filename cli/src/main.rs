@@ -142,7 +142,7 @@ fn run() -> Result<ExitCode, String> {
             )?;
             present_snapshot(&snapshot, output, args.enabled("no-browser"))
         }
-        command @ ("open" | "export-structure") => {
+        command @ ("open" | "redact") => {
             let file = match pos {
                 [file] if !file.is_empty() => file,
                 _ => return Err(format!("{command} expects one snapshot file")),
@@ -151,9 +151,9 @@ fn run() -> Result<ExitCode, String> {
                 let bytes = read(file)?;
                 web::serve(bytes, !args.enabled("no-browser"))
             } else {
-                let dest = output.ok_or("export-structure requires --out FILE")?;
+                let dest = output.ok_or("redact requires --out FILE")?;
                 let bytes = read(file)?;
-                let data = snapshot::read_structure(&bytes)?;
+                let data = snapshot::redact(&bytes)?;
                 match same_file::is_same_file(file, dest) {
                     Ok(true) => {
                         return Err(

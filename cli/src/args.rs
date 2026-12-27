@@ -4,7 +4,7 @@ pub const USAGE: &str = "Usage:
   postgres-viz [POSTGRESQL_URI] [--no-browser]
   postgres-viz scan [POSTGRESQL_URI] --out FILE [--schema NAME ...] [--exclude-schema NAME ...] [--no-fks]
   postgres-viz open FILE [--no-browser]
-  postgres-viz export-structure FILE --out FILE
+  postgres-viz redact FILE --out FILE
   postgres-viz diff BEFORE AFTER [--definitions] [--require-definitions] [--json] [--check]
   postgres-viz find --file FILE TERM
   postgres-viz review --file FILE MIGRATION.sql|- [--json]
@@ -22,6 +22,8 @@ other schemas. Use --exclude-schema NAME to skip them.
 --schema takes precedence over --exclude-schema for the same name.
 Foreign keys require both tables in scope.
 --no-fks omits foreign key constraints and their relationships.
+redact removes SQL definitions, object details, evidence, diagnostics and the database
+identity. Database, schema, object and column names remain visible.
 refs starts at the selected endpoint and shows paths up to two hops away.
 impact --object also starts at its columns and direct child objects.
 impact --to-column or --to-object returns one shortest recorded path.
@@ -47,7 +49,7 @@ impl Args {
                 });
             }
             Some(
-                "scan" | "open" | "export-structure" | "find" | "refs" | "impact" | "diff" | "demo"
+                "scan" | "open" | "redact" | "find" | "refs" | "impact" | "diff" | "demo"
                 | "review" | "mcp",
             ) => args.next().unwrap(),
             _ => "view".into(),
@@ -80,7 +82,7 @@ impl Args {
                 | ("object-scope", "impact")
                 | ("json", "refs" | "impact" | "diff" | "review") => true,
                 ("schema" | "exclude-schema", "scan" | "view")
-                | ("out", "scan" | "export-structure")
+                | ("out", "scan" | "redact")
                 | ("file", "refs" | "impact" | "find" | "mcp" | "review")
                 | ("to-column" | "to-object", "impact")
                 | ("column" | "object" | "depth" | "direction", "refs" | "impact") => false,

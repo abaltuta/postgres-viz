@@ -87,10 +87,11 @@ def main():
             if v == "before":
                 source.write_bytes(paths[v].read_bytes())
         operations = {"scan": scan}
-        operations["export"] = {
-            v: ["export-structure", source, "--out", scratch / "structure.json"]
-            for v in binaries
-        }
+        operations["redact"] = {}
+        for v in binaries:
+            help_text = invoke(v, ["--help"])[0].stdout
+            command = "redact" if b"postgres-viz redact " in help_text else "export-structure"
+            operations["redact"][v] = [command, source, "--out", scratch / "redacted.json"]
         if args.find:
             operations["find"] = {v: ["find", "--file", source, args.find] for v in binaries}
         if args.column:
@@ -110,7 +111,7 @@ def main():
                         if result.returncode:
                             parser.exit(1, f"{v} {name} failed: {result.stderr.decode(errors='replace')}\n")
                         wire = None
-                        if name in ("scan", "export"):
+                        if name in ("scan", "redact"):
                             data = Path(commands[v][commands[v].index("--out") + 1]).read_bytes()
                             value = canonical(data)
                             wire = wire_snapshot(data) if name == "scan" else data

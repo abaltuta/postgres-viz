@@ -352,13 +352,12 @@ fn fixture(name: &str, explicit_not_null: &[(&str, &str, &str)]) {
     }
     assert_eq!(want.len(), got.len(), "snapshot row count");
 
-    let export = temp.path().join("structure only.pgviz.json");
+    let redacted_file = temp.path().join("redacted snapshot.pgviz.json");
     run(cli()
-        .arg("export-structure")
+        .arg("redact")
         .arg(&capture)
         .arg("--out")
-        .arg(&export));
-    let structure = read(&export);
+        .arg(&redacted_file));
     let mut redacted = actual.clone();
     redacted.as_object_mut().unwrap().remove("databaseIdentity");
     for object in redacted["objects"].as_array_mut().unwrap() {
@@ -367,7 +366,7 @@ fn fixture(name: &str, explicit_not_null: &[(&str, &str, &str)]) {
     redacted["definitions"] = json!([]);
     redacted["evidence"] = json!([]);
     redacted["diagnostics"] = json!({"warnings": [], "unresolved": []});
-    assert_eq!(structure, redacted);
+    assert_eq!(read(&redacted_file), redacted);
 
     let subset = temp.path().join("subset.pgviz.json");
     match name {

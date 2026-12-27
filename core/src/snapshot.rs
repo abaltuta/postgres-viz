@@ -57,9 +57,9 @@ fn rows<'a, V: JsonValue>(s: &'a V, collection: &str) -> &'a [V] {
 }
 
 const UNKNOWN_DIAGNOSTICS: &str =
-    "Diagnostic coverage is unknown. Structure exports omit warnings and unresolved references.";
+    "Diagnostic coverage is unknown. Redacted snapshots omit warnings and unresolved references.";
 
-// Version 1 has no export flag. Look for data that export-structure removes.
+// Version 1 has no redaction flag. Look for data that redaction removes.
 fn diagnostics_known(s: &Node<'_>) -> bool {
     s.get("databaseIdentity").is_some()
         || !rows(s, "definitions").is_empty()
@@ -497,16 +497,16 @@ pub fn read_query<'a>(
     })
 }
 
-pub struct Structure<'a>(Node<'a>);
+pub struct RedactedSnapshot<'a>(Node<'a>);
 
-impl Structure<'_> {
+impl RedactedSnapshot<'_> {
     pub fn write(&self, writer: impl Write) -> io::Result<()> {
         wire::write_snapshot(writer, &self.0)
     }
 }
 
-pub fn read_structure(bytes: &[u8]) -> Result<Structure<'_>, String> {
+pub fn redact(bytes: &[u8]) -> Result<RedactedSnapshot<'_>, String> {
     let mut snapshot = read_validated(bytes)?;
     snapshot.redact();
-    Ok(Structure(snapshot))
+    Ok(RedactedSnapshot(snapshot))
 }

@@ -242,7 +242,7 @@ fn all_readers_reject_invalid_json_extensions() {
         let error = read(bytes).unwrap_err();
         assert!(error.starts_with("invalid snapshot JSON:"));
         assert_eq!(read_query(bytes).err().unwrap(), error);
-        assert_eq!(read_structure(bytes).err().unwrap(), error);
+        assert_eq!(redact(bytes).err().unwrap(), error);
         assert_eq!(
             diff(QUOTED_INVOICES, bytes, false, false, false).unwrap_err(),
             "invalid after snapshot"
@@ -882,7 +882,7 @@ fn impact_object_scope_expands_reached_views_at_their_recorded_depth() {
 }
 
 #[test]
-fn structure_export_marks_diagnostics_unknown_in_impact_and_review() {
+fn redaction_marks_diagnostics_unknown_in_impact_and_review() {
     let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["diagnostics"] = json!({
         "warnings": ["private warning"],
@@ -920,10 +920,7 @@ fn structure_export_marks_diagnostics_unknown_in_impact_and_review() {
     }
 
     let mut redacted = Vec::new();
-    read_structure(&bytes)
-        .unwrap()
-        .write(&mut redacted)
-        .unwrap();
+    redact(&bytes).unwrap().write(&mut redacted).unwrap();
     let query = read_query(&redacted).unwrap();
     let report: Value = serde_json::from_str(&impact(&query, true)).unwrap();
     assert_eq!(report["diagnostics"]["unresolvedCount"], 0);
@@ -1031,7 +1028,7 @@ fn redact_and_validate_graph() {
     s["objects"][1]["kind"] = json!("procedure");
     let input = serde_json::to_vec(&s).unwrap();
     let mut out = Vec::new();
-    read_structure(&input).unwrap().write(&mut out).unwrap();
+    redact(&input).unwrap().write(&mut out).unwrap();
     let redacted = read(&out).unwrap();
     assert!(redacted.get("databaseIdentity").is_none());
     assert!(redacted["objects"][0].get("detail").is_none());
@@ -1068,14 +1065,14 @@ fn validation_distinguishes_id_kinds_and_duplicate_ids() {
 }
 
 #[test]
-fn structure_reader_discards_redacted_strings_after_checking_them() {
+fn redaction_validates_strings_before_discarding_them() {
     let base = std::str::from_utf8(QUOTED_INVOICES).unwrap();
     let original = r#""snippet": "sum(amount)""#;
     let input = base
         .replace(r#""id": "t""#, r#""detail":"a\n\u00e9","id":"t""#)
         .replace(original, r#""snippet":"a\"b\n\ud83d\udca1""#);
     let mut exported = Vec::new();
-    read_structure(input.as_bytes())
+    redact(input.as_bytes())
         .unwrap()
         .write(&mut exported)
         .unwrap();
@@ -1085,15 +1082,15 @@ fn structure_reader_discards_redacted_strings_after_checking_them() {
 
     let input = base.replace(original, r#""snippet":42,"snippet":"valid""#);
     assert!(read(input.as_bytes()).is_err());
-    assert!(read_structure(input.as_bytes()).is_err());
+    assert!(redact(input.as_bytes()).is_err());
 }
 
 #[test]
-fn structure_export_checks_discarded_fields_and_extensions() {
+fn redaction_checks_discarded_fields_and_extensions() {
     let base = std::str::from_utf8(QUOTED_INVOICES).unwrap();
     let mut invalid_utf8 = base.as_bytes().to_vec();
     invalid_utf8.splice(1..1, b"\"ignored\":\"\xff\",".iter().copied());
-    assert!(read_structure(&invalid_utf8).is_err());
+    assert!(redact(&invalid_utf8).is_err());
     for input in [
         base.replace(r#""columns": ["#, r#""columns": [null,"#),
         base.replace(r#""id": "t""#, r#""detail":"old","id":"t","detail":42"#),
@@ -1104,13 +1101,13 @@ fn structure_export_checks_discarded_fields_and_extensions() {
             r#""snippet":"old","snippet":[]"#,
         ),
     ] {
-        assert!(read_structure(input.as_bytes()).is_err());
+        assert!(redact(input.as_bytes()).is_err());
         assert!(read(input.as_bytes()).is_err());
     }
 }
 
 #[test]
-fn structure_export_preserves_large_collections() {
+fn redaction_preserves_large_collections() {
     let mut snapshot = read(QUOTED_INVOICES).unwrap();
     for i in 0..2500 {
         let column = format!("column{i}");
@@ -1129,7 +1126,7 @@ fn structure_export_preserves_large_collections() {
         r#""name":"column2230""#,
         r#""name":"overwritten","ignored":{"extension":true},"name":"column2230""#,
     );
-    let exported = read_structure(input.as_bytes()).unwrap();
+    let exported = redact(input.as_bytes()).unwrap();
     let mut actual = Vec::new();
     exported.write(&mut actual).unwrap();
     let mut expected = Vec::new();
