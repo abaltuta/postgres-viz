@@ -24,7 +24,7 @@ Runtime-built SQL, ambiguous calls, and caller-dependent search paths can leave 
 ### mise
 
 ```sh
-mise use -g github:abaltuta/postgres-viz@0.24.2
+mise use -g github:abaltuta/postgres-viz@0.25.0
 ```
 
 ### Homebrew
