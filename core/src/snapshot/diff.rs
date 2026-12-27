@@ -324,8 +324,9 @@ pub fn diff(
     json_output: bool,
 ) -> Result<(String, bool), String> {
     let definitions = definitions || require_definitions;
-    let before = read_validated(before).map_err(|_| "invalid before snapshot")?;
-    let after = read_validated(after).map_err(|_| "invalid after snapshot")?;
+    let (before, after) = crate::join(|| read_validated(before), || read_validated(after));
+    let before = before.map_err(|_| "invalid before snapshot")?;
+    let after = after.map_err(|_| "invalid after snapshot")?;
     if ["include", "exclude"]
         .iter()
         .any(|key| schema_filter(&before, key) != schema_filter(&after, key))
@@ -333,10 +334,16 @@ pub fn diff(
         return Err("snapshots use different schema filters".into());
     }
 
-    let before_objects = Graph::index_objects(&before);
-    let before_graph = Graph::new(&before, &before_objects, "before")?;
-    let after_objects = Graph::index_objects(&after);
-    let after_graph = Graph::new(&after, &after_objects, "after")?;
+    let (before_objects, after_objects) = crate::join(
+        || Graph::index_objects(&before),
+        || Graph::index_objects(&after),
+    );
+    let (before_graph, after_graph) = crate::join(
+        || Graph::new(&before, &before_objects, "before"),
+        || Graph::new(&after, &after_objects, "after"),
+    );
+    let before_graph = before_graph?;
+    let after_graph = after_graph?;
     let before_coverage = Coverage::new(&before, before_graph.definitions.len());
     let after_coverage = Coverage::new(&after, after_graph.definitions.len());
     let (before, after) = (before_graph, after_graph);
@@ -654,5 +661,9 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("before"));
         assert!(!error.contains("invalid-private"));
+        assert_eq!(
+            diff(b"{", b"{", false, false, false).unwrap_err(),
+            "invalid before snapshot"
+        );
     }
 }
