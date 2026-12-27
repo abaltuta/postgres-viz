@@ -56,17 +56,17 @@ fn merge(out: &mut Vec<String>, ids: Vec<String>) {
 }
 
 #[derive(Clone, Default)]
-struct Slot {
+struct ResolvedColumn {
     name: String,
-    ids: Vec<String>,
+    source_ids: Vec<String>,
     shape: composite::Shape,
     whole: Vec<String>,
 }
 #[derive(Clone, Default)]
-struct Range {
+struct RowSource {
     schema: String,
     name: String,
-    slots: Arc<Vec<Slot>>,
+    columns: Arc<Vec<ResolvedColumn>>,
     cardinality: Rows,
     unknown: bool,
     system: bool,
@@ -76,8 +76,8 @@ struct Range {
 }
 #[derive(Clone, Default)]
 struct Scope {
-    levels: Vec<Vec<Range>>,
-    ctes: HashMap<String, (Arc<Vec<Slot>>, Rows)>,
+    levels: Vec<Vec<RowSource>>,
+    ctes: HashMap<String, (Arc<Vec<ResolvedColumn>>, Rows)>,
     windows: HashMap<String, Vec<String>>,
     lazy: HashMap<String, cte::Entry>,
 }
@@ -90,25 +90,25 @@ impl Scope {
     }
     fn lookup(&self, parts: &[&str]) -> Option<Vec<String>> {
         let (&name, qualifier) = parts.split_last()?;
-        for ranges in self.levels.iter().rev() {
-            let mut matching = ranges.iter().filter(|r| match qualifier {
+        for row_sources in self.levels.iter().rev() {
+            let mut matching = row_sources.iter().filter(|r| match qualifier {
                 [] => !r.qualified_only,
                 [table] => r.name == *table,
                 [schema, table] => r.schema == *schema && r.name == *table,
                 _ => false,
             });
-            let mut slots = matching
+            let mut columns = matching
                 .by_ref()
-                .flat_map(|r| r.slots.iter())
+                .flat_map(|r| r.columns.iter())
                 .filter(|s| s.name == name);
-            if let Some(first) = slots.next() {
-                return slots.next().is_none().then(|| first.ids.clone());
+            if let Some(first) = columns.next() {
+                return columns.next().is_none().then(|| first.source_ids.clone());
             }
-            if qualifier.is_empty() && ranges.iter().any(|r| r.unknown) {
+            if qualifier.is_empty() && row_sources.iter().any(|r| r.unknown) {
                 return Some(Vec::new());
             }
             if !qualifier.is_empty()
-                && ranges
+                && row_sources
                     .iter()
                     .any(|r| qualifier.last() == Some(&r.name.as_str()))
             {
@@ -138,7 +138,7 @@ pub(super) struct Catalog<'c> {
 }
 
 struct Indexes<'c> {
-    base: HashMap<&'c str, Arc<Vec<Slot>>>,
+    base: HashMap<&'c str, Arc<Vec<ResolvedColumn>>>,
     columns_by_id: HashMap<&'c str, &'c Value>,
     unordered: HashSet<&'c str>,
     existing: HashSet<&'c str>,
@@ -223,7 +223,7 @@ impl<'c> Catalog<'c> {
                 continue;
             }
             if let Some(columns) = indexes.base.get(field(object, "parentId")) {
-                for target in columns.iter().flat_map(|column| &column.ids) {
+                for target in columns.iter().flat_map(|column| &column.source_ids) {
                     let id = format!("reads|{source}|{target}");
                     if !indexes.existing.contains(id.as_str()) {
                         edges.push(json!({"id":id,"kind":"reads","source":source,"target":target,"provenance":"parsed"}));
@@ -265,7 +265,7 @@ impl<'c> Catalog<'c> {
 
     fn indexes(&self) -> &Indexes<'c> {
         self.indexes.get_or_init(|| {
-            let mut base: HashMap<_, Arc<Vec<Slot>>> = HashMap::new();
+            let mut base: HashMap<_, Arc<Vec<ResolvedColumn>>> = HashMap::new();
             let columns = list(&self.capture.snapshot["columns"]);
             let mut columns_by_id = HashMap::with_capacity(columns.len());
             let mut unordered = HashSet::new();
@@ -273,18 +273,18 @@ impl<'c> Catalog<'c> {
                 let id = field(col, "id");
                 let parent = field(col, "objectId");
                 columns_by_id.insert(id, col);
-                let slots = Arc::make_mut(base.entry(parent).or_default());
-                if col["position"].as_u64() != Some((slots.len() + 1) as u64) {
+                let columns = Arc::make_mut(base.entry(parent).or_default());
+                if col["position"].as_u64() != Some((columns.len() + 1) as u64) {
                     unordered.insert(parent);
                 }
-                slots.push(Slot {
+                columns.push(ResolvedColumn {
                     name: field(col, "name").into(),
-                    ids: vec![id.into()],
+                    source_ids: vec![id.into()],
                     shape: composite::Shape {
                         oid: field(col, "typeOID").into(),
                         fields: None,
                     },
-                    ..Slot::default()
+                    ..ResolvedColumn::default()
                 });
             }
             let relationships = list(&self.capture.snapshot["relationships"]);
@@ -479,9 +479,12 @@ impl<'a, 'c> Resolver<'a, 'c> {
         }
         let cols = self.indexes.base.get(rel)?;
         if let Some(col) = field_name {
-            return cols.iter().find(|c| c.name == col).map(|c| c.ids.clone());
+            return cols
+                .iter()
+                .find(|c| c.name == col)
+                .map(|c| c.source_ids.clone());
         }
-        Some(cols.iter().flat_map(|c| c.ids.clone()).collect())
+        Some(cols.iter().flat_map(|c| c.source_ids.clone()).collect())
     }
     fn call_walk(&mut self, v: &Value) -> Option<()> {
         if v["MultiAssignRef"]["colno"].as_i64().unwrap_or(0) > 1 {
@@ -575,7 +578,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             "SelectStmt" => Some(
                 self.select(n, s)?
                     .into_iter()
-                    .flat_map(|slot| slot.ids)
+                    .flat_map(|column| column.source_ids)
                     .collect(),
             ),
             "A_Indirection" => self.indirection(n, s),
@@ -604,7 +607,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
         }
         Some(ids)
     }
-    fn range(&mut self, item: &Value, s: &mut Scope) -> Option<()> {
+    fn row_source(&mut self, item: &Value, s: &mut Scope) -> Option<()> {
         let (tag, n) = item.as_object()?.iter().next()?;
         let mut binding = match tag.as_str() {
             "RangeVar" => {
@@ -617,13 +620,13 @@ impl<'a, 'c> Resolver<'a, 'c> {
                 } else {
                     s.ctes.get(name).cloned()
                 };
-                if let Some((slots, cardinality)) = cte {
-                    Range {
+                if let Some((columns, cardinality)) = cte {
+                    RowSource {
                         name: name.into(),
-                        slots,
+                        columns,
                         cardinality,
                         row_type: oid::RECORD.into(),
-                        ..Range::default()
+                        ..RowSource::default()
                     }
                 } else {
                     let obj = self.relation(name, schema).filter(|o| {
@@ -634,10 +637,10 @@ impl<'a, 'c> Resolver<'a, 'c> {
                     if self.mode != Mode::View && !id.is_empty() {
                         self.tables.insert(("reads".into(), id.into()));
                     }
-                    Range {
+                    RowSource {
                         schema: obj.map_or("", |o| field(o, "schema")).into(),
                         name: name.into(),
-                        slots: self.indexes.base.get(id).cloned().unwrap_or_default(),
+                        columns: self.indexes.base.get(id).cloned().unwrap_or_default(),
                         unknown: obj.is_none(),
                         row_type: self
                             .calls
@@ -649,7 +652,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
                         system: obj.is_some_and(|o| {
                             matches!(field(o, "kind"), "table" | "foreign" | "matview")
                         }),
-                        ..Range::default()
+                        ..RowSource::default()
                     }
                 }
             }
@@ -658,12 +661,12 @@ impl<'a, 'c> Resolver<'a, 'c> {
                 if n["lateral"] != true {
                     visible.levels.last_mut()?.clear();
                 }
-                let (slots, cardinality) =
+                let (columns, cardinality) =
                     self.select_with_rows(&n["subquery"]["SelectStmt"], &visible)?;
-                Range {
-                    slots: Arc::new(slots),
+                RowSource {
+                    columns: Arc::new(columns),
                     cardinality,
-                    ..Range::default()
+                    ..RowSource::default()
                 }
             }
             "RangeFunction" => cardinality::range_function(self, n, s)?,
@@ -672,7 +675,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             "RangeTableSample" => {
                 let mut ids = self.expr(&n["args"], s)?;
                 merge(&mut ids, self.expr(&n["repeatable"], s)?);
-                self.range(&n["relation"], s)?;
+                self.row_source(&n["relation"], s)?;
                 let rows = &mut s.levels.last_mut()?.last_mut()?.cardinality;
                 merge(&mut rows.existence, ids.clone());
                 merge(&mut rows.count, ids);
@@ -685,20 +688,24 @@ impl<'a, 'c> Resolver<'a, 'c> {
             binding.name = field(alias, "aliasname").into();
             binding.schema.clear();
             let aliases = names(&alias["colnames"]);
-            if aliases.len() > binding.slots.len() {
+            if aliases.len() > binding.columns.len() {
                 return None;
             }
             if !aliases.is_empty() {
-                apply_aliases(Arc::make_mut(&mut binding.slots).as_mut_slice(), aliases);
+                apply_aliases(Arc::make_mut(&mut binding.columns).as_mut_slice(), aliases);
             }
         }
         s.levels.last_mut()?.push(binding);
         Some(())
     }
-    fn select(&mut self, n: &Value, parent: &Scope) -> Option<Vec<Slot>> {
-        self.select_with_rows(n, parent).map(|(slots, _)| slots)
+    fn select(&mut self, n: &Value, parent: &Scope) -> Option<Vec<ResolvedColumn>> {
+        self.select_with_rows(n, parent).map(|(columns, _)| columns)
     }
-    fn select_with_rows(&mut self, n: &Value, parent: &Scope) -> Option<(Vec<Slot>, Rows)> {
+    fn select_with_rows(
+        &mut self,
+        n: &Value,
+        parent: &Scope,
+    ) -> Option<(Vec<ResolvedColumn>, Rows)> {
         if !n.is_object() {
             return None;
         }
@@ -708,7 +715,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             return self.set_operation(n, &s);
         }
         if let Some(values) = n.get("valuesLists") {
-            let mut out: Vec<Slot> = Vec::new();
+            let mut out: Vec<ResolvedColumn> = Vec::new();
             for (i, row) in list(values).iter().enumerate() {
                 for (j, v) in list(&row["List"]["items"]).iter().enumerate() {
                     let before = self.whole_events.len();
@@ -720,24 +727,24 @@ impl<'a, 'c> Resolver<'a, 'c> {
                         .collect();
                     let shape = composite::shape(self, v, &s);
                     if i == 0 {
-                        out.push(Slot {
+                        out.push(ResolvedColumn {
                             name: format!("column{}", j + 1),
-                            ids,
+                            source_ids: ids,
                             shape,
                             whole,
                         });
                     } else {
-                        let slot = out.get_mut(j)?;
-                        merge(&mut slot.ids, ids);
-                        merge(&mut slot.whole, whole);
-                        slot.shape = composite::merge_types(self, &slot.shape, &shape);
+                        let column = out.get_mut(j)?;
+                        merge(&mut column.source_ids, ids);
+                        merge(&mut column.whole, whole);
+                        column.shape = composite::merge_types(self, &column.shape, &shape);
                     }
                 }
             }
             return Some((out, Rows::default()));
         }
         for item in list(&n["fromClause"]) {
-            self.range(item, &mut s)?;
+            self.row_source(item, &mut s)?;
         }
         for item in list(&n["windowClause"]) {
             let w = &item["WindowDef"];
@@ -749,17 +756,17 @@ impl<'a, 'c> Resolver<'a, 'c> {
             merge(&mut ids, self.children(w, &s)?);
             s.windows.insert(field(w, "name").into(), ids);
         }
-        let slots = self.outputs(&n["targetList"], &s)?;
+        let columns = self.outputs(&n["targetList"], &s)?;
         self.expr(&n["whereClause"], &s)?;
         let having = self.expr(&n["havingClause"], &s)?;
         let mut group_ids = Vec::new();
         for item in list(&n["groupClause"]) {
-            merge(&mut group_ids, self.clause(item, &s, &slots, true)?);
+            merge(&mut group_ids, self.clause(item, &s, &columns, true)?);
         }
-        let (limit, sort_ids) = self.tail(n, &s, &slots)?;
+        let (limit, sort_ids) = self.tail(n, &s, &columns)?;
         let mut distinct = Vec::new();
         for item in list(&n["distinctClause"]) {
-            merge(&mut distinct, self.clause(item, &s, &slots, false)?);
+            merge(&mut distinct, self.clause(item, &s, &columns, false)?);
         }
         let clauses = cardinality::Clauses {
             having,
@@ -768,17 +775,17 @@ impl<'a, 'c> Resolver<'a, 'c> {
             sort: sort_ids,
             distinct,
         };
-        let rows = cardinality::finalize(self, n, &s, &slots, clauses)?;
-        Some((slots, rows))
+        let rows = cardinality::finalize(self, n, &s, &columns, clauses)?;
+        Some((columns, rows))
     }
-    fn outputs(&mut self, v: &Value, s: &Scope) -> Option<Vec<Slot>> {
-        let mut slots = Vec::new();
+    fn outputs(&mut self, v: &Value, s: &Scope) -> Option<Vec<ResolvedColumn>> {
+        let mut columns = Vec::new();
         for t in list(v) {
             let r = &t["ResTarget"];
             let v = &r["val"];
             let parts = names(&v["ColumnRef"]["fields"]);
             if parts.last() == Some(&"*") {
-                slots.extend(self.expand_star(&v["ColumnRef"], s)?);
+                columns.extend(self.expand_star(&v["ColumnRef"], s)?);
                 continue;
             }
             let mut operand = v;
@@ -787,12 +794,12 @@ impl<'a, 'c> Resolver<'a, 'c> {
             }
             if operand["SubLink"]["subLinkType"] == "EXPR_SUBLINK" {
                 let projected = self.select(&operand["SubLink"]["subselect"]["SelectStmt"], s)?;
-                let [slot] = projected.as_slice() else {
+                let [column] = projected.as_slice() else {
                     return None;
                 };
-                slots.push(Slot {
-                    name: r["name"].as_str().unwrap_or(&slot.name).into(),
-                    ..slot.clone()
+                columns.push(ResolvedColumn {
+                    name: r["name"].as_str().unwrap_or(&column.name).into(),
+                    ..column.clone()
                 });
                 continue;
             }
@@ -803,17 +810,17 @@ impl<'a, 'c> Resolver<'a, 'c> {
                 .filter(|id| self.whole_events[before..].contains(id))
                 .cloned()
                 .collect();
-            slots.push(Slot {
+            columns.push(ResolvedColumn {
                 name: r["name"]
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| select_expr::label(v)),
-                ids,
+                source_ids: ids,
                 whole,
                 shape: composite::shape(self, v, s),
             });
         }
-        Some(slots)
+        Some(columns)
     }
     fn finish(&mut self) {
         for (kind, table) in std::mem::take(&mut self.tables) {
@@ -830,17 +837,17 @@ impl<'a, 'c> Resolver<'a, 'c> {
         }
     }
 }
-fn rename(slots: &mut [Slot], v: &Value) -> Option<()> {
+fn rename(columns: &mut [ResolvedColumn], v: &Value) -> Option<()> {
     let aliases = names(v);
-    if aliases.len() > slots.len() {
+    if aliases.len() > columns.len() {
         return None;
     }
-    apply_aliases(slots, aliases);
+    apply_aliases(columns, aliases);
     Some(())
 }
-fn apply_aliases(slots: &mut [Slot], aliases: Vec<&str>) {
-    for (slot, name) in slots.iter_mut().zip(aliases) {
-        slot.name = name.into();
+fn apply_aliases(columns: &mut [ResolvedColumn], aliases: Vec<&str>) {
+    for (column, name) in columns.iter_mut().zip(aliases) {
+        column.name = name.into();
     }
 }
 pub(super) fn standard(
@@ -944,35 +951,39 @@ fn analyze_view(
     let sql = field(def, "sql");
     let object = catalog.relations().by_id.get(owner)?;
     let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
-    let (tree, mut a) = Resolver::parse(catalog, &r, Mode::View, sql, p, changes, existing)?;
+    let (tree, mut resolver) = Resolver::parse(catalog, &r, Mode::View, sql, p, changes, existing)?;
     let [stmt] = list(&tree["stmts"]) else {
         return None;
     };
-    let slots = a.select(&stmt["stmt"]["SelectStmt"], &Scope::default())?;
-    let outputs = a
-        .indexes
-        .base
-        .get(owner)
-        .map(|slots| slots.as_slice())
-        .unwrap_or_default();
-    if slots.len() != outputs.len() || catalog.indexes().unordered.contains(owner) {
-        return Some(());
-    }
-    for (col, slot) in outputs.iter().zip(slots) {
-        let source = &col.ids[0];
-        for target in slot.ids {
-            let corroborated = a.catalog_deps.contains_key(target.as_str())
-                || slot.whole.contains(&target)
-                    && a.catalog
-                        .column_parent(&target)
-                        .is_some_and(|parent| a.catalog_relations.contains(parent));
-            if source == &target || !corroborated {
-                continue;
+    let columns = resolver.select(&stmt["stmt"]["SelectStmt"], &Scope::default())?;
+    resolver.record_view_lineage(columns);
+    Some(())
+}
+
+impl Resolver<'_, '_> {
+    fn record_view_lineage(&mut self, columns: Vec<ResolvedColumn>) {
+        // select() already recorded view dependencies. Only pair columns with reliable positions.
+        let Some(outputs) = self.indexes.base.get(self.id()) else {
+            return;
+        };
+        if columns.len() != outputs.len() || self.indexes.unordered.contains(self.id()) {
+            return;
+        }
+        for (output, column) in outputs.iter().zip(columns) {
+            let source = &output.source_ids[0];
+            for target in column.source_ids {
+                let corroborated = self.catalog_deps.contains_key(target.as_str())
+                    || column.whole.contains(&target)
+                        && self
+                            .catalog
+                            .column_parent(&target)
+                            .is_some_and(|parent| self.catalog_relations.contains(parent));
+                if source != &target && corroborated {
+                    self.edge_from(source, "selects", &target, "parsed");
+                }
             }
-            a.edge_from(source, "selects", &target, "parsed");
         }
     }
-    Some(())
 }
 
 #[test]
@@ -1057,15 +1068,15 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
             &mut existing,
         )
         .unwrap();
-        let (slots, rows) = resolver
+        let (columns, rows) = resolver
             .select_with_rows(&tree["stmts"][0]["stmt"]["SelectStmt"], &Scope::default())
             .unwrap();
         if op == "EXCEPT ALL" {
-            assert_eq!(slots[0].ids, ["a"]);
-            assert_eq!(slots[1].ids, ["b"]);
+            assert_eq!(columns[0].source_ids, ["a"]);
+            assert_eq!(columns[1].source_ids, ["b"]);
         } else {
-            assert_eq!(slots[0].ids, ["a", "b"], "{op}");
-            assert_eq!(slots[1].ids, ["b", "a"], "{op}");
+            assert_eq!(columns[0].source_ids, ["a", "b"], "{op}");
+            assert_eq!(columns[1].source_ids, ["b", "a"], "{op}");
         }
         assert_eq!(rows.existence, existence, "{op}");
         assert_eq!(rows.count, count, "{op}");
@@ -1109,7 +1120,7 @@ fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
         &mut existing,
     )
     .unwrap();
-    let (slots, rows) = resolver
+    let (columns, rows) = resolver
         .select_with_rows(&tree["stmts"][0]["stmt"]["SelectStmt"], &Scope::default())
         .unwrap();
     let expected: Vec<_> = [7, 42]
@@ -1117,7 +1128,7 @@ fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
         .chain((1..=48).filter(|i| ![7, 42].contains(i)))
         .map(|i| format!("c{i}"))
         .collect();
-    assert_eq!(slots.len(), 1);
+    assert_eq!(columns.len(), 1);
     assert_eq!(rows.count, expected);
     assert_eq!(rows.existence, expected);
 }

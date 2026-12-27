@@ -67,9 +67,11 @@ postgres-viz open database.pgviz.json
 postgres-viz refs --file database.pgviz.json --column billing.invoices.total --depth 2
 ```
 
-Use `find --file FILE TERM` to look up selectors for `refs --column` or `refs --object`. References are incoming by default. Use `--direction outgoing` to follow dependencies or `--json` for scripts. Limit a scan with `--schema` or `--exclude-schema`.
+Use `find --file FILE TERM` to look up selectors for `refs --column` or `refs --object`. References are incoming by default. Use `--direction outgoing` to follow dependencies or `--json` for scripts.
 
-Pass the second field of a `find` result unchanged to `refs` or `impact`. For names containing tabs or line breaks, `find` prefixes a JSON string with `@`. For ambiguous object labels, it prefixes a JSON string with `@id:`. In a shell, preserve the double quotes with single quotes, as in `--object '@id:"f123"'`. Escaped selectors now use JSON syntax. Regenerate selectors that used Go-specific escapes with `find`.
+`--schema` selects where a scan starts. In Commerce, `--schema reporting` also captures the `billing.invoice_total` routine used by a reporting view. Add `--exclude-schema billing` to skip those routines. If you include and exclude the same schema, inclusion wins.
+
+Pass the second field of a `find` result unchanged to `refs` or `impact`. Use `--column` for column results and `--object` for all other kinds. For names containing control characters such as tabs or line breaks, `find` prefixes a JSON string with `@`. If multiple objects or multiple columns share a label, `find` returns their snapshot IDs prefixed with `@id:`. In a shell, preserve the double quotes with single quotes, as in `--object '@id:"f123"'` or `--column '@id:"c42"'`. Escaped selectors use JSON syntax. Regenerate selectors that used Go-specific escapes with `find`.
 
 Snapshots contain schema names and captured SQL. Use `postgres-viz export-structure database.pgviz.json --out shared.pgviz.json` to share the graph without SQL or evidence.
 
@@ -87,6 +89,15 @@ postgres-viz impact --file examples/commerce/commerce.pgviz.json --column sales.
 The table check starts from the object, its columns and its direct child objects, including indexes and constraints. The column check starts from that column alone. In Commerce, the third hop from `sales.orders.tenant_id` reaches `reporting.receivables.tenant_id` through the invoices table and the open-invoices view.
 
 Incoming links show what depends on the selection. Use `--direction outgoing` to follow dependencies upstream. Each recorded link appears once, with its distance from the starting set. Use `--depth N` to limit the traversal to a positive number of hops. Use `refs` for one- or two-hop paths with SQL evidence.
+
+Why can a table have zero references and still have dependents? In the [Commerce example](examples/commerce/commerce.pgviz.json), try `--object billing.invoices --depth 1` with both commands.
+
+| Command | Where the search starts | Result |
+|---|---|---|
+| `refs` | Just the table ID | 0 paths |
+| `impact` | The table, its columns and direct child objects | 22 links from 11 starting points |
+
+For example, the primary key points to the `tenant_id` column. Use `refs --column billing.invoices.tenant_id` to see paths to that column. The viewer's **Group by object** mode groups columns under their owners. Choose **Exact endpoints** to follow individual IDs.
 
 For scripts, `--json` returns the starting endpoints in `scope`, the recorded relationships in `links`, and a `truncated` flag indicating whether the depth limit left links unexplored. The report omits SQL definitions and snippets but includes schema names and unresolved identifiers.
 
@@ -163,7 +174,9 @@ Use the same schema filters for both captures. The comparison matches objects by
 
 By default the comparison covers structure. Add `--definitions` to check captured SQL text for changes, including formatting and constraint definitions such as composite primary key order. The generic `FOREIGN KEY` label doesn't count as a definition. Reports name the affected owners and omit SQL bodies, snippets and diagnostic text. Names and types are still visible. A snapshot can only show what was captured. For example, an expression change that preserves the same dependencies is invisible if the expression was never saved.
 
-JSON output separates `changes` from `coverage`. A column type or position change appears as a removal and an addition. A `null` warning or unresolved count means the file lacks enough information to tell whether diagnostics were stripped. With `--definitions`, `unavailableDefinitions` counts owners present on both sides whose SQL is available on only one side.
+JSON output separates `changes` from `coverage`. A column type or position change appears as a removal and an addition. A `null` warning or unresolved count means the file lacks enough information to tell whether diagnostics were stripped.
+
+With `--definitions`, check coverage even when there are no changes. For objects shared by both snapshots, `comparedDefinitions` counts SQL pairs, `unavailableDefinitions` counts owners with SQL on only one side, and `missingDefinitions` counts views, materialized views, routines, indexes and policies with SQL absent from both sides. All three counts are `null` for a structure-only comparison.
 
 For CI, `--check` exits with status 2 when the comparison finds changes, 0 when it finds none, and 1 on error. Without `--check`, a successful comparison exits with status 0 either way. Coverage differences alone do not trigger status 2.
 

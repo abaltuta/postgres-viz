@@ -345,6 +345,15 @@ await test("Open SQL ignores stale clicks and pending navigation after refresh o
   }
 });
 
+const readFileBytes = vscode.workspace.fs.readFile;
+const corrupt = Buffer.from(JSON.stringify(snapshot));
+corrupt[corrupt.indexOf('"old"') + 1] = 0xff;
+for (const bytes of [corrupt, new TextEncoder().encode("\uFEFF" + JSON.stringify(snapshot))]) {
+  vscode.workspace.fs.readFile = async () => bytes;
+  await listeners.get("message")({ type: "ready" });
+  assert.equal(sent.at(-1).type, "error", "Reject malformed UTF-8 and BOM-prefixed snapshots");
+}
+vscode.workspace.fs.readFile = readFileBytes;
 const beforeInvalidSnapshot = sent.length;
 files.set(file.path, JSON.stringify({ ...snapshot, version: 2 }));
 listeners.get("change")(file);
@@ -1564,6 +1573,16 @@ const openEvidence = (capture, id) =>
 const query = "SELECT\n  id\nFROM item;";
 vscode.workspace.getConfiguration = () => ({ get: () => [] });
 vscode.workspace.fs.readFile = async (target) => Buffer.from(files.get(target.path));
+
+await test("A normalized snippet without a span must not select a matching SQL comment", async () => {
+  const snippet = "SELECT id FROM item;";
+  const definition = "CREATE VIEW inventory AS\n-- SELECT id FROM item;\nSELECT  id FROM item;";
+  await openEvidence({
+    definitions: [{ ownerId: "inventory", sql: definition }],
+    evidence: [{ ...definitionEvidence, snippet }],
+  }, definitionEvidence.id);
+  assert.deepEqual(shown.at(-1).options.selection, new vscode.Range(0, definition.length));
+});
 
 const other = uri("/space folder/migrations/002/up.sql");
 const archivedFile = uri("/space folder/archived/up.sql");

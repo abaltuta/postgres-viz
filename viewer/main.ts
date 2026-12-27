@@ -1,5 +1,6 @@
 import {
   readSnapshot,
+  readSnapshotBytes,
   type Evidence,
   type Relationship,
   type Snapshot,
@@ -253,8 +254,12 @@ function error(message: string) {
   node.hidden = !message;
 }
 
-function load(value: unknown, preserve: boolean, nextHostedRevision?: number, fromServer = false) {
-  const next = readSnapshot(value);
+function load(
+  next: Snapshot,
+  source: "file" | "editor" | "server",
+  preserve = false,
+  nextHostedRevision?: number,
+) {
   const nextIndex = new SnapshotIndex(next);
   preserve = preserve && data.database === next.database;
 
@@ -284,7 +289,8 @@ function load(value: unknown, preserve: boolean, nextHostedRevision?: number, fr
   const previousColumns = columns;
 
   data = next;
-  reviewState = { sql: "", available: fromServer };
+  // POST /review sends only SQL, so the displayed snapshot must be the server's.
+  reviewState = { sql: "", available: source === "server" };
   palette.close();
   index = nextIndex;
   hostedRevision = nextHostedRevision;
@@ -476,9 +482,9 @@ picker.onchange = async () => {
   }
   const ticket = ++revision;
   try {
-    const text = await file.text();
+    const bytes = await file.arrayBuffer();
     if (ticket === revision) {
-      load(JSON.parse(text), false);
+      load(readSnapshotBytes(bytes), "file");
     }
   } catch (err) {
     if (ticket === revision) {
@@ -528,7 +534,7 @@ function showResults() {
   if (term) {
     const matches = searchCatalog(term, 80 - results.childElementCount);
     for (const o of matches.visible) {
-      if (foldCase(label(o.id)).includes(term)) {
+      if (matchesObject(o, term)) {
         add(label(o.id), () => openEndpoint(o.id, tabs[7]));
       }
       for (const c of matches.matches.get(o.id) ?? []) {
@@ -582,7 +588,7 @@ if (host) {
       ++revision;
       try {
         const preserve = hostedRevision !== undefined && msg.preserveSelection !== false;
-        load(msg.snapshot, preserve, msg.revision);
+        load(readSnapshot(msg.snapshot), "editor", preserve, msg.revision);
       } catch (err) {
         fail(err);
       }
@@ -598,9 +604,9 @@ if (host) {
       if (!response.ok) {
         throw Error("Snapshot request failed (" + response.status + ")");
       }
-      const text = await response.text();
+      const bytes = await response.arrayBuffer();
       if (ticket === revision) {
-        load(JSON.parse(text), false, undefined, true);
+        load(readSnapshotBytes(bytes), "server");
       }
     })
     .catch((err) => {
@@ -1753,6 +1759,11 @@ function evidence(
   }
 }
 
+function matchesObject(object: SnapshotObject, term: string, owner = foldCase(label(object.id))) {
+  // SQL labels double embedded quotes. Also accept the name as stored in PostgreSQL.
+  return owner.includes(term) || (term.includes('"') && foldCase(object.name).includes(term));
+}
+
 function searchCatalog(term: string, remaining = Infinity) {
   const visible: SnapshotObject[] = [];
   const matches = new Map<string, Snapshot["columns"]>();
@@ -1777,7 +1788,7 @@ function searchCatalog(term: string, remaining = Infinity) {
     const columns = index.columnsByObject.get(object.id) ?? [];
     // A match spanning the separator must start in the owner or at the dot.
     const across = dot >= 0 && (singleDot ? owner.endsWith(prefix) : owner.includes(prefix));
-    const whole = owner.includes(term);
+    const whole = matchesObject(object, term, owner);
     if (!whole && !across && !names.size) {
       continue;
     }

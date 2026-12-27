@@ -1,12 +1,11 @@
 use super::{
     Node, field,
-    query::{Labels, decode_selector, edge_fields, endpoint},
+    query::{Labels, decode_selector, edge_fields, endpoint, text},
     rows,
 };
 use crate::wire::{json_string, value::JsonValue};
 use serde::Serializer;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::fmt::Write;
 
@@ -25,7 +24,7 @@ pub(super) fn impact(
     json_output: bool,
     options: ImpactOptions<'_>,
 ) -> Result<String, String> {
-    let selector = decode_selector(selector, column)?;
+    let selector = decode_selector(selector)?;
     if selector.is_empty() {
         return Err("impact requires exactly one of --column or --object".into());
     }
@@ -46,7 +45,7 @@ pub(super) fn impact(
     let selected = endpoint(snapshot, &labels, &selector, column, worker)?;
     let id = field(selected, "id");
     let destination = if let Some((selector, column)) = options.target {
-        let selector = decode_selector(selector, column)?;
+        let selector = decode_selector(selector)?;
         if selector.is_empty() {
             return Err("impact requires a non-empty destination".into());
         }
@@ -273,14 +272,6 @@ fn shortest_path<'a, 'data>(
         }
     }
     (None, truncated)
-}
-
-fn text(value: &str) -> Cow<'_, str> {
-    if !value.chars().any(char::is_control) {
-        Cow::Borrowed(value)
-    } else {
-        Cow::Owned(json_string(value))
-    }
 }
 
 fn text_report(

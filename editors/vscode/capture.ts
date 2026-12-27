@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readSnapshot } from "../../viewer/snapshot";
+import { readSnapshotBytes } from "../../viewer/snapshot";
 
 export interface CaptureConfiguration {
   schemas: readonly string[];
@@ -68,8 +68,7 @@ export async function captureSnapshot(
 
     const bytes = await readFile(output, { signal });
     signal.throwIfAborted();
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    readSnapshot(JSON.parse(text));
+    readSnapshotBytes(bytes);
     return bytes;
   } finally {
     await rm(directory, { recursive: true, force: true });

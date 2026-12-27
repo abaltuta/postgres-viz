@@ -116,6 +116,7 @@ fn native_worker_keeps_sql_and_scan_replies_in_order_after_parse_errors() {
     writeln!(input, "{}", json!(["sql", 170000, nested])).unwrap();
     writeln!(input, "{}", json!(["scan", 180000, "SELECT 1"])).unwrap();
     writeln!(input, "{}", json!(["sql", 180000, nested])).unwrap();
+    writeln!(input, "{}", json!(["sql_scan", 180000, "SELECT 1"])).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -123,7 +124,7 @@ fn native_worker_keeps_sql_and_scan_replies_in_order_after_parse_errors() {
         .into_iter()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(responses.len(), 11);
+    assert_eq!(responses.len(), 13);
     let spans: Vec<[usize; 2]> = serde_json::from_value(responses[1].clone()).unwrap();
     assert_eq!(
         spans
@@ -144,4 +145,6 @@ fn native_worker_keeps_sql_and_scan_replies_in_order_after_parse_errors() {
     assert!(responses[8].is_null());
     assert_eq!(responses[9], json!([[0, 6], [7, 8]]));
     assert!(responses[10]["stmts"][0]["stmt"]["SelectStmt"].is_object());
+    assert!(responses[11]["stmts"][0]["stmt"]["SelectStmt"].is_object());
+    assert_eq!(responses[12], json!([[0, 6], [7, 8]]));
 }

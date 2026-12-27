@@ -1,5 +1,5 @@
 import { el, button } from "./dom";
-import type { Snapshot, Relationship } from "./snapshot";
+import { strictUtf8, type Snapshot, type Relationship } from "./snapshot";
 import { append, type Pair, type SnapshotIndex } from "./snapshot-index";
 
 export type Settings = {
@@ -549,13 +549,13 @@ export function migrationReview(
     const ticket = ++version;
     run.disabled = true;
     try {
-      const sql = await selected.text();
+      const sql = strictUtf8.decode(await selected.arrayBuffer());
       if (ticket === version && panel.isConnected) {
         setSql(sql);
       }
     } catch {
       if (ticket === version) {
-        result.textContent = "Unable to read the SQL file.";
+        result.textContent = "Unable to read the SQL file. Choose a UTF-8 file.";
         run.disabled = false;
       }
     }

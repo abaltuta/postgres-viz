@@ -1,4 +1,4 @@
-use super::{Mode, Range, Resolver, Scope, calls, field, list, merge, names, oid};
+use super::{Mode, Resolver, RowSource, Scope, calls, field, list, merge, names, oid};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -108,7 +108,7 @@ fn relation_index_preserves_resolution_order_and_visibility() {
     assert_eq!(r.relation("orders", "").unwrap()["id"], "one");
     assert_eq!(catalog.relations().by_name["orders"].len(), 2);
 }
-fn qualifier<'s>(scope: &'s Scope, qual: &[&str]) -> Vec<&'s Range> {
+fn qualifier<'s>(scope: &'s Scope, qual: &[&str]) -> Vec<&'s RowSource> {
     for level in scope.levels.iter().rev() {
         let matches: Vec<_> = level
             .iter()
@@ -236,21 +236,21 @@ impl<'a> Resolver<'a, '_> {
         let parts = names(&n["fields"]);
         let (&name, qual) = parts.split_last()?;
         if name == "*" {
-            let slots = self.expand_star(n, s)?;
-            let ranges = qualifier(s, qual);
-            let base_row = ranges.len() == 1
-                && !ranges[0].row_type.is_empty()
-                && ranges[0].row_type != oid::RECORD;
+            let columns = self.expand_star(n, s)?;
+            let row_sources = qualifier(s, qual);
+            let base_row = row_sources.len() == 1
+                && !row_sources[0].row_type.is_empty()
+                && row_sources[0].row_type != oid::RECORD;
             let mut ids = Vec::new();
-            for slot in slots {
+            for column in columns {
                 if self.mode == Mode::View {
                     self.whole_events.extend(if base_row {
-                        slot.ids.clone()
+                        column.source_ids.clone()
                     } else {
-                        slot.whole
+                        column.whole
                     });
                 }
-                merge(&mut ids, slot.ids);
+                merge(&mut ids, column.source_ids);
             }
             return Some(ids);
         }
@@ -261,11 +261,11 @@ impl<'a> Resolver<'a, '_> {
         let mut parameter = false;
         let mut sys_owner = None;
         let mut whole_ids = Vec::new();
-        let mut inspect = |r: &Range, ids: &mut Vec<String>| {
+        let mut inspect = |r: &RowSource, ids: &mut Vec<String>| {
             let mut hits = 0;
-            for slot in r.slots.iter().filter(|s| s.name == name) {
-                merge(ids, slot.ids.clone());
-                merge(&mut whole_ids, slot.whole.clone());
+            for column in r.columns.iter().filter(|s| s.name == name) {
+                merge(ids, column.source_ids.clone());
+                merge(&mut whole_ids, column.whole.clone());
                 hits += 1;
             }
             if hits == 0 && r.system && system_column(name) {
@@ -291,42 +291,46 @@ impl<'a> Resolver<'a, '_> {
                 }
             }
             if hits == 0 {
-                let ranges = qualifier(s, &[name]);
-                hits = ranges.len();
-                for r in ranges {
+                let row_sources = qualifier(s, &[name]);
+                hits = row_sources.len();
+                for r in row_sources {
                     whole = !r.row_type.is_empty() && r.row_type != oid::RECORD;
-                    for c in r.slots.iter() {
-                        merge(&mut ids, c.ids.clone());
+                    for c in r.columns.iter() {
+                        merge(&mut ids, c.source_ids.clone());
                         merge(&mut whole_ids, c.whole.clone());
                     }
                 }
             }
         } else {
-            let ranges = qualifier(s, qual);
-            for r in &ranges {
+            let row_sources = qualifier(s, qual);
+            for r in &row_sources {
                 hits += inspect(r, &mut ids);
                 if system_column(name) && !r.system_owner.is_empty() {
                     sys_owner = Some(r.system_owner.as_str());
                 }
                 if hits == 0 {
-                    for id in r.slots.iter().flat_map(|c| &c.ids) {
+                    for id in r.columns.iter().flat_map(|c| &c.source_ids) {
                         if let Some(p) = self.catalog.column_parent(id) {
                             merge(&mut candidates, vec![p.into()]);
                         }
                     }
                 }
             }
-            if let [r] = ranges.as_slice()
+            if let [r] = row_sources.as_slice()
                 && hits == 0
                 && !r.unknown
                 && calls::method(self, &parts, &r.row_type, n)?
             {
-                let ids: Vec<_> = r.slots.iter().flat_map(|c| c.ids.iter().cloned()).collect();
+                let ids: Vec<_> = r
+                    .columns
+                    .iter()
+                    .flat_map(|c| c.source_ids.iter().cloned())
+                    .collect();
                 self.read_fields(&ids, n, qual, true, false)?;
                 return Some(ids);
             }
-            if ranges.len() > 1 {
-                hits = ranges.len();
+            if row_sources.len() > 1 {
+                hits = row_sources.len();
             }
         }
         if self.pl.is_some()

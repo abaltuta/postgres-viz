@@ -421,6 +421,7 @@ pub fn diff(
             "after": after_coverage,
             "comparedDefinitions": definitions.then_some(compared),
             "unavailableDefinitions": definitions.then_some(unavailable),
+            "missingDefinitions": definitions.then_some(missing),
         });
         writeln!(output, "],\"coverage\":{coverage}}}").unwrap();
     } else {
@@ -432,7 +433,7 @@ pub fn diff(
         if definitions {
             writeln!(
                 output,
-                "Definitions compared: {compared}. Available on only one side: {unavailable}."
+                "Definitions compared: {compared}. Available on only one side: {unavailable}. Missing on both sides: {missing}."
             )
             .unwrap();
         }
@@ -607,6 +608,9 @@ mod tests {
         let (report, changed) = compare(&before, &after, true);
         assert!(!changed);
         assert_eq!(report["coverage"]["unavailableDefinitions"], 1);
+        // The second function and both policies lack SQL on both sides.
+        assert_eq!(report["coverage"]["missingDefinitions"], 3);
+        assert!(compare(&before, &after, false).0["coverage"]["missingDefinitions"].is_null());
         assert_eq!(report["coverage"]["after"]["warnings"], 1);
         assert!(!report.to_string().contains("-private"));
 

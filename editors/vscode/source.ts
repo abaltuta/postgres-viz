@@ -1,11 +1,6 @@
 import * as vscode from "vscode";
 import type { Evidence, Snapshot } from "../../viewer/snapshot";
 
-function uniqueOffset(text: string, definition: string): number {
-  const offset = text.indexOf(definition);
-  return offset >= 0 && text.lastIndexOf(definition) === offset ? offset : -1;
-}
-
 type OffsetMap = (offset: number, end?: boolean) => number;
 type MappedText = { text: string; offsetAt: OffsetMap };
 type Replacement = [start: number, end: number, value: string];
@@ -970,13 +965,12 @@ export async function openEvidence(
       language: "sql",
       content: sql,
     }));
-  const snippet = evidence.snippet || sql;
-  const start = evidence.start ?? uniqueOffset(sql, snippet);
-  const end = evidence.end ?? start + snippet.length;
+  // Snippets collapse whitespace and can be truncated. Only recorded spans locate an occurrence.
+  const start = evidence.start ?? 0;
+  const end = evidence.end ?? sql.length;
   const positionAt = (index: number, end?: boolean) =>
     document.positionAt(source?.offsetAt(index, end) ?? index);
-  const selection =
-    start >= 0 ? new vscode.Range(positionAt(start), positionAt(end, end > start)) : undefined;
+  const selection = new vscode.Range(positionAt(start), positionAt(end, end > start));
   if (!canShow()) {
     return;
   }

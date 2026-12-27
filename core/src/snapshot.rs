@@ -391,15 +391,15 @@ fn read_validated(bytes: &[u8]) -> Result<Node<'_>, String> {
     Ok(snapshot)
 }
 
-pub fn validate_for_open(bytes: &[u8]) -> Result<(), String> {
-    read_validated(bytes).map(|_| ())
-}
-
 pub fn read(bytes: &[u8]) -> Result<Value, String> {
     Ok(read_validated(bytes)?.to_value())
 }
 
-pub struct Query<'a>(Node<'a>, &'a std::path::Path, &'a [u8]);
+pub struct Query<'a> {
+    snapshot: Node<'a>,
+    worker: &'a std::path::Path,
+    bytes: &'a [u8],
+}
 
 pub struct Reviewer<'a> {
     query: &'a Query<'a>,
@@ -413,6 +413,7 @@ impl Reviewer<'_> {
 }
 
 impl Query<'_> {
+    /// Keep one reviewer per loaded snapshot to reuse its index and fingerprint.
     pub fn reviewer(&self) -> Reviewer<'_> {
         Reviewer {
             query: self,
@@ -420,12 +421,13 @@ impl Query<'_> {
         }
     }
 
+    /// Review one migration. For repeated calls use [Self::reviewer].
     pub fn review(&self, sql: &str) -> Result<Value, String> {
         self.reviewer().review(sql)
     }
 
     pub fn find(&self, term: &str) -> Result<String, String> {
-        query::find(&self.0, term)
+        query::find(&self.snapshot, term)
     }
 
     pub fn refs(
@@ -437,8 +439,8 @@ impl Query<'_> {
         json_output: bool,
     ) -> Result<String, String> {
         query::refs(
-            &self.0,
-            self.1,
+            &self.snapshot,
+            self.worker,
             selector,
             column,
             direction,
@@ -457,8 +459,8 @@ impl Query<'_> {
         options: ImpactOptions<'_>,
     ) -> Result<String, String> {
         impact::impact(
-            &self.0,
-            self.1,
+            &self.snapshot,
+            self.worker,
             (selector, column),
             direction,
             depth,
@@ -468,8 +470,13 @@ impl Query<'_> {
     }
 }
 
+/// Decode and validate once. Only migration SQL and Unicode escape selectors need the worker.
 pub fn read_query<'a>(bytes: &'a [u8], worker: &'a std::path::Path) -> Result<Query<'a>, String> {
-    Ok(Query(read_validated(bytes)?, worker, bytes))
+    Ok(Query {
+        snapshot: read_validated(bytes)?,
+        worker,
+        bytes,
+    })
 }
 
 pub struct Structure<'a>(Node<'a>);

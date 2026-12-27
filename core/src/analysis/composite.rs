@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone, Default)]
 pub(super) struct Shape {
     pub(super) oid: String,
-    pub(super) fields: Option<Vec<Slot>>,
+    pub(super) fields: Option<Vec<ResolvedColumn>>,
 }
 
 pub(super) fn merge_types(_a: &Resolver, left: &Shape, right: &Shape) -> Shape {
@@ -48,43 +48,43 @@ fn catalog_shape<'a>(a: &'a Resolver, oid: &str) -> Option<&'a Value> {
     a.calls.shapes.get(a.calls.base(oid)).copied()
 }
 
-fn declared_fields(a: &Resolver, oid: &str) -> Option<Vec<Slot>> {
+fn declared_fields(a: &Resolver, oid: &str) -> Option<Vec<ResolvedColumn>> {
     let shape = catalog_shape(a, oid)?;
     if let Some(relation) = shape["relation"].as_str()
-        && let Some(slots) = a.indexes.base.get(relation)
+        && let Some(columns) = a.indexes.base.get(relation)
     {
-        return Some(slots.as_ref().clone());
+        return Some(columns.as_ref().clone());
     }
     let fields = shape["fields"].as_array()?;
     Some(
         fields
             .iter()
-            .map(|field| Slot {
+            .map(|field| ResolvedColumn {
                 name: super::field(field, "name").into(),
-                ids: Vec::new(),
+                source_ids: Vec::new(),
                 shape: Shape {
                     oid: super::field(field, "typeOID").into(),
                     fields: None,
                 },
-                ..Slot::default()
+                ..ResolvedColumn::default()
             })
             .collect(),
     )
 }
 
-fn slot<'a>(scope: &'a Scope, parts: &[&str]) -> Option<&'a Slot> {
+fn column<'a>(scope: &'a Scope, parts: &[&str]) -> Option<&'a ResolvedColumn> {
     let (&name, qualifier) = parts.split_last()?;
     for level in scope.levels.iter().rev() {
         let mut matches = level
             .iter()
-            .filter(|range| match qualifier {
-                [] => !range.qualified_only,
-                [table] => range.name == *table,
-                [schema, table] => range.name == *table && range.schema == *schema,
+            .filter(|row_source| match qualifier {
+                [] => !row_source.qualified_only,
+                [table] => row_source.name == *table,
+                [schema, table] => row_source.name == *table && row_source.schema == *schema,
                 _ => false,
             })
-            .flat_map(|range| range.slots.iter())
-            .filter(|slot| slot.name == name);
+            .flat_map(|row_source| row_source.columns.iter())
+            .filter(|column| column.name == name);
         if let Some(first) = matches.next() {
             return matches.next().is_none().then_some(first);
         }
@@ -157,11 +157,11 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
         let fields = list(&row["args"])
             .iter()
             .enumerate()
-            .map(|(index, arg)| Slot {
+            .map(|(index, arg)| ResolvedColumn {
                 name: format!("f{}", index + 1),
-                ids: sources(arg, scope),
+                source_ids: sources(arg, scope),
                 shape: shape(a, arg, scope),
-                ..Slot::default()
+                ..ResolvedColumn::default()
             })
             .collect();
         return Shape {
@@ -202,19 +202,19 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
         }
         return result;
     }
-    if let Some(column) = v.get("ColumnRef")
-        && let Some(slot) = slot(scope, &names(&column["fields"]))
+    if let Some(reference) = v.get("ColumnRef")
+        && let Some(column) = column(scope, &names(&reference["fields"]))
     {
-        return slot.shape.clone();
+        return column.shape.clone();
     }
-    if let Some(range) = calls::whole_range(v, scope) {
+    if let Some(row_source) = calls::whole_row_source(v, scope) {
         return Shape {
-            oid: if range.row_type.is_empty() {
+            oid: if row_source.row_type.is_empty() {
                 oid::RECORD.into()
             } else {
-                range.row_type.clone()
+                row_source.row_type.clone()
             },
-            fields: (!range.unknown).then(|| range.slots.as_ref().clone()),
+            fields: (!row_source.unknown).then(|| row_source.columns.as_ref().clone()),
         };
     }
     if let Some(indirection) = v.get("A_Indirection") {
@@ -240,7 +240,7 @@ fn index_type(a: &Resolver, current: &mut Shape, indexes: &[Value]) {
     }
 }
 
-fn field_slot<'a>(fields: &'a [Slot], name: &str) -> Option<&'a Slot> {
+fn field_column<'a>(fields: &'a [ResolvedColumn], name: &str) -> Option<&'a ResolvedColumn> {
     let mut matches = fields.iter().filter(|field| field.name == name);
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
@@ -265,8 +265,8 @@ fn walk(a: &Resolver, n: &Value, scope: &Scope) -> Option<(Shape, bool)> {
         let selected = current
             .fields
             .as_deref()
-            .and_then(|fields| field_slot(fields, name))
-            .or_else(|| field_slot(declared.as_deref()?, name));
+            .and_then(|fields| field_column(fields, name))
+            .or_else(|| field_column(declared.as_deref()?, name));
         if let Some(field) = selected {
             current = field.shape.clone();
         } else if let Some((oid, set)) = calls::method_shape(a, name, &current.oid) {
@@ -291,14 +291,14 @@ pub(super) fn set_method(a: &Resolver, expr: &Value, scope: &Scope) -> bool {
         _ => return false,
     };
     for level in scope.levels.iter().rev() {
-        let mut candidates = level.iter().filter(|range| {
-            range.name == table && schema.is_none_or(|schema| range.schema == schema)
+        let mut candidates = level.iter().filter(|row_source| {
+            row_source.name == table && schema.is_none_or(|schema| row_source.schema == schema)
         });
-        if let Some(range) = candidates.next() {
+        if let Some(row_source) = candidates.next() {
             return candidates.next().is_none()
-                && !range.unknown
-                && !range.slots.iter().any(|slot| slot.name == name)
-                && calls::method_shape(a, name, &range.row_type).is_some_and(|(_, set)| set);
+                && !row_source.unknown
+                && !row_source.columns.iter().any(|column| column.name == name)
+                && calls::method_shape(a, name, &row_source.row_type).is_some_and(|(_, set)| set);
         }
     }
     false
@@ -317,9 +317,9 @@ fn link_shape(a: &Resolver, link: &Value) -> Option<Shape> {
     a.scalar_shapes.get(&link["location"].as_i64()?).cloned()
 }
 
-pub(super) fn remember_sublink(a: &mut Resolver, link: &Value, slot: &Slot) {
+pub(super) fn remember_sublink(a: &mut Resolver, link: &Value, column: &ResolvedColumn) {
     if let Some(location) = link["location"].as_i64() {
-        let mut shape = slot.shape.clone();
+        let mut shape = column.shape.clone();
         if link["subLinkType"] == "ARRAY_SUBLINK" {
             shape = Shape {
                 oid: catalog_shape(a, &shape.oid)
@@ -384,19 +384,19 @@ pub(super) fn indirection(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<
         if let Some(field) = current
             .fields
             .as_deref()
-            .and_then(|fields| field_slot(fields, name))
+            .and_then(|fields| field_column(fields, name))
         {
-            ids.clone_from(&field.ids);
+            ids.clone_from(&field.source_ids);
             current = field.shape.clone();
             continue;
         }
         let declared = declared_fields(a, &current.oid);
         if let Some(field) = declared
             .as_deref()
-            .and_then(|fields| field_slot(fields, name))
+            .and_then(|fields| field_column(fields, name))
         {
             if a.mode != Mode::View {
-                a.read_ids(&field.ids, at, &[])?;
+                a.read_ids(&field.source_ids, at, &[])?;
             }
             current = field.shape.clone();
         } else {

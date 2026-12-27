@@ -1046,11 +1046,13 @@ export default async function interactions({ frame, doc, assert, pick, hostedVie
       { id: "b", schema: "public", name: "Straße", kind: "table" },
       { id: "uppercase-cherokee", schema: "public", name: "ᎠᏰ", kind: "table" },
       { id: "lowercase-cherokee", schema: "public", name: "ꭱᏹ", kind: "table" },
+      { id: "quoted", schema: "public", name: 'A"B', kind: "table" },
     ],
     columns: [
       { id: "i", objectId: "b", name: "ıd", position: 1, type: "text" },
       { id: "sig", objectId: "a", name: "ΟΣ", position: 1, type: "text" },
       { id: "lig", objectId: "a", name: "eﬃcient", position: 2, type: "text" },
+      { id: "child", objectId: "quoted", name: "c", position: 1, type: "text" },
     ],
     relationships: [{ id: "ab", source: "a", target: "b", kind: "reads", provenance: "parsed" }],
   };
@@ -1090,6 +1092,8 @@ export default async function interactions({ frame, doc, assert, pick, hostedVie
   const catalogButtons = () => [...hd.querySelectorAll(".catalog button")];
   for (const [term, expected] of [
     ["STRASSE", ['public."Straße"', "ıd"]],
+    ['a"b', ['public."A""B"', "c"]],
+    ['public."A""B"', ['public."A""B"', "c"]],
     ["οσ", ["public." + longName, "ΟΣ"]],
     ["EFFICIENT", ["public." + longName, "eﬃcient"]],
     ["ꭰ", ['public."ᎠᏰ"']],
@@ -1108,6 +1112,18 @@ export default async function interactions({ frame, doc, assert, pick, hostedVie
   }
   hostedSearch().value = "";
   hostedSearch().dispatchEvent(new Event("input"));
+  hd.dispatchEvent(new hw.KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
+  const commandSearch = hd.querySelector("dialog[open] input");
+  for (const term of ['a"b', 'public."A""B"']) {
+    commandSearch.value = term;
+    commandSearch.dispatchEvent(new Event("input"));
+    assert(
+      [...hd.querySelectorAll("dialog button")].map(b => b.textContent).join(",") ===
+        'public."A""B",public."A""B".c',
+      "Palette should find the table and column for " + term,
+    );
+  }
+  commandSearch.closest("dialog").close();
   for (const [name, selection] of [['public."Straße"', 'public."Straße"'], ["ıd", 'public."Straße"."ıd"']]) {
     const button = catalogButtons().find((b) => b.firstChild.textContent === name);
     button.focus();

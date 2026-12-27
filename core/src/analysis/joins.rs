@@ -1,16 +1,18 @@
-use super::{Range, Resolver, Rows, Scope, Slot, cardinality, field, merge, names, oid, rename};
+use super::{
+    ResolvedColumn, Resolver, RowSource, Rows, Scope, cardinality, field, merge, names, oid, rename,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-fn visible_slots(ranges: &[Range]) -> Vec<&Slot> {
-    ranges
+fn visible_columns(row_sources: &[RowSource]) -> Vec<&ResolvedColumn> {
+    row_sources
         .iter()
         .filter(|r| !r.qualified_only)
-        .flat_map(|r| r.slots.iter())
+        .flat_map(|r| r.columns.iter())
         .collect()
 }
-fn key(slots: &[&Slot], name: &str) -> Option<Slot> {
-    let mut matching = slots.iter().copied().filter(|s| s.name == name);
+fn key(columns: &[&ResolvedColumn], name: &str) -> Option<ResolvedColumn> {
+    let mut matching = columns.iter().copied().filter(|s| s.name == name);
     let first = matching.next()?;
     matching.next().is_none().then(|| first.clone())
 }
@@ -18,20 +20,20 @@ fn key(slots: &[&Slot], name: &str) -> Option<Slot> {
 impl Resolver<'_, '_> {
     pub(super) fn join(&mut self, n: &Value, s: &mut Scope) -> Option<()> {
         let start = s.levels.last()?.len();
-        self.range(&n["larg"], s)?;
+        self.row_source(&n["larg"], s)?;
         let mid = s.levels.last()?.len();
-        self.range(&n["rarg"], s)?;
+        self.row_source(&n["rarg"], s)?;
         let mut local = s.clone();
         local.levels.last_mut()?.drain(..start);
         self.expr(&n["quals"], &local)?;
-        let ranges = s.levels.last_mut()?;
+        let row_sources = s.levels.last_mut()?;
         let kind = field(n, "jointype");
         match kind {
-            "JOIN_LEFT" => cardinality::mark_nullable(&mut ranges[mid..]),
-            "JOIN_RIGHT" => cardinality::mark_nullable(&mut ranges[start..mid]),
+            "JOIN_LEFT" => cardinality::mark_nullable(&mut row_sources[mid..]),
+            "JOIN_RIGHT" => cardinality::mark_nullable(&mut row_sources[start..mid]),
             "JOIN_INNER" | "" => {
                 let refs = cardinality::nullable_refs(&n["quals"], &local)?;
-                if let Some(first) = ranges.get_mut(start) {
+                if let Some(first) = row_sources.get_mut(start) {
                     merge(&mut first.cardinality.existence, refs.clone());
                     merge(&mut first.cardinality.count, refs);
                 }
@@ -44,8 +46,8 @@ impl Resolver<'_, '_> {
         if !natural && keys.is_empty() && n["alias"].is_null() {
             return Some(());
         }
-        let left = visible_slots(&ranges[start..mid]);
-        let right = visible_slots(&ranges[mid..]);
+        let left = visible_columns(&row_sources[start..mid]);
+        let right = visible_columns(&row_sources[mid..]);
         if natural {
             for l in &left {
                 if right.iter().any(|r| r.name == l.name) && !keys.contains(&l.name.as_str()) {
@@ -58,15 +60,15 @@ impl Resolver<'_, '_> {
         }
         let mut merged = Vec::new();
         let mut cardinality = Rows::default();
-        for r in &ranges[start..] {
+        for r in &row_sources[start..] {
             merge(&mut cardinality.existence, r.cardinality.existence.clone());
             merge(&mut cardinality.count, r.cardinality.count.clone());
         }
         for k in &keys {
             let l = key(&left, k)?;
             let r = key(&right, k)?;
-            let mut ids = l.ids.clone();
-            merge(&mut ids, r.ids.clone());
+            let mut ids = l.source_ids.clone();
+            merge(&mut ids, r.source_ids.clone());
             self.read_ids(&ids, &json!({"location":-1}), &[k])?;
             merged.push(match kind {
                 "JOIN_LEFT" => l,
@@ -79,53 +81,53 @@ impl Resolver<'_, '_> {
                     };
                     let mut whole = l.whole;
                     merge(&mut whole, r.whole);
-                    Slot {
+                    ResolvedColumn {
                         name: (*k).into(),
-                        ids,
+                        source_ids: ids,
                         shape,
                         whole,
                     }
                 }
             });
         }
-        let mut slots = merged.clone();
-        slots.extend(
+        let mut columns = merged.clone();
+        columns.extend(
             left.iter()
                 .chain(&right)
                 .copied()
                 .filter(|s| !keys.contains(&s.name.as_str()))
                 .cloned(),
         );
-        rename(&mut slots, &n["alias"]["colnames"])?;
-        let output = Range {
+        rename(&mut columns, &n["alias"]["colnames"])?;
+        let output = RowSource {
             name: field(&n["alias"], "aliasname").into(),
-            slots: Arc::new(slots),
-            unknown: ranges[start..].iter().any(|r| r.unknown),
+            columns: Arc::new(columns),
+            unknown: row_sources[start..].iter().any(|r| r.unknown),
             row_type: oid::RECORD.into(),
             cardinality,
-            ..Range::default()
+            ..RowSource::default()
         };
         if output.name.is_empty() {
             // These names still bind their original operands, while a bare column
-            // or star sees the joined output with one slot per USING column.
-            for r in &mut ranges[start..] {
+            // or star sees each USING column only once in the joined output.
+            for r in &mut row_sources[start..] {
                 r.qualified_only = true;
                 r.cardinality.existence.clear();
                 r.cardinality.count.clear();
             }
             if let Some(alias) = n["join_using_alias"]["aliasname"].as_str() {
-                ranges.push(Range {
+                row_sources.push(RowSource {
                     name: alias.into(),
-                    slots: Arc::new(merged),
+                    columns: Arc::new(merged),
                     row_type: oid::RECORD.into(),
                     qualified_only: true,
-                    ..Range::default()
+                    ..RowSource::default()
                 });
             }
         } else {
-            ranges.truncate(start);
+            row_sources.truncate(start);
         }
-        ranges.push(output);
+        row_sources.push(output);
         Some(())
     }
 }

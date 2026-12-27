@@ -7,7 +7,12 @@ fn help_command_accepts_a_topic() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(String::from_utf8_lossy(&result.stdout).contains("postgres-viz scan"));
+    let help = String::from_utf8_lossy(&result.stdout);
+    assert!(help.contains("postgres-viz scan"));
+    assert!(help.contains("refs starts at the selected endpoint"));
+    assert!(help.contains("impact --object also starts at its columns and direct child objects"));
+    assert!(help.contains("--require-definitions implies --definitions"));
+    assert!(help.contains("--schema takes precedence over --exclude-schema"));
 }
 
 #[test]

@@ -258,9 +258,24 @@ struct Worker {
 }
 
 #[test]
-fn worker_uses_the_configured_executable() {
+fn second_worker_start_failure_reaches_the_primary_parser() {
     let missing = tempfile::tempdir().unwrap().path().join("missing-worker");
-    assert!(Worker::start(&missing).is_none());
+    let mut parser = Parser::with_worker(160000, &missing);
+    let mut items = [&Value::Null; 64];
+    items[63] = &Value::Bool(true);
+    let result = super::batch(
+        &items,
+        &mut parser,
+        &mut super::Changes::default(),
+        |rows, p, _| {
+            if rows.last()?.as_bool() == Some(true) {
+                p.request(Request::SqlScan, "SELECT 1")?;
+            }
+            Some(())
+        },
+    );
+    assert!(result.is_none());
+    assert_eq!(parser.failure, Some("cannot start parser worker"));
 }
 
 impl Worker {
@@ -319,6 +334,7 @@ impl Drop for Worker {
 pub(crate) struct Parser {
     executable: std::path::PathBuf,
     worker: Option<Worker>,
+    pub(crate) failure: Option<&'static str>,
     version: i32,
     #[cfg(test)]
     pub(super) scans: usize,
@@ -344,19 +360,27 @@ impl Parser {
         Self::with_worker(self.version, &self.executable)
     }
     fn request(&mut self, request: Request, sql: &str) -> Option<Response> {
+        if self.failure.is_some() {
+            return None;
+        }
         if self.worker.as_ref().is_none_or(|w| w.count >= 500) {
             self.worker = Worker::start(&self.executable);
         }
-        let worker = self.worker.as_mut()?;
+        let Some(worker) = self.worker.as_mut() else {
+            self.failure = Some("cannot start parser worker");
+            return None;
+        };
         worker.count += 1;
-        if worker
+        let reply = worker
             .request
             .send((request, self.version, sql.to_owned()))
-            .is_ok()
-            && let Ok(result) = worker.response.recv_timeout(Duration::from_secs(5))
-        {
-            return Some(result);
-        }
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            .and_then(|()| worker.response.recv_timeout(Duration::from_secs(5)));
+        self.failure = Some(match reply {
+            Ok(result) => return Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => "parser worker timed out after 5 seconds",
+            Err(mpsc::RecvTimeoutError::Disconnected) => "parser worker communication failed",
+        });
         self.worker = None;
         None
     }

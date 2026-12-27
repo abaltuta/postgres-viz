@@ -281,11 +281,11 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
     if sql.len() > super::MAX_MIGRATION_BYTES {
         return Err("Migration exceeds 1 MiB".into());
     }
-    let super::Query(s, worker, bytes) = reviewer.query;
-    let mut parser = Parser::with_worker(0, worker);
+    let s = &reviewer.query.snapshot;
+    let mut parser = Parser::with_worker(0, reviewer.query.worker);
     let ast = parser
         .sql(sql)
-        .ok_or("Could not parse migration SQL or parser worker unavailable")?;
+        .ok_or_else(|| parser.failure.unwrap_or("Could not parse migration SQL"))?;
     let stmts = ast["stmts"]
         .as_array()
         .filter(|v| !v.is_empty())
@@ -297,7 +297,9 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
         members,
         incoming,
         fingerprint,
-    } = reviewer.index.get_or_init(|| index(s, bytes));
+    } = reviewer
+        .index
+        .get_or_init(|| index(s, reviewer.query.bytes));
     let name = |id: &str| labels.endpoint(id, columns);
     let mut changes = Vec::new();
     let mut issues = Vec::new();

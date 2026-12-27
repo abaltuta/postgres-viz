@@ -179,9 +179,9 @@ fn run() -> Result<ExitCode, String> {
         }
         command @ ("refs" | "impact") => {
             let file = args.get("file").unwrap_or_default();
-            let selector = match (args.get("column"), args.get("object")) {
-                (Some(name), None) => Some((name, true)),
-                (None, Some(name)) => Some((name, false)),
+            let selector = match (args.values("column"), args.values("object")) {
+                ([name], []) => Some((name.as_str(), true)),
+                ([], [name]) => Some((name.as_str(), false)),
                 _ => None,
             };
             let (name, column) = selector
@@ -193,13 +193,12 @@ fn run() -> Result<ExitCode, String> {
             let direction = args.get("direction").unwrap_or("incoming");
             let depth = args.get("depth").map(|value| value.parse().unwrap_or(0));
             let json = args.enabled("json");
-            if args.values("to-column").len() + args.values("to-object").len() > 1 {
-                return Err("specify only one --to-column or --to-object".into());
-            }
-            let target = args
-                .get("to-column")
-                .map(|s| (s, true))
-                .or_else(|| args.get("to-object").map(|s| (s, false)));
+            let target = match (args.values("to-column"), args.values("to-object")) {
+                ([], []) => None,
+                ([name], []) => Some((name.as_str(), true)),
+                ([], [name]) => Some((name.as_str(), false)),
+                _ => return Err("specify only one --to-column or --to-object".into()),
+            };
             if let Some(("", _)) = target {
                 return Err("impact requires a non-empty destination".into());
             }
@@ -225,9 +224,16 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn read_sql(source: impl Read) -> Result<String, String> {
-    // Keep an extra byte so the analyzer can reject oversized input.
-    io::read_to_string(source.take(snapshot::MAX_MIGRATION_BYTES as u64 + 1))
-        .map_err(|e| e.to_string())
+    let mut bytes = Vec::new();
+    source
+        .take(snapshot::MAX_MIGRATION_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    // The extra byte can be the first byte of a multibyte character.
+    if bytes.len() > snapshot::MAX_MIGRATION_BYTES {
+        return Err("Migration exceeds 1 MiB".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "Expected UTF-8 SQL".into())
 }
 
 fn print_review(report: &serde_json::Value, json: bool) -> io::Result<()> {

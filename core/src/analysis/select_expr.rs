@@ -1,4 +1,4 @@
-use super::{Range, Resolver, Rows, Scope, Slot, field, list, merge, names};
+use super::{ResolvedColumn, Resolver, RowSource, Rows, Scope, field, list, merge, names};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -129,7 +129,7 @@ impl Resolver<'_, '_> {
         &mut self,
         v: &Value,
         s: &Scope,
-        slots: &[Slot],
+        columns: &[ResolvedColumn],
         group: bool,
     ) -> Option<Vec<String>> {
         let nested = if group && v.get("GroupingSet").is_some() {
@@ -142,35 +142,35 @@ impl Resolver<'_, '_> {
         if let Some(items) = nested {
             let mut ids = Vec::new();
             for item in list(items) {
-                merge(&mut ids, self.clause(item, s, slots, group)?);
+                merge(&mut ids, self.clause(item, s, columns, group)?);
             }
             return Some(ids);
         }
         let parts = names(&v["ColumnRef"]["fields"]);
         if let [name] = parts.as_slice()
             && (!group
-                || !s.levels.last().is_some_and(|ranges| {
-                    ranges
+                || !s.levels.last().is_some_and(|row_sources| {
+                    row_sources
                         .iter()
-                        .flat_map(|r| r.slots.iter())
+                        .flat_map(|r| r.columns.iter())
                         .any(|x| x.name == *name)
                 }))
         {
-            let mut matches = slots.iter().filter(|r| r.name == *name);
-            if let Some(slot) = matches.next() {
+            let mut matches = columns.iter().filter(|r| r.name == *name);
+            if let Some(column) = matches.next() {
                 if matches.next().is_some() {
                     return None;
                 }
-                self.read_ids(&slot.ids, &v["ColumnRef"], &parts)?;
-                return Some(slot.ids.clone());
+                self.read_ids(&column.source_ids, &v["ColumnRef"], &parts)?;
+                return Some(column.source_ids.clone());
             }
         }
-        if let Some(slot) = v["A_Const"]["ival"]["ival"]
+        if let Some(column) = v["A_Const"]["ival"]["ival"]
             .as_u64()
             .and_then(|n| n.checked_sub(1))
-            .and_then(|n| slots.get(n as usize))
+            .and_then(|n| columns.get(n as usize))
         {
-            return Some(slot.ids.clone());
+            return Some(column.source_ids.clone());
         }
         self.expr(v, s)
     }
@@ -178,7 +178,7 @@ impl Resolver<'_, '_> {
         &mut self,
         n: &Value,
         s: &Scope,
-        slots: &[Slot],
+        columns: &[ResolvedColumn],
     ) -> Option<(Vec<String>, Vec<String>)> {
         let mut limit = self.expr(&n["limitOffset"], s)?;
         merge(&mut limit, self.expr(&n["limitCount"], s)?);
@@ -186,12 +186,16 @@ impl Resolver<'_, '_> {
         for item in list(&n["sortClause"]) {
             merge(
                 &mut sort,
-                self.clause(&item["SortBy"]["node"], s, slots, false)?,
+                self.clause(&item["SortBy"]["node"], s, columns, false)?,
             );
         }
         Some((limit, sort))
     }
-    pub(super) fn set_operation(&mut self, n: &Value, s: &Scope) -> Option<(Vec<Slot>, Rows)> {
+    pub(super) fn set_operation(
+        &mut self,
+        n: &Value,
+        s: &Scope,
+    ) -> Option<(Vec<ResolvedColumn>, Rows)> {
         self.set_operation_anchor(n, s, None)
     }
     pub(super) fn set_operation_anchor(
@@ -199,13 +203,13 @@ impl Resolver<'_, '_> {
         n: &Value,
         s: &Scope,
         cte: Option<&super::cte::Entry>,
-    ) -> Option<(Vec<Slot>, Rows)> {
-        let (mut slots, mut rows) = self.select_with_rows(&n["larg"], s)?;
+    ) -> Option<(Vec<ResolvedColumn>, Rows)> {
+        let (mut columns, mut rows) = self.select_with_rows(&n["larg"], s)?;
         if let Some(entry) = cte {
-            self.recursive_anchor(entry, n, s, &mut slots, &rows)?;
+            self.recursive_anchor(entry, n, s, &mut columns, &rows)?;
         }
         let (right, other) = self.select_with_rows(&n["rarg"], s)?;
-        if right.len() != slots.len() {
+        if right.len() != columns.len() {
             return None;
         }
         merge_dependencies(&mut rows.existence, &other.existence);
@@ -217,33 +221,36 @@ impl Resolver<'_, '_> {
             _ => Some(&mut rows.existence),
         };
         if let Some(ids) = value_dependencies {
-            merge_dependencies(ids, slots.iter().chain(&right).flat_map(|col| &col.ids));
+            merge_dependencies(
+                ids,
+                columns.iter().chain(&right).flat_map(|col| &col.source_ids),
+            );
         }
         if op == "SETOP_EXCEPT" && n["all"] == true {
             merge_dependencies(&mut rows.existence, &rows.count);
         }
-        for (l, r) in slots.iter_mut().zip(right) {
+        for (l, r) in columns.iter_mut().zip(right) {
             if cte.is_none() {
                 l.shape = super::composite::merge_types(self, &l.shape, &r.shape);
             }
             if op != "SETOP_EXCEPT" {
-                merge(&mut l.ids, r.ids);
+                merge(&mut l.source_ids, r.source_ids);
                 merge(&mut l.whole, r.whole);
             }
         }
-        let (limit, ordering) = self.tail(n, s, &slots)?;
+        let (limit, ordering) = self.tail(n, s, &columns)?;
         merge(&mut rows.existence, limit);
         if n["limitOption"] == "LIMIT_OPTION_WITH_TIES" {
             merge(&mut rows.count, ordering.clone());
         }
         rows.ordering = ordering;
         rows.apply_offset(&n["limitOffset"]);
-        Some((slots, rows))
+        Some((columns, rows))
     }
-    pub(super) fn expand_star(&mut self, n: &Value, s: &Scope) -> Option<Vec<Slot>> {
+    pub(super) fn expand_star(&mut self, n: &Value, s: &Scope) -> Option<Vec<ResolvedColumn>> {
         let parts = names(&n["fields"]);
         let (_, qualifier) = parts.split_last()?;
-        let ranges: Vec<&Range> = if qualifier.is_empty() {
+        let row_sources: Vec<&RowSource> = if qualifier.is_empty() {
             s.levels
                 .last()?
                 .iter()
@@ -266,21 +273,24 @@ impl Resolver<'_, '_> {
             }
             result
         };
-        let unknown = ranges.iter().any(|r| r.unknown);
+        let unknown = row_sources.iter().any(|r| r.unknown);
         if unknown && self.mode != super::Mode::Routine {
             return None;
         }
-        let mut slots: Vec<_> = ranges
+        let mut columns: Vec<_> = row_sources
             .iter()
-            .flat_map(|r| r.slots.iter().cloned())
+            .flat_map(|r| r.columns.iter().cloned())
             .collect();
         let mut ids = Vec::new();
-        merge_dependencies(&mut ids, slots.iter().flat_map(|slot| &slot.ids));
+        merge_dependencies(
+            &mut ids,
+            columns.iter().flat_map(|column| &column.source_ids),
+        );
         self.read_fields(&ids, n, &parts, false, false)?;
         if unknown {
-            slots.push(Slot::default());
+            columns.push(ResolvedColumn::default());
         }
-        Some(slots)
+        Some(columns)
     }
     pub(super) fn indirection(&mut self, n: &Value, s: &Scope) -> Option<Vec<String>> {
         super::composite::indirection(self, n, s)

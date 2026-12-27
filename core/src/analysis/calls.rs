@@ -604,7 +604,7 @@ fn typed_candidates<'a>(
     routine_candidates(a, f, &parts, procedure)
 }
 
-pub(super) fn whole_range<'s>(arg: &Value, scope: &'s Scope) -> Option<&'s super::Range> {
+pub(super) fn whole_row_source<'s>(arg: &Value, scope: &'s Scope) -> Option<&'s super::RowSource> {
     let parts = names(&arg["ColumnRef"]["fields"]);
     let (schema, name) = match parts.as_slice() {
         [table] if scope.lookup(&parts).is_none() => ("", *table),
@@ -616,8 +616,8 @@ pub(super) fn whole_range<'s>(arg: &Value, scope: &'s Scope) -> Option<&'s super
         let mut found = level
             .iter()
             .filter(|r| r.name == name && (schema.is_empty() || r.schema == schema));
-        if let Some(range) = found.next() {
-            return found.next().is_none().then_some(range);
+        if let Some(row_source) = found.next() {
+            return found.next().is_none().then_some(row_source);
         }
     }
     None
@@ -664,8 +664,8 @@ fn parameter_type<'a>(a: &'a Resolver, arg: &Value) -> Option<&'a str> {
                 .base
                 .get(relation.as_str())?
                 .iter()
-                .find(|slot| slot.name == *field)
-                .map(|slot| slot.shape.oid.as_str())
+                .find(|column| column.name == *field)
+                .map(|column| column.shape.oid.as_str())
                 .filter(|oid| !oid.is_empty()),
             _ => None,
         };
@@ -699,8 +699,8 @@ pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Optio
     if let Some(oid) = raw_type(a, arg) {
         return Some(oid.into());
     }
-    if let Some(range) = whole_range(arg, scope) {
-        return Some(range.row_type.clone()).filter(|t| !t.is_empty());
+    if let Some(row_source) = whole_row_source(arg, scope) {
+        return Some(row_source.row_type.clone()).filter(|t| !t.is_empty());
     }
     if let Some(ids) = scope.lookup(&names(&arg["ColumnRef"]["fields"]))
         && let [id] = ids.as_slice()
@@ -889,7 +889,7 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
         return Some(None);
     };
     let parts = names(&f["funcname"]);
-    let whole = whole_range(arg, scope);
+    let whole = whole_row_source(arg, scope);
     let parameter = whole.is_none()
         && parameter_type(a, arg).is_some_and(|oid| {
             a.calls
@@ -907,7 +907,7 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     let stored = catalog_shape
         .and_then(|sh| sh["relation"].as_str())
         .and_then(|id| a.indexes.base.get(id))
-        .map(|slots| slots.as_slice());
+        .map(|columns| columns.as_slice());
     // The form name(row) can name either a cast, a routine or a projected field.
     let lookup = Lookup::from(&*a);
     let mut chosen = type_or_exact(
@@ -934,17 +934,17 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     }
     if chosen.is_none()
         && let [name] = parts.as_slice()
-        && let Some(slots) = whole
-            .map(|r| r.slots.as_slice())
+        && let Some(columns) = whole
+            .map(|r| r.columns.as_slice())
             .or(shape.fields.as_deref())
             .or(stored)
     {
-        let mut fields = slots.iter().filter(|slot| slot.name == *name);
+        let mut fields = columns.iter().filter(|column| column.name == *name);
         if let Some(first) = fields.next() {
             if fields.next().is_some() {
                 return None;
             }
-            let ids = first.ids.clone();
+            let ids = first.source_ids.clone();
             a.read_fields(&ids, f, &parts, false, parameter)?;
             return Some(Some(
                 if whole.is_some() || parameter || shape.fields.is_some() {

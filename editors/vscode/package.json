@@ -60,7 +60,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Schemas to capture. Leave empty to capture all eligible schemas."
+          "description": "Schemas to capture. Linked routines from other schemas may also be included. Leave empty to capture all eligible schemas."
         },
         "postgresViz.excludeSchemas": {
           "type": "array",

@@ -1,4 +1,4 @@
-use super::{Range, Resolver, merge};
+use super::{Resolver, RowSource, merge};
 
 pub(super) struct Reference {
     pub ids: Vec<String>,
@@ -18,7 +18,7 @@ fn key(parts: &[&str]) -> Option<String> {
 pub(super) fn choose(
     a: &Resolver,
     parts: &[&str],
-    ranges: &[&Range],
+    row_sources: &[&RowSource],
     hits: usize,
     sql_ids: &[String],
 ) -> Option<Reference> {
@@ -28,7 +28,7 @@ pub(super) fn choose(
     let (&name, qual) = parts.split_last()?;
     let mut selected = None;
     if let Some(rows) = key(qual).as_deref().and_then(|k| vars.get(k)) {
-        if rows.is_empty() && (ranges.is_empty() || policy == "use_variable") {
+        if rows.is_empty() && (row_sources.is_empty() || policy == "use_variable") {
             return Some(Reference {
                 ids: vec![],
                 candidates: vec![],
@@ -41,22 +41,22 @@ pub(super) fn choose(
             let mut candidates = Vec::new();
             for row in rows {
                 let id = row.as_str();
-                let slots = a.indexes.base.get(id)?;
+                let columns = a.indexes.base.get(id)?;
                 let mut found = false;
-                for slot in slots.iter().filter(|s| s.name == name || name == "*") {
-                    merge(&mut ids, slot.ids.clone());
+                for column in columns.iter().filter(|s| s.name == name || name == "*") {
+                    merge(&mut ids, column.source_ids.clone());
                     found = true;
                 }
-                if !found && rows.len() == 1 && !slots.is_empty() {
+                if !found && rows.len() == 1 && !columns.is_empty() {
                     candidates.push(id.to_owned());
                 }
             }
             let record_hit = !ids.is_empty();
-            let sql_hit = ranges
+            let sql_hit = row_sources
                 .iter()
-                .any(|r| r.unknown || r.slots.iter().any(|s| s.name == name || name == "*"));
+                .any(|r| r.unknown || r.columns.iter().any(|s| s.name == name || name == "*"));
             if policy == "use_variable"
-                || ranges.is_empty()
+                || row_sources.is_empty()
                 || !sql_hit
                 || policy == "error" && !record_hit
             {
@@ -85,8 +85,8 @@ pub(super) fn choose(
         if current == 0 || policy == "use_variable" {
             let mut ids = Vec::new();
             for row in rows {
-                for slot in a.indexes.base.get(row.as_str())?.iter() {
-                    merge(&mut ids, slot.ids.clone());
+                for column in a.indexes.base.get(row.as_str())?.iter() {
+                    merge(&mut ids, column.source_ids.clone());
                 }
             }
             return Some(Reference {

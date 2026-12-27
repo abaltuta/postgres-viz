@@ -1,4 +1,4 @@
-export default async function commerce({ frame, doc, assert }) {
+export default async function commerce({ frame, doc, assert, pick }) {
   for (let i = 0; i < 150 && !frame.contentDocument.querySelector("nav button"); i++)
     await new Promise((resolve) => setTimeout(resolve, 10));
   const one = (selector) => doc.querySelector(selector);
@@ -179,4 +179,19 @@ export default async function commerce({ frame, doc, assert }) {
   for (let i=0;i<100 && one(".review-list");i++) await new Promise(r=>setTimeout(r,10));
   assert(!one(".review-list") && one("textarea").value==="DROP VIEW reporting.open_invoices;\n",
     "File selection should replace SQL and clear the previous review");
+
+  const invalid = new DataTransfer();
+  invalid.items.add(new File(["-- ", new Uint8Array([0xff])], "invalid.sql"));
+  file.files = invalid.files;
+  file.dispatchEvent(new Event("change"));
+  for (let i=0;i<100 && !one("#workspace").textContent.includes("UTF-8");i++)
+    await new Promise(r=>setTimeout(r,10));
+  assert(one("#workspace").textContent.includes("UTF-8") && one("textarea").value.startsWith("DROP VIEW"),
+    "Invalid UTF-8 must not silently replace SQL in the editor");
+
+  const local = await (await fetch("/examples/commerce/commerce.pgviz.json")).json();
+  await pick({ ...local, database: "local copy" });
+  find("nav button", "Migration review").click();
+  assert(!one("textarea") && one("#workspace").textContent.includes("postgres-viz open"),
+    "A local file must not send SQL to the previous snapshot's reviewer");
 }

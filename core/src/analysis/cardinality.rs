@@ -1,5 +1,5 @@
 use super::select_expr::merge_dependencies;
-use super::{Mode, Range, Resolver, Scope, Slot, calls, field, list, merge, names};
+use super::{Mode, ResolvedColumn, Resolver, RowSource, Scope, calls, field, list, merge, names};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,11 +28,11 @@ impl Rows {
     }
 }
 
-pub(super) fn mark_nullable(ranges: &mut [Range]) {
-    for range in ranges {
+pub(super) fn mark_nullable(row_sources: &mut [RowSource]) {
+    for row_source in row_sources {
         merge(
-            &mut range.cardinality.null_extension,
-            std::mem::take(&mut range.cardinality.existence),
+            &mut row_source.cardinality.null_extension,
+            std::mem::take(&mut row_source.cardinality.existence),
         );
     }
 }
@@ -53,21 +53,21 @@ fn nullable_walk(value: &Value, scope: &Scope, refs: &mut Vec<String>) -> Option
         return Some(());
     }
     if value.get("SelectStmt").is_some() {
-        // Correlated subqueries need nullable origins carried through slots.
+        // Correlated subqueries need nullable origins carried through resolved columns.
         return None;
     }
     if let Some(column) = value.get("ColumnRef") {
         let parts = names(&column["fields"]);
         let (&name, qualifier) = parts.split_last()?;
-        for ranges in scope.levels.iter().rev() {
-            let mut matching = ranges.iter().filter(|r| {
+        for row_sources in scope.levels.iter().rev() {
+            let mut matching = row_sources.iter().filter(|r| {
                 let grouped = match qualifier {
                     [] => true,
                     [table] => r.name == *table,
                     [schema, table] => r.schema == *schema && r.name == *table,
                     _ => false,
                 };
-                grouped && r.slots.iter().any(|slot| slot.name == name)
+                grouped && r.columns.iter().any(|column| column.name == name)
             });
             if let Some(found) = matching.next() {
                 if matching.next().is_some() {
@@ -79,9 +79,9 @@ fn nullable_walk(value: &Value, scope: &Scope, refs: &mut Vec<String>) -> Option
         }
         // A whole-row null check can also observe a missing lateral row.
         if qualifier.is_empty()
-            && let Some(range) = scope.levels.iter().rev().flatten().find(|r| r.name == name)
+            && let Some(row_source) = scope.levels.iter().rev().flatten().find(|r| r.name == name)
         {
-            merge(refs, range.cardinality.null_extension.clone());
+            merge(refs, row_source.cardinality.null_extension.clone());
         }
         return Some(());
     }
@@ -102,25 +102,25 @@ pub(super) fn sublink(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Vec<
     if !matches!(kind, "EXISTS_SUBLINK" | "EXPR_SUBLINK" | "ARRAY_SUBLINK") {
         return None;
     }
-    let (slots, rows) = a.select_with_rows(&n["subselect"]["SelectStmt"], scope)?;
+    let (columns, rows) = a.select_with_rows(&n["subselect"]["SelectStmt"], scope)?;
     if kind == "EXISTS_SUBLINK" {
         return Some(rows.existence);
     }
-    if slots.iter().any(|slot| slot.name.is_empty()) {
+    if columns.iter().any(|column| column.name.is_empty()) {
         let mut ids = Vec::new();
-        for slot in slots {
-            merge(&mut ids, slot.ids);
+        for column in columns {
+            merge(&mut ids, column.source_ids);
         }
         if kind == "ARRAY_SUBLINK" {
             merge(&mut ids, rows.ordering);
         }
         return Some(ids);
     }
-    let [slot] = slots.as_slice() else {
+    let [column] = columns.as_slice() else {
         return None;
     };
-    super::composite::remember_sublink(a, n, slot);
-    let mut ids = slot.ids.clone();
+    super::composite::remember_sublink(a, n, column);
+    let mut ids = column.source_ids.clone();
     if kind == "ARRAY_SUBLINK" {
         merge(&mut ids, rows.ordering);
     }
@@ -231,10 +231,10 @@ fn shape(a: &Resolver, call: &Value, scope: Option<&Scope>) -> FunctionShape {
     FunctionShape::Unknown
 }
 
-pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Option<Range> {
+pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Option<RowSource> {
     let funcs = list(&n["functions"]);
-    let mut range = Range::default();
-    let slots = Arc::make_mut(&mut range.slots);
+    let mut row_source = RowSource::default();
+    let columns = Arc::make_mut(&mut row_source.columns);
     let mut unknown_width = false;
     for (i, function) in funcs.iter().enumerate() {
         let [expr, definitions] = list(&function["List"]["items"]) else {
@@ -243,7 +243,7 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
         let call = expr.get("FuncCall")?;
         let name = names(&call["funcname"]).last()?.to_string();
         if i == 0 {
-            range.name = name.clone();
+            row_source.name = name.clone();
         }
         let ids = a.expr(expr, s)?;
         let series = a.mode == Mode::View && proven_series(a, call);
@@ -251,7 +251,7 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
         if a.mode == Mode::View
             && (series || form == FunctionShape::Set || form == FunctionShape::Aggregate)
         {
-            merge(&mut range.cardinality.existence, ids.clone());
+            merge(&mut row_source.cardinality.existence, ids.clone());
         } else if a.mode == Mode::View && form == FunctionShape::Unknown && !ids.is_empty() {
             // Width and cardinality are independent. If the function could
             // return a set, do not claim a native view result without proof.
@@ -266,10 +266,10 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
                 return None;
             }
             for col in cols {
-                slots.push(Slot {
+                columns.push(ResolvedColumn {
                     name: field(&col["ColumnDef"], "colname").into(),
-                    ids: Vec::new(),
-                    ..Slot::default()
+                    source_ids: Vec::new(),
+                    ..ResolvedColumn::default()
                 });
             }
         } else if series
@@ -293,30 +293,30 @@ pub(super) fn range_function(a: &mut Resolver, n: &Value, s: &mut Scope) -> Opti
             } else {
                 name
             };
-            slots.push(Slot {
+            columns.push(ResolvedColumn {
                 name,
-                ids: if series { ids } else { Vec::new() },
-                ..Slot::default()
+                source_ids: if series { ids } else { Vec::new() },
+                ..ResolvedColumn::default()
             });
         } else {
             unknown_width = true;
         }
     }
     let aliases = names(&n["alias"]["colnames"]);
-    let known_outputs = slots.len();
+    let known_outputs = columns.len();
     if n["ordinality"] == true && (!unknown_width || aliases.len() <= known_outputs) {
-        slots.push(Slot {
+        columns.push(ResolvedColumn {
             name: "ordinality".into(),
-            ids: Vec::new(),
-            ..Slot::default()
+            source_ids: Vec::new(),
+            ..ResolvedColumn::default()
         });
     }
     if unknown_width {
-        slots.resize_with(aliases.len().max(slots.len()), Slot::default);
+        columns.resize_with(aliases.len().max(columns.len()), ResolvedColumn::default);
     }
-    range.unknown = unknown_width;
-    range.cardinality.count = range.cardinality.existence.clone();
-    Some(range)
+    row_source.unknown = unknown_width;
+    row_source.cardinality.count = row_source.cardinality.existence.clone();
+    Some(row_source)
 }
 
 fn literal_scalar_array(call: &Value) -> bool {
@@ -327,7 +327,7 @@ fn literal_scalar_array(call: &Value) -> bool {
     !items.is_empty() && items.iter().all(|v| v.get("A_Const").is_some())
 }
 
-pub(super) fn xml_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Range> {
+pub(super) fn xml_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<RowSource> {
     let mut ids = a.expr(&n["docexpr"], scope)?;
     merge(&mut ids, a.expr(&n["rowexpr"], scope)?);
     for namespace in list(&n["namespaces"]) {
@@ -336,7 +336,7 @@ pub(super) fn xml_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Ra
             a.expr(&namespace["RangeTableFuncNs"]["ns_uri"], scope)?,
         );
     }
-    let mut slots = Vec::new();
+    let mut columns = Vec::new();
     for column in list(&n["columns"]) {
         let col = column.get("RangeTableFuncCol")?;
         let mut values = Vec::new();
@@ -345,25 +345,25 @@ pub(super) fn xml_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Ra
             merge(&mut values, a.expr(&col["coldefexpr"], scope)?);
             merge(&mut values, a.expr(&col["colexpr"], scope)?);
         }
-        slots.push(Slot {
+        columns.push(ResolvedColumn {
             name: field(col, "colname").to_owned(),
-            ids: values,
-            ..Slot::default()
+            source_ids: values,
+            ..ResolvedColumn::default()
         });
     }
-    Some(Range {
+    Some(RowSource {
         name: "xmltable".into(),
-        slots: Arc::new(slots),
+        columns: Arc::new(columns),
         cardinality: Rows {
             existence: ids.clone(),
             count: ids,
             ..Rows::default()
         },
-        ..Range::default()
+        ..RowSource::default()
     })
 }
 
-pub(super) fn json_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<Range> {
+pub(super) fn json_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<RowSource> {
     let mut ids = a.expr(&n["context_item"]["raw_expr"], scope)?;
     merge(&mut ids, a.expr(&n["pathspec"]["string"], scope)?);
     let mut passing = BTreeMap::new();
@@ -374,20 +374,20 @@ pub(super) fn json_table(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<R
     merge(&mut ids, json_path_inputs(n, &passing));
     let mut common = ids.clone();
     merge(&mut common, a.expr(&n["on_error"]["expr"], scope)?);
-    let mut range = Range {
+    let mut row_source = RowSource {
         name: "json_table".into(),
         cardinality: Rows {
             existence: ids,
             ..Rows::default()
         },
-        ..Range::default()
+        ..RowSource::default()
     };
-    json_columns(a, n, scope, &passing, &common, &mut range)?;
+    json_columns(a, n, scope, &passing, &common, &mut row_source)?;
     merge(
-        &mut range.cardinality.count,
-        range.cardinality.existence.clone(),
+        &mut row_source.cardinality.count,
+        row_source.cardinality.existence.clone(),
     );
-    Some(range)
+    Some(row_source)
 }
 
 fn json_columns(
@@ -396,16 +396,16 @@ fn json_columns(
     scope: &Scope,
     passing: &BTreeMap<&str, Vec<String>>,
     common: &[String],
-    out: &mut Range,
+    out: &mut RowSource,
 ) -> Option<()> {
     for column in list(&n["columns"]) {
         let col = column.get("JsonTableColumn")?;
         let kind = field(col, "coltype");
         if kind == "JTC_FOR_ORDINALITY" {
-            Arc::make_mut(&mut out.slots).push(Slot {
+            Arc::make_mut(&mut out.columns).push(ResolvedColumn {
                 name: field(col, "name").into(),
-                ids: Vec::new(),
-                ..Slot::default()
+                source_ids: Vec::new(),
+                ..ResolvedColumn::default()
             });
             continue;
         }
@@ -421,10 +421,10 @@ fn json_columns(
             json_columns(a, col, scope, passing, &ids, out)?;
             merge(&mut out.cardinality.count, path_ids);
         } else {
-            Arc::make_mut(&mut out.slots).push(Slot {
+            Arc::make_mut(&mut out.columns).push(ResolvedColumn {
                 name: field(col, "name").into(),
-                ids,
-                ..Slot::default()
+                source_ids: ids,
+                ..ResolvedColumn::default()
             });
         }
     }
@@ -592,22 +592,22 @@ pub(super) fn finalize(
     a: &Resolver,
     n: &Value,
     s: &Scope,
-    slots: &[Slot],
+    columns: &[ResolvedColumn],
     clauses: Clauses,
 ) -> Option<Rows> {
     let mut rows = Rows {
         ordering: clauses.sort,
         ..Rows::default()
     };
-    let ranges = s.levels.last()?;
+    let row_sources = s.levels.last()?;
     let filters = nullable_refs(&n["whereClause"], s)?;
     let input_existence = || {
-        ranges
+        row_sources
             .iter()
             .flat_map(|r| &r.cardinality.existence)
             .chain(&filters)
     };
-    let input_count = || ranges.iter().flat_map(|r| &r.cardinality.count);
+    let input_count = || row_sources.iter().flat_map(|r| &r.cardinality.count);
     let aggregate = |expr| contains_local_aggregate(a, s, expr);
     let single_group = list(&n["groupClause"]).is_empty()
         && (!n["havingClause"].is_null()
@@ -621,7 +621,7 @@ pub(super) fn finalize(
     let mut expands = false;
     let mut aggregate_target = false;
     if !list(&n["targetList"]).is_empty() {
-        if list(&n["targetList"]).len() != slots.len() {
+        if list(&n["targetList"]).len() != columns.len() {
             if list(&n["targetList"])
                 .iter()
                 .any(|t| can_expand(a, s, &t["ResTarget"]["val"]))
@@ -629,10 +629,10 @@ pub(super) fn finalize(
                 return None;
             }
         } else {
-            for (target, slot) in list(&n["targetList"]).iter().zip(slots) {
+            for (target, column) in list(&n["targetList"]).iter().zip(columns) {
                 let expr = &target["ResTarget"]["val"];
                 if can_expand(a, s, expr) {
-                    merge(&mut rows.existence, slot.ids.clone());
+                    merge(&mut rows.existence, column.source_ids.clone());
                     aggregate_target |= aggregate(expr);
                     expands = true;
                 }
@@ -651,7 +651,10 @@ pub(super) fn finalize(
     let distinct = list(&n["distinctClause"]);
     if !fixed && matches!(distinct, [item] if item.as_object().is_some_and(|node| node.is_empty()))
     {
-        merge_dependencies(&mut rows.count, slots.iter().flat_map(|slot| &slot.ids));
+        merge_dependencies(
+            &mut rows.count,
+            columns.iter().flat_map(|column| &column.source_ids),
+        );
     }
     merge(&mut rows.count, clauses.group);
     merge(&mut rows.existence, clauses.limit);
@@ -748,19 +751,19 @@ mod tests {
 
     #[test]
     fn optional_range_affects_count_and_filters_but_not_plain_existence() {
-        let mut optional = Range {
+        let mut optional = RowSource {
             name: "optional".into(),
-            slots: Arc::new(vec![Slot {
+            columns: Arc::new(vec![ResolvedColumn {
                 name: "constant_value".into(),
-                ids: Vec::new(),
-                ..Slot::default()
+                source_ids: Vec::new(),
+                ..ResolvedColumn::default()
             }]),
             cardinality: Rows {
                 existence: vec!["input".into()],
                 count: vec!["input".into()],
                 ..Rows::default()
             },
-            ..Range::default()
+            ..RowSource::default()
         };
         mark_nullable(std::slice::from_mut(&mut optional));
         assert!(optional.cardinality.existence.is_empty());

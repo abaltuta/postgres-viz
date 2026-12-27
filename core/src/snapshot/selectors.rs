@@ -132,6 +132,11 @@ pub(super) fn column_names(
     selector: &str,
     worker: &std::path::Path,
 ) -> Result<[String; 3], String> {
-    qualified(selector, &mut Parser::with_worker(0, worker))
-        .ok_or_else(|| "--column expects a SQL-qualified schema.table.column".into())
+    let mut parser = Parser::with_worker(0, worker);
+    qualified(selector, &mut parser).ok_or_else(|| {
+        parser
+            .failure
+            .unwrap_or("--column expects a SQL-qualified schema.table.column")
+            .into()
+    })
 }

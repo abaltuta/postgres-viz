@@ -447,7 +447,7 @@ UNION ALL SELECT 'edge',jsonb_build_object('id',f.id||':'||(k.pos-1),'kind','fk'
   'target','c'||f.confrelid||'_'||f.confkey[k.pos],'constraintId',f.id,'position',k.pos,'provenance','catalog')
   FROM fk f CROSS JOIN LATERAL unnest(f.conkey) WITH ORDINALITY AS k(att,pos)
 ), column_lines AS (
-  -- Keep the positional layout in sync with Rows::add_batch in Rust.
+  -- Keep the positional layouts in sync with Rows::add_json in Rust.
   SELECT json_build_array('c'||attrelid||'_'||attnum,'r'||attrelid,attname,typename,attnum,atttypid::text)::text AS line,
     row_number() OVER () AS ordinal FROM cols
 ), edge_lines AS (

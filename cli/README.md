@@ -8,6 +8,8 @@ The `postgres-viz` CLI depends on `postgres-viz-core`. Library callers can pass 
 
 Pass the path to a matching `postgres-viz` executable as the final argument to `scan` and `snapshot::read_query`. Some offline column selectors need PostgreSQL parsing too. A separate worker executable can also dispatch `__native-parser` to `postgres_viz_core::parser_worker()` and reserve stdin and stdout for its protocol. Parsing stays in a killable child process.
 
+`snapshot::read_query` validates the snapshot before the viewer starts. Use `query.review(sql)` for one migration. For a server or editor, keep one `query.reviewer()` per loaded snapshot to reuse its index and fingerprint. Replace it when the snapshot changes. The HTTP review endpoint receives only SQL and always uses the snapshot loaded by the server.
+
 ## Build and run
 
 Run these commands from the repository root. The default build places the Rust CLI in `dist/`. Building the viewer needs the repository's Node and pnpm versions. The Rust build needs a C compiler and libclang for the PostgreSQL parser bindings.

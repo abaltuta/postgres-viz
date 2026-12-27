@@ -398,6 +398,20 @@ fn fixture(name: &str, explicit_not_null: &[(&str, &str, &str)]) {
             assert!(rows(&filtered, "objects").iter().any(
                 |o| o["schema"] == "billing" && field(o, "name").starts_with("invoice_total(")
             ));
+            let excluded = db.scan(
+                &subset,
+                &[
+                    "--schema",
+                    "reporting",
+                    "--exclude-schema",
+                    "billing",
+                    "--exclude-schema",
+                    "reporting",
+                ],
+            );
+            let objects = rows(&excluded, "objects");
+            assert!(objects.iter().any(|o| o["schema"] == "reporting"));
+            assert!(objects.iter().all(|o| o["schema"] != "billing"));
         }
         _ => {}
     }
@@ -588,11 +602,14 @@ fn simple_views_propagate_worker_failure_and_timeout() {
         let client = connect(&db.url, |name| std::env::var_os(name)).unwrap();
         postgres_viz_core::scan(client, &[], &[], true, &worker).unwrap_err()
     };
-    assert_eq!(scan(), "this capture requires unsupported SQL analysis");
-    std::fs::write(&worker, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    assert_eq!(scan(), "cannot start parser worker");
+    // SqlScan needs both the syntax tree and the token line.
+    std::fs::write(&worker, "#!/bin/sh\nread -r request\necho null\n").unwrap();
     std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(scan(), "parser worker communication failed");
+    std::fs::write(&worker, "#!/bin/sh\nexec sleep 30\n").unwrap();
     let start = std::time::Instant::now();
-    assert_eq!(scan(), "this capture requires unsupported SQL analysis");
+    assert_eq!(scan(), "parser worker timed out after 5 seconds");
     assert!((5..30).contains(&start.elapsed().as_secs()));
 }
 

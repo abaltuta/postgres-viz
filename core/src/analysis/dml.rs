@@ -1,4 +1,6 @@
-use super::{Mode, Range, Resolver, Scope, Slot, calls, field, list, names, standard};
+use super::{
+    Mode, ResolvedColumn, Resolver, RowSource, Scope, calls, field, list, names, standard,
+};
 use serde_json::Value;
 
 impl Resolver<'_, '_> {
@@ -18,20 +20,32 @@ impl Resolver<'_, '_> {
         }
         Some(())
     }
-    fn targets(&mut self, kind: &str, rel: &str, cols: &[Slot], list_value: &Value) -> Option<()> {
+    fn targets(
+        &mut self,
+        kind: &str,
+        rel: &str,
+        cols: &[ResolvedColumn],
+        list_value: &Value,
+    ) -> Option<()> {
         self.table_use(kind, rel);
         for item in list(list_value) {
             let t = &item["ResTarget"];
             let name = field(t, "name");
             if let Some(col) = cols.iter().find(|x| x.name == name) {
-                for id in &col.ids {
+                for id in &col.source_ids {
                     self.write_column(kind, rel, id, Some(t))?;
                 }
             }
         }
         Some(())
     }
-    fn inserts(&mut self, rel: &str, cols: &[Slot], targets: &Value, width: usize) -> Option<()> {
+    fn inserts(
+        &mut self,
+        rel: &str,
+        cols: &[ResolvedColumn],
+        targets: &Value,
+        width: usize,
+    ) -> Option<()> {
         if !list(targets).is_empty() {
             return self.targets("inserts", rel, cols, targets);
         }
@@ -45,11 +59,11 @@ impl Resolver<'_, '_> {
             return Some(());
         }
         for col in &cols[..width] {
-            self.write_column("inserts", rel, col.ids.first()?, None)?;
+            self.write_column("inserts", rel, col.source_ids.first()?, None)?;
         }
         Some(())
     }
-    fn conflict(&mut self, n: &Value, s: &Scope, target: &Range, rel: &str) -> Option<()> {
+    fn conflict(&mut self, n: &Value, s: &Scope, target: &RowSource, rel: &str) -> Option<()> {
         let infer = &n["infer"];
         if let Some(name) = infer["conname"].as_str() {
             let mut ids = Vec::new();
@@ -76,13 +90,13 @@ impl Resolver<'_, '_> {
         }
         for item in list(&infer["indexElems"]) {
             let e = &item["IndexElem"];
-            if let Some(slot) = target.slots.iter().find(|c| c.name == field(e, "name")) {
+            if let Some(column) = target.columns.iter().find(|c| c.name == field(e, "name")) {
                 let loc = serde_json::json!({"location":e["location"].as_i64().unwrap_or(-1)});
-                self.read_ids(&slot.ids, &loc, &[&slot.name])?;
+                self.read_ids(&column.source_ids, &loc, &[&column.name])?;
             }
         }
         if !list(&n["targetList"]).is_empty() {
-            self.targets("updates", rel, &target.slots, &n["targetList"])?;
+            self.targets("updates", rel, &target.columns, &n["targetList"])?;
         }
         self.expr(infer, s)?;
         let mut cs = s.clone();
@@ -100,7 +114,11 @@ impl Resolver<'_, '_> {
         self.expr(&n["whereClause"], &cs)?;
         Some(())
     }
-    pub(super) fn stmt_slots(&mut self, v: &Value, parent: &Scope) -> Option<Vec<Slot>> {
+    pub(super) fn stmt_columns(
+        &mut self,
+        v: &Value,
+        parent: &Scope,
+    ) -> Option<Vec<ResolvedColumn>> {
         let Some((tag, n)) = v.as_object().and_then(|o| o.iter().next()) else {
             return Some(Vec::new());
         };
@@ -116,14 +134,14 @@ impl Resolver<'_, '_> {
         }
         .filter(|o| self.mode != Mode::Standard || self.catalog_relations.contains(field(o, "id")));
         let rel = obj.map_or("", |o| field(o, "id"));
-        let base = Range {
+        let base = RowSource {
             name: rv["alias"]["aliasname"].as_str().unwrap_or(name).into(),
             schema: if rv["alias"].is_null() {
                 obj.map_or("", |o| field(o, "schema")).into()
             } else {
                 "".into()
             },
-            slots: self.indexes.base.get(rel).cloned().unwrap_or_default(),
+            columns: self.indexes.base.get(rel).cloned().unwrap_or_default(),
             system: obj
                 .is_some_and(|o| matches!(field(o, "kind"), "table" | "matview" | "foreign")),
             unknown: obj.is_none(),
@@ -135,14 +153,14 @@ impl Resolver<'_, '_> {
                 .copied()
                 .unwrap_or_default()
                 .into(),
-            ..Range::default()
+            ..RowSource::default()
         };
         let mut s = parent.child();
         self.with(n, &mut s)?;
         match tag.as_str() {
             "InsertStmt" => {
-                let source = self.stmt_slots(&n["selectStmt"], &s)?;
-                self.inserts(rel, &base.slots, &n["cols"], source.len())?;
+                let source = self.stmt_columns(&n["selectStmt"], &s)?;
+                self.inserts(rel, &base.columns, &n["cols"], source.len())?;
                 self.expr(&n["cols"], &s)?;
                 s.levels.last_mut()?.push(base.clone());
                 if let Some(c) = n.get("onConflictClause") {
@@ -152,26 +170,26 @@ impl Resolver<'_, '_> {
             "UpdateStmt" | "DeleteStmt" | "MergeStmt" => {
                 s.levels.last_mut()?.push(base.clone());
                 for f in list(&n["fromClause"]).iter().chain(list(&n["usingClause"])) {
-                    self.range(f, &mut s)?;
+                    self.row_source(f, &mut s)?;
                 }
                 match tag.as_str() {
                     "UpdateStmt" => {
-                        self.targets("updates", rel, &base.slots, &n["targetList"])?;
+                        self.targets("updates", rel, &base.columns, &n["targetList"])?;
                         self.expr(&n["targetList"], &s)?;
                     }
                     "DeleteStmt" => self.table_use("deletes", rel),
                     _ => {
                         let split = s.levels.last()?.len();
-                        self.range(&n["sourceRelation"], &mut s)?;
+                        self.row_source(&n["sourceRelation"], &mut s)?;
                         self.expr(&n["joinCondition"], &s)?;
                         for item in list(&n["mergeWhenClauses"]) {
                             let w = &item["MergeWhenClause"];
                             let mut arm = s.clone();
-                            let ranges = arm.levels.last_mut()?;
+                            let row_sources = arm.levels.last_mut()?;
                             match field(w, "matchKind") {
-                                "MERGE_WHEN_NOT_MATCHED_BY_SOURCE" => ranges.truncate(split),
+                                "MERGE_WHEN_NOT_MATCHED_BY_SOURCE" => row_sources.truncate(split),
                                 "MERGE_WHEN_NOT_MATCHED_BY_TARGET" => {
-                                    ranges.drain(..split);
+                                    row_sources.drain(..split);
                                 }
                                 _ => {}
                             }
@@ -181,17 +199,17 @@ impl Resolver<'_, '_> {
                                     self.expr(&w["values"], &arm)?;
                                     self.inserts(
                                         rel,
-                                        &base.slots,
+                                        &base.columns,
                                         &Value::Null,
                                         list(&w["values"]).len(),
                                     )?;
                                     continue;
                                 }
                                 "CMD_INSERT" => {
-                                    self.targets("inserts", rel, &base.slots, &w["targetList"])?
+                                    self.targets("inserts", rel, &base.columns, &w["targetList"])?
                                 }
                                 "CMD_UPDATE" => {
-                                    self.targets("updates", rel, &base.slots, &w["targetList"])?
+                                    self.targets("updates", rel, &base.columns, &w["targetList"])?
                                 }
                                 "CMD_DELETE" => self.table_use("deletes", rel),
                                 _ => {}
@@ -218,9 +236,9 @@ impl Resolver<'_, '_> {
                     "reads"
                 };
                 self.table_use(kind, rel);
-                for column in names(&n["attlist"]) {
-                    if let Some(slot) = base.slots.iter().find(|c| c.name == column) {
-                        for id in &slot.ids {
+                for name in names(&n["attlist"]) {
+                    if let Some(column) = base.columns.iter().find(|c| c.name == name) {
+                        for id in &column.source_ids {
                             self.write_column(kind, rel, id, None)?;
                         }
                     }
@@ -263,7 +281,7 @@ impl Resolver<'_, '_> {
                 self.statement(item)?;
             }
         } else {
-            self.stmt_slots(v, &Scope::default())?;
+            self.stmt_columns(v, &Scope::default())?;
         }
         Some(())
     }

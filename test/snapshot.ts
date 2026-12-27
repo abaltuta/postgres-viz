@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { readSnapshot } from "../viewer/snapshot";
-import example from "./fixtures/commerce.pgviz.json";
+import quotedInvoices from "./fixtures/quoted-invoices.pgviz.json";
 import readerCases from "./fixtures/snapshot-reader-cases.json";
 import { SnapshotIndex } from "../viewer/snapshot-index";
 
-const fixture = readSnapshot(example);
+const fixture = readSnapshot(quotedInvoices);
 for (const tc of readerCases) {
   const input = structuredClone(fixture);
   input.diagnostics.unresolved = [
@@ -130,6 +130,12 @@ assert.deepEqual(
 assert.deepEqual(policyIndex.foreignKey("policy"), []);
 assert(policyIndex.columnReferences("a").some((edge) => edge.id === "policy-read"));
 assert(policyIndex.neighborhood("f", "incoming", 1).some(([edge]) => edge?.id === "policy-call"));
+// The function reads a column of t. Only grouped routes show it as a hit on t.
+assert.deepEqual(index.neighborhood("t", "incoming", 1), []);
+assert.deepEqual(
+  index.objectPairs.filter((pair) => pair.target === "t").map((pair) => pair.source),
+  ["f"],
+);
 assert.deepEqual(
   index.neighborhood("a", "incoming", 2).map((path) => path.map((edge) => edge.id)),
   [["reads"], ["reads", "calls"]],

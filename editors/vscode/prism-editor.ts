@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
-import { readSnapshot, type Snapshot } from "../../viewer/snapshot";
+import { readSnapshotBytes, type Snapshot } from "../../viewer/snapshot";
 import { capturedEvidence, openEvidence } from "./source";
 
 export const PRISM_EDITOR = "postgresViz.prism";
@@ -105,8 +105,7 @@ export class PrismEditor implements vscode.CustomReadonlyEditorProvider {
 
       let next: Snapshot;
       try {
-        const text = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
-        next = readSnapshot(JSON.parse(text));
+        next = readSnapshotBytes(await vscode.workspace.fs.readFile(uri));
       } catch (error) {
         if (!disposed && requestedRevision === revision) {
           current = undefined;

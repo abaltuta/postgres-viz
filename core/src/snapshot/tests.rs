@@ -2,7 +2,7 @@ use super::query::find;
 use super::*;
 use serde_json::{Value, json};
 
-const COMMERCE: &[u8] = include_bytes!("../../../test/fixtures/commerce.pgviz.json");
+const QUOTED_INVOICES: &[u8] = include_bytes!("../../../test/fixtures/quoted-invoices.pgviz.json");
 
 fn read_query(bytes: &[u8]) -> Result<Query<'_>, String> {
     super::read_query(bytes, std::path::Path::new(""))
@@ -10,7 +10,7 @@ fn read_query(bytes: &[u8]) -> Result<Query<'_>, String> {
 
 #[test]
 fn repeated_reviews_share_only_the_snapshot() {
-    let query = read_query(COMMERCE).unwrap();
+    let query = read_query(QUOTED_INVOICES).unwrap();
     let reviewer = query.reviewer();
     let sql = r#"ALTER TABLE billing."Invoices" ALTER COLUMN amount TYPE integer"#;
     let expected = query.review(sql).unwrap();
@@ -32,7 +32,7 @@ fn repeated_reviews_share_only_the_snapshot() {
 
 #[test]
 fn review_prefers_confirmed_paths_at_the_same_depth() {
-    let mut snapshot: Value = serde_json::from_slice(COMMERCE).unwrap();
+    let mut snapshot: Value = serde_json::from_slice(QUOTED_INVOICES).unwrap();
     snapshot["objects"] = json!([
         {"id":"t","kind":"table","name":"t","schema":"s"},
         {"id":"a","kind":"view","name":"a","schema":"s"},
@@ -81,8 +81,58 @@ fn refs(
 }
 
 #[test]
+fn ambiguous_column_labels_round_trip_by_id_only() {
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
+    snapshot["objects"][3]["name"] = json!("amount");
+    let selector = r#"billing."Invoices".amount"#;
+    assert_eq!(
+        find(&snapshot, "amount").unwrap(),
+        format!("column\t{selector}\nconstraint\t{selector}\n")
+    );
+    snapshot["columns"][1]["name"] = json!("amount");
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let query = read_query(&bytes).unwrap();
+    assert_eq!(
+        query.refs(selector, true, "incoming", 1, true).unwrap_err(),
+        r#"ambiguous column label "billing.\"Invoices\".amount""#
+    );
+    let found = query.find("amount").unwrap();
+    assert_eq!(
+        found,
+        format!("column\t@id:\"a\"\ncolumn\t@id:\"b\"\nconstraint\t{selector}\n")
+    );
+    for (line, id) in found.lines().zip(["a", "b"]) {
+        let selector = line.split_once('\t').unwrap().1;
+        let report = query
+            .impact(selector, true, "incoming", None, true, Default::default())
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&report).unwrap()["column"]["id"],
+            id
+        );
+    }
+}
+
+#[test]
+fn control_characters_stay_escaped_in_find_and_refs_text() {
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
+    for name in ["total\u{7}", "total\npaid"] {
+        snapshot["columns"][0]["name"] = json!(name);
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let query = read_query(&bytes).unwrap();
+        let found = query.find(name).unwrap();
+        let escaped = serde_json::to_string(&format!(r#"billing."Invoices"."{name}""#)).unwrap();
+        assert_eq!(found, format!("column\t@{escaped}\n"));
+        let selector = found.trim_end().split_once('\t').unwrap().1;
+        let report = query.refs(selector, true, "incoming", 1, false).unwrap();
+        assert_eq!(report.lines().next(), Some(escaped.as_str()));
+        assert!(report.lines().nth(1).unwrap().contains(&escaped));
+    }
+}
+
+#[test]
 fn column_lookup_prefers_exact_names_before_clipping_at_utf8_boundaries() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     let prefix = "a".repeat(62);
     snapshot["columns"][0]["name"] = json!(format!("{prefix}é"));
     snapshot["columns"][1]["name"] = json!(prefix);
@@ -96,7 +146,7 @@ fn column_lookup_prefers_exact_names_before_clipping_at_utf8_boundaries() {
 
 #[test]
 fn column_lookup_clips_each_qualified_identifier() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     let name = "a".repeat(63);
     snapshot["objects"][0]["schema"] = json!(name);
     snapshot["objects"][0]["name"] = json!(name);
@@ -107,7 +157,7 @@ fn column_lookup_clips_each_qualified_identifier() {
 
 #[test]
 fn quoted_selectors_preserve_embedded_quotes_and_report_ambiguity() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["objects"][0]["name"] = json!("A\"B");
     snapshot["objects"]
         .as_array_mut()
@@ -129,14 +179,14 @@ fn quoted_selectors_preserve_embedded_quotes_and_report_ambiguity() {
 
 #[test]
 fn column_lookup_decodes_unicode_escape_literals() {
-    let s = read(COMMERCE).unwrap();
+    let s = read(QUOTED_INVOICES).unwrap();
     let col = r#"billing."Invoices".U&"!006demo" UESCAPE E'!'"#;
     assert!(refs(&s, col, true, "incoming", 1, true).is_ok());
 }
 
 #[test]
 fn all_readers_reject_invalid_json_extensions() {
-    let base = std::str::from_utf8(COMMERCE).unwrap();
+    let base = std::str::from_utf8(QUOTED_INVOICES).unwrap();
     for extension in [
         r#""\ud800""#.to_owned(),
         r#""\udfff""#.to_owned(),
@@ -147,11 +197,10 @@ fn all_readers_reject_invalid_json_extensions() {
         let bytes = input.as_bytes();
         let error = read(bytes).unwrap_err();
         assert!(error.starts_with("invalid snapshot JSON:"));
-        assert_eq!(validate_for_open(bytes).unwrap_err(), error);
         assert_eq!(read_query(bytes).err().unwrap(), error);
         assert_eq!(read_structure(bytes).err().unwrap(), error);
         assert_eq!(
-            diff(COMMERCE, bytes, false, false, false).unwrap_err(),
+            diff(QUOTED_INVOICES, bytes, false, false, false).unwrap_err(),
             "invalid after snapshot"
         );
     }
@@ -173,29 +222,28 @@ fn malformed_json_is_rejected_and_valid_unicode_extensions_are_ignored() {
                 .starts_with("invalid snapshot JSON:")
         );
     }
-    let base = std::str::from_utf8(COMMERCE).unwrap();
+    let base = std::str::from_utf8(QUOTED_INVOICES).unwrap();
     let escaped_key = base.replace(r#""id""#, r#""\u0069d""#);
     assert_eq!(
         read(escaped_key.as_bytes()).unwrap(),
-        read(COMMERCE).unwrap()
+        read(QUOTED_INVOICES).unwrap()
     );
     let input = base.replace(
         r#""commerce""#,
         r#""\ud83d\udca1東京","ignored":{"ok":[true,42]}"#,
     );
-    let mut expected = read(COMMERCE).unwrap();
+    let mut expected = read(QUOTED_INVOICES).unwrap();
     expected["database"] = json!("💡東京");
     assert_eq!(read(input.as_bytes()).unwrap(), expected);
 }
 
 #[test]
-fn open_validation_matches_the_owned_reader() {
-    assert!(validate_for_open(br#"{"graph":{}}"#).is_err());
-    let escaped = std::str::from_utf8(COMMERCE)
+fn query_validation_matches_the_owned_reader() {
+    let escaped = std::str::from_utf8(QUOTED_INVOICES)
         .unwrap()
         .replace("\"commerce\"", r#""a\ud800b""#);
     for bytes in [
-        COMMERCE,
+        QUOTED_INVOICES,
         escaped.as_bytes(),
         b"{}x",
         b"[]",
@@ -203,10 +251,10 @@ fn open_validation_matches_the_owned_reader() {
         b"\xff",
         br#"{"graph":{}}"#,
     ] {
-        assert_eq!(validate_for_open(bytes), read(bytes).map(|_| ()));
+        assert_eq!(read_query(bytes).map(|_| ()), read(bytes).map(|_| ()));
     }
 
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     let edge = &mut snapshot["relationships"][0];
     *edge = Value::Array(
         Record::Relationship.fields()[..5]
@@ -216,14 +264,14 @@ fn open_validation_matches_the_owned_reader() {
     );
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     assert_eq!(
-        validate_for_open(&bytes).unwrap_err(),
+        read_query(&bytes).err().unwrap(),
         "invalid snapshot: relationships: item 0: expected an object"
     );
 }
 
 #[test]
 fn nested_validation_preserves_field_order_and_error_paths() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["diagnostics"]["unresolved"] = json!([{
         "ownerId": "a", "identifier": "x", "reason": "unknown", "snippet": "",
         "candidateIds": ["a", 1]
@@ -232,7 +280,7 @@ fn nested_validation_preserves_field_order_and_error_paths() {
     let check = |snapshot: &Value, message: &str| {
         assert_eq!(validate(snapshot).unwrap_err(), message);
         let bytes = serde_json::to_vec(snapshot).unwrap();
-        assert_eq!(validate_for_open(&bytes).unwrap_err(), message);
+        assert_eq!(read_query(&bytes).err().unwrap(), message);
     };
     check(
         &snapshot,
@@ -247,7 +295,7 @@ fn nested_validation_preserves_field_order_and_error_paths() {
 
 #[test]
 fn safe_integer_fields_use_correctly_rounded_float64_values() {
-    let s = std::str::from_utf8(COMMERCE).unwrap();
+    let s = std::str::from_utf8(QUOTED_INVOICES).unwrap();
     let close = s.replace("\"version\": 1", "\"version\": 1.00000000000000009");
     assert_eq!(read(close.as_bytes()).unwrap()["version"], 1);
     let fractional = s.replace("\"version\": 1", "\"version\": 15.000000000000001");
@@ -259,7 +307,7 @@ fn safe_integer_fields_use_correctly_rounded_float64_values() {
 
 #[test]
 fn column_positions_are_unique_per_owner_in_any_row_order() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["columns"] = json!([
         {"id":"a","objectId":"r1","name":"a","type":"int","position":1},
         {"id":"b","objectId":"r1","name":"b","type":"int","position":2},
@@ -286,7 +334,7 @@ fn column_positions_are_unique_per_owner_in_any_row_order() {
 
 #[test]
 fn json_selectors_round_trip_through_find_refs_and_impact() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["objects"].as_array_mut().unwrap().extend([
         json!({"id":"a\u{7}💡", "schema":"s","name":"duplicate","kind":"table"}),
         json!({"id":"z", "schema":"s","name":"duplicate","kind":"view"}),
@@ -317,7 +365,7 @@ fn json_selectors_round_trip_through_find_refs_and_impact() {
 
 #[test]
 fn selectors_reject_non_json_literals() {
-    let s = read(COMMERCE).unwrap();
+    let s = read(QUOTED_INVOICES).unwrap();
     for literal in [
         "'f'",
         "`f`",
@@ -352,7 +400,7 @@ fn selectors_reject_non_json_literals() {
 
 #[test]
 fn find_uses_unicode_15_case_folding() {
-    let mut renamed = read(COMMERCE).unwrap();
+    let mut renamed = read(QUOTED_INVOICES).unwrap();
     renamed["objects"][0]["name"] = json!("\u{a7cb}");
     assert_eq!(
         find(&renamed, "\u{0264}").unwrap(),
@@ -413,7 +461,7 @@ fn shared_reader_cases() {
     ))
     .unwrap();
     for case in cases {
-        let mut fixture: Value = serde_json::from_slice(COMMERCE).unwrap();
+        let mut fixture: Value = serde_json::from_slice(QUOTED_INVOICES).unwrap();
         fixture["diagnostics"]["unresolved"] =
             json!([{"ownerId":"f","identifier":"x","reason":"unknown","snippet":"x"}]);
         let path: Vec<_> = case["path"].as_str().unwrap().split('.').collect();
@@ -444,7 +492,7 @@ fn shared_reader_cases() {
 
 #[test]
 fn find_and_traverse_commerce() {
-    let s = read(COMMERCE).unwrap();
+    let s = read(QUOTED_INVOICES).unwrap();
     assert_eq!(
         find(&s, "MEMO").unwrap(),
         "column\tbilling.\"Invoices\".memo\n"
@@ -471,7 +519,7 @@ fn find_and_traverse_commerce() {
 
 #[test]
 fn direction_errors_precede_depth_and_endpoint_errors() {
-    let query = read_query(COMMERCE).unwrap();
+    let query = read_query(QUOTED_INVOICES).unwrap();
     let expected = "--direction must be incoming or outgoing";
     assert_eq!(
         query.refs("missing", false, "bad", 0, true).unwrap_err(),
@@ -486,8 +534,28 @@ fn direction_errors_precede_depth_and_endpoint_errors() {
 }
 
 #[test]
+fn refs_matches_the_table_id_while_impact_includes_its_columns() {
+    let query = read_query(QUOTED_INVOICES).unwrap();
+    let table = r#"billing."Invoices""#;
+    let paths = query.refs(table, false, "incoming", 1, true).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&paths).unwrap()["paths"],
+        json!([])
+    );
+    let report = query
+        .impact(table, false, "incoming", Some(1), true, Default::default())
+        .unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let links: Vec<_> = rows(&report, "links")
+        .iter()
+        .map(|link| field(link, "id"))
+        .collect();
+    assert_eq!(links, ["reads", "fk"]);
+}
+
+#[test]
 fn impact_walks_actual_endpoints_in_both_directions() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["diagnostics"]["unresolved"] = json!([{
         "ownerId":"f", "identifier":"x", "reason":"unknown", "snippet":"x",
         "candidateIds":["a","f"]
@@ -565,7 +633,7 @@ fn impact_walks_actual_endpoints_in_both_directions() {
 
 #[test]
 fn impact_targets_one_shortest_recorded_path() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["relationships"].as_array_mut().unwrap().extend([
         json!({"id":"cycle","source":"a","target":"f","kind":"reads","provenance":"parsed"}),
         json!({"id":"branch","source":"b","target":"a","kind":"selects","provenance":"parsed"}),
@@ -665,7 +733,7 @@ fn impact_targets_one_shortest_recorded_path() {
 
 #[test]
 fn impact_object_scope_expands_reached_views_at_their_recorded_depth() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["objects"]
         .as_array_mut()
         .unwrap()
@@ -771,7 +839,7 @@ fn impact_object_scope_expands_reached_views_at_their_recorded_depth() {
 
 #[test]
 fn empty_impact_reports_snapshot_diagnostics_without_sql() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["diagnostics"] = json!({
         "warnings": ["private warning"],
         "unresolved": [{"ownerId":"f","identifier":"EXECUTE\r","reason":"dynamic SQL","snippet":"private statement"}],
@@ -822,7 +890,7 @@ fn empty_impact_reports_snapshot_diagnostics_without_sql() {
 
 #[test]
 fn reports_match_normalized_snapshots_and_preserve_reference_evidence() {
-    let input = std::str::from_utf8(COMMERCE)
+    let input = std::str::from_utf8(QUOTED_INVOICES)
         .unwrap()
         .replace(
             r#""id": "f""#,
@@ -909,7 +977,7 @@ fn reports_match_normalized_snapshots_and_preserve_reference_evidence() {
 
 #[test]
 fn redact_and_validate_graph() {
-    let mut s = read(COMMERCE).unwrap();
+    let mut s = read(QUOTED_INVOICES).unwrap();
     s["databaseIdentity"] = json!("f".repeat(64));
     s["objects"][0]["detail"] = json!("private");
     s["objects"][1]["kind"] = json!("procedure");
@@ -931,7 +999,7 @@ fn redact_and_validate_graph() {
 
 #[test]
 fn validation_distinguishes_id_kinds_and_duplicate_ids() {
-    let original = read(COMMERCE).unwrap();
+    let original = read(QUOTED_INVOICES).unwrap();
     let mut snapshot = original.clone();
     snapshot["relationships"][2]["constraintId"] = json!("t");
     assert_eq!(
@@ -953,7 +1021,7 @@ fn validation_distinguishes_id_kinds_and_duplicate_ids() {
 
 #[test]
 fn structure_reader_discards_redacted_strings_after_checking_them() {
-    let base = std::str::from_utf8(COMMERCE).unwrap();
+    let base = std::str::from_utf8(QUOTED_INVOICES).unwrap();
     let original = r#""snippet": "sum(amount)""#;
     let input = base
         .replace(r#""id": "t""#, r#""detail":"a\n\u00e9","id":"t""#)
@@ -974,7 +1042,7 @@ fn structure_reader_discards_redacted_strings_after_checking_them() {
 
 #[test]
 fn structure_export_checks_discarded_fields_and_extensions() {
-    let base = std::str::from_utf8(COMMERCE).unwrap();
+    let base = std::str::from_utf8(QUOTED_INVOICES).unwrap();
     let mut invalid_utf8 = base.as_bytes().to_vec();
     invalid_utf8.splice(1..1, b"\"ignored\":\"\xff\",".iter().copied());
     assert!(read_structure(&invalid_utf8).is_err());
@@ -995,7 +1063,7 @@ fn structure_export_checks_discarded_fields_and_extensions() {
 
 #[test]
 fn structure_export_preserves_large_collections() {
-    let mut snapshot = read(COMMERCE).unwrap();
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
     for i in 0..2500 {
         let column = format!("column{i}");
         snapshot["columns"].as_array_mut().unwrap().push(json!({

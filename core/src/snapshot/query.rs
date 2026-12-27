@@ -99,10 +99,6 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
     let objects = rows(s, "objects");
     let names: Vec<_> = objects.iter().map(|row| labels.label(row, None)).collect();
     drop(labels);
-    let mut duplicates = HashMap::with_capacity(names.len());
-    for label in &names {
-        *duplicates.entry(label.as_str()).or_insert(0) += 1;
-    }
     let mut folded_query = String::new();
     let term = fold(query, &mut folded_query);
     let mut folded = String::new();
@@ -111,15 +107,13 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
         if fold(label, &mut folded).contains(term)
             || fold(field(row, "name"), &mut folded).contains(term)
         {
-            let selector = if duplicates[label.as_str()] > 1 {
-                Cow::Owned(format!("@id:{}", json_string(field(row, "id"))))
-            } else {
-                Cow::Borrowed(label.as_str())
-            };
-            matches.push((selector, field(row, "kind")));
+            matches.push((
+                Cow::Borrowed(label.as_str()),
+                field(row, "kind"),
+                field(row, "id"),
+            ));
         }
     }
-    drop(duplicates);
     let columns = rows(s, "columns");
     if !columns.is_empty() {
         let ids = objects.iter().map(|row| field(row, "id"));
@@ -135,7 +129,7 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
             if fold(&label, &mut folded).contains(term)
                 || name.contains('"') && fold(name, &mut folded).contains(term)
             {
-                matches.push((Cow::Owned(label.clone()), "column"));
+                matches.push((Cow::Owned(label.clone()), "column", field(column, "id")));
             }
         }
     }
@@ -144,19 +138,32 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
         return Ok("No matching objects or columns.\n".to_owned());
     }
     let mut out = String::new();
-    for (selector, kind) in matches {
-        if selector.contains(['\t', '\r', '\n']) {
-            writeln!(out, "{kind}\t@{}", json_string(&selector)).unwrap();
-        } else {
-            writeln!(out, "{kind}\t{selector}").unwrap();
+    // A column and a constraint can share a label. The CLI flag distinguishes them.
+    for group in matches.chunk_by(|a, b| a.0 == b.0 && (a.1 == "column") == (b.1 == "column")) {
+        for (selector, kind, id) in group {
+            if group.len() > 1 {
+                writeln!(out, "{kind}\t@id:{}", json_string(id)).unwrap();
+            } else if selector.chars().any(char::is_control) {
+                writeln!(out, "{kind}\t@{}", json_string(selector)).unwrap();
+            } else {
+                writeln!(out, "{kind}\t{selector}").unwrap();
+            }
         }
     }
     Ok(out)
 }
 
-pub(super) fn decode_selector(selector: &str, column: bool) -> Result<Cow<'_, str>, String> {
+pub(super) fn text(value: &str) -> Cow<'_, str> {
+    if value.chars().any(char::is_control) {
+        Cow::Owned(json_string(value))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+pub(super) fn decode_selector(selector: &str) -> Result<Cow<'_, str>, String> {
     if let Some(raw) = selector.strip_prefix('@')
-        && (column || !raw.starts_with("id:"))
+        && !raw.starts_with("id:")
     {
         return serde_json::from_str(raw)
             .map(Cow::Owned)
@@ -172,33 +179,44 @@ pub(super) fn endpoint<'a, V: JsonValue>(
     column: bool,
     worker: &std::path::Path,
 ) -> Result<&'a V, String> {
+    let kind = if column { "column" } else { "object" };
+    let missing = || format!("{kind} not found: {selector}");
+    if let Some(raw) = selector.strip_prefix("@id:") {
+        let id = serde_json::from_str::<String>(raw)
+            .ok()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("invalid {kind} ID selector"))?;
+        return if column {
+            rows(s, "columns").iter().find(|c| field(*c, "id") == id)
+        } else {
+            labels.objects.get(id.as_str()).copied()
+        }
+        .ok_or_else(missing);
+    }
     if column {
         let mut names = column_names(selector, worker)?;
         let lookup = |[schema, table, column]: &[String; 3]| {
-            rows(s, "columns").iter().rfind(|&c| {
+            let mut matches = rows(s, "columns").iter().filter(|&c| {
                 if field(c, "name") != column {
                     return false;
                 }
                 let parent = labels.objects[field(c, "objectId")];
                 field(parent, "schema") == schema && field(parent, "name") == table
-            })
+            });
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err(format!("ambiguous column label {}", json_string(selector)));
+            }
+            Ok(first)
         };
-        let mut found = lookup(&names);
+        let mut found = lookup(&names)?;
         if found.is_none() && names.iter().any(|name| name.len() > 63) {
             for name in &mut names {
                 name.truncate(name.floor_char_boundary(63));
             }
-            found = lookup(&names);
+            found = lookup(&names)?;
         }
-        return found.ok_or_else(|| format!("column not found: {selector}"));
-    }
-    let missing = || format!("object not found: {selector}");
-    if let Some(raw) = selector.strip_prefix("@id:") {
-        let id = serde_json::from_str::<String>(raw)
-            .ok()
-            .filter(|id| !id.is_empty())
-            .ok_or("invalid object ID selector")?;
-        return labels.objects.get(id.as_str()).copied().ok_or_else(missing);
+        return found.ok_or_else(missing);
     }
     let quoted = selector.contains('"');
     let mut matches = rows(s, "objects")
@@ -291,9 +309,9 @@ fn text_path(out: &mut Vec<u8>, path: &[&Hop<'_>]) {
         write!(
             out,
             "{} {} {} [{}]",
-            h.source_name,
+            text(&h.source_name),
             field(h.edge, "kind"),
-            h.target_name,
+            text(&h.target_name),
             field(h.edge, "provenance")
         )
         .unwrap();
@@ -327,7 +345,7 @@ pub(super) fn refs(
     depth: usize,
     json_output: bool,
 ) -> Result<String, String> {
-    let selector = decode_selector(selector, column)?;
+    let selector = decode_selector(selector)?;
     if selector.is_empty() {
         return Err("refs requires exactly one of --column or --object".into());
     }
@@ -410,7 +428,7 @@ pub(super) fn refs(
         columns,
     };
     if !json_output {
-        writeln!(out, "{}", report.label(id)).unwrap();
+        writeln!(out, "{}", text(&report.label(id))).unwrap();
     }
     let mut separator = "";
     let mut emit = |path: &[&Hop<'_>]| {

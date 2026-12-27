@@ -42,6 +42,7 @@ fn batch(
         || run(last, &mut second, &mut tail),
         || run(first, parser, changes),
     );
+    parser.failure = parser.failure.or(second.failure);
     first_result?;
     tail_result?;
 
@@ -59,20 +60,24 @@ fn batch(
     Some(())
 }
 
-fn native(capture: &Capture, worker: &std::path::Path) -> Option<Changes> {
-    let mut parser = parser::Parser::with_worker(capture.version, worker);
+fn native(capture: &Capture, parser: &mut parser::Parser) -> Option<Changes> {
     let catalog = query::Catalog::new(capture);
     let mut definitions = catalog.predicate_edges();
-    let mut changes = routines::analyze(&catalog, &mut parser)?;
+    let mut changes = routines::analyze(&catalog, parser)?;
     definitions.append(&mut changes.edges);
     changes.edges = definitions;
-    query::views(&catalog, &mut parser, &mut changes)?;
+    query::views(&catalog, parser, &mut changes)?;
     Some(changes)
 }
 
 pub fn analyze(mut capture: Capture, worker: &std::path::Path) -> Result<Value, String> {
-    let changes =
-        native(&capture, worker).ok_or("this capture requires unsupported SQL analysis")?;
+    let mut parser = parser::Parser::with_worker(capture.version, worker);
+    let changes = native(&capture, &mut parser);
+    if let Some(error) = parser.failure {
+        return Err(error.into());
+    }
+    drop(parser);
+    let changes = changes.ok_or("this capture requires unsupported SQL analysis")?;
     apply_changes(&mut capture.snapshot, changes);
     capture.strip_column_types();
     complete_evidence(&mut capture.snapshot);

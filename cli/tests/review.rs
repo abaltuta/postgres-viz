@@ -32,6 +32,37 @@ fn review(sql: &str) -> Value {
     );
     serde_json::from_slice(&out.stdout).unwrap()
 }
+
+#[test]
+fn migration_limit_is_checked_before_decoding_a_split_character() {
+    let sql = format!(
+        "--{}é",
+        "a".repeat(postgres_viz_core::snapshot::MAX_MIGRATION_BYTES - 2)
+    );
+    let out = run(&["review", "--file", FILE, "-"], &sql);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "postgres-viz: Migration exceeds 1 MiB"
+    );
+}
+
+#[test]
+fn offline_queries_distinguish_missing_worker_from_invalid_sql() {
+    let bytes = std::fs::read(FILE).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("missing");
+    let query = postgres_viz_core::snapshot::read_query(&bytes, &worker).unwrap();
+    assert!(query.find("invoices").is_ok());
+    assert_eq!(query.review(SQL).unwrap_err(), "cannot start parser worker");
+    assert_eq!(
+        query
+            .refs(r#"billing.U&"invoices".total"#, true, "incoming", 1, true)
+            .unwrap_err(),
+        "cannot start parser worker"
+    );
+}
+
 #[test]
 fn modifiers_affect_display_but_not_function_identity() {
     let report = review(
@@ -105,10 +136,11 @@ fn affected_paths_and_coverage() {
     assert_eq!(mixed["changes"][0]["before"], "text");
     assert_eq!(mixed["changes"].as_array().unwrap().len(), 2);
     assert_eq!(mixed["issues"].as_array().unwrap().len(), 2);
-    assert!(
-        !run(&["review", "--file", FILE, "-"], "ALTER TABLE")
-            .status
-            .success()
+    let invalid = run(&["review", "--file", FILE, "-"], "ALTER TABLE");
+    assert!(!invalid.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&invalid.stderr).trim(),
+        "postgres-viz: Could not parse migration SQL"
     );
 }
 #[test]

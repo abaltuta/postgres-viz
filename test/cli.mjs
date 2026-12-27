@@ -258,7 +258,13 @@ try {
   assert.equal(selector, "@" + JSON.stringify('billing.invoices."résumé\t""Q1""\n\u0007"'));
   for (const command of ["refs", "impact"]) {
     const query = (...args) => run(command, "--file", simple, ...args);
-    for (const args of [[], ["--column", ""], ["--object", "ledger.invoices", "--column", ""]]) {
+    for (const args of [
+      [],
+      ["--column", ""],
+      ["--object", "ledger.invoices", "--column", ""],
+      ["--object", "ledger.invoices", "--object", "ledger.accounts"],
+      ["--column", "ledger.invoices.id", "--column", "ledger.invoices.total"],
+    ]) {
       assert.ok(
         query(...args).stderr.includes(
           `${command} requires --file and exactly one of --column or --object`,
@@ -430,6 +436,13 @@ try {
   const bothPartial = compare(after, ...strict);
   assert.equal(bothPartial.status, 1);
   assert.match(bothPartial.stderr, /missing.*both sides/);
+  assert.equal(compare(after, "--definitions", ...strict).stderr, bothPartial.stderr);
+  const lenient = compare(after, "--definitions", "--check", "--json");
+  assert.equal(lenient.status, 0, lenient.stderr);
+  const coverage = JSON.parse(lenient.stdout).coverage;
+  assert.equal(coverage.unavailableDefinitions, 0);
+  assert.equal(coverage.missingDefinitions, 1);
+  assert.match(compare(after, "--definitions").stdout, /Missing on both sides: 1/);
   partial.definitions[0].sql = "  ";
   await writeFile(after, JSON.stringify(partial));
   assert.match(compare(after, ...strict).stderr, /empty definition/);

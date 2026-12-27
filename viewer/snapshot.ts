@@ -165,6 +165,13 @@ function isValidCaptureTimestamp(value: string): boolean {
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
 }
 
+// Preserve a leading BOM so JSON.parse rejects it just like the CLI reader.
+export const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+export function readSnapshotBytes(bytes: ArrayBuffer | Uint8Array): Snapshot {
+  return readSnapshot(JSON.parse(strictUtf8.decode(bytes)));
+}
+
 export function readSnapshot(value: unknown): Snapshot {
   const root = requireObject(value, "snapshot");
   if (root.graph && !root.format) {

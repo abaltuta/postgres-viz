@@ -1,5 +1,4 @@
 use crate::analysis;
-use crate::wire::Record;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::{ToSql, Type};
 use postgres::{Error, IsolationLevel};
@@ -32,6 +31,7 @@ impl Capture {
 }
 
 fn filters(include: &[String], exclude: &[String]) -> (Option<Vec<String>>, Vec<String>) {
+    // Process inclusions first so an exclusion cannot hide an explicitly requested schema.
     let mut seen = HashSet::new();
     let [include, exclude] = [include, exclude].map(|values| -> Vec<String> {
         values
@@ -190,15 +190,7 @@ pub(crate) fn call_type_fixture(records: &[&str]) -> Vec<(String, Value)> {
 }
 
 impl Rows {
-    fn add_batch(&mut self, record: Record, data: &str) -> Result<(), String> {
-        let (fields, rows): (&[&str], _) = match record {
-            Record::Column => (
-                &["id", "objectId", "name", "type", "position", "typeOID"],
-                &mut self.columns,
-            ),
-            Record::Relationship => (&record.fields()[..5], &mut self.edges),
-            _ => unreachable!(),
-        };
+    fn add_batch(rows: &mut Vec<Value>, fields: &[&str], data: &str) -> Result<(), String> {
         for line in data.split('\n') {
             let values: Vec<Value> =
                 serde_json::from_str(line).map_err(|_| "invalid PostgreSQL catalog JSON")?;
@@ -246,8 +238,21 @@ fn field<'a>(row: &'a Value, key: &str) -> &'a str {
 impl Rows {
     fn add_json(&mut self, category: &str, data: &str) -> Result<(), String> {
         match category {
-            "column_batch" => return self.add_batch(Record::Column, data),
-            "edge_batch" => return self.add_batch(Record::Relationship, data),
+            // These positions follow column_lines and edge_lines in catalog.sql.
+            "column_batch" => {
+                return Self::add_batch(
+                    &mut self.columns,
+                    &["id", "objectId", "name", "type", "position", "typeOID"],
+                    data,
+                );
+            }
+            "edge_batch" => {
+                return Self::add_batch(
+                    &mut self.edges,
+                    &["id", "source", "target", "kind", "provenance"],
+                    data,
+                );
+            }
             _ => {}
         }
         let mut value: Value =
