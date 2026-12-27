@@ -133,14 +133,18 @@ pub(super) struct Catalog<'c> {
     calls: OnceLock<calls::Catalog<'c>>,
     indexes: OnceLock<Indexes<'c>>,
     relations: OnceLock<references::Relations<'c>>,
-    relation_columns: OnceLock<HashMap<&'c str, Vec<&'c Value>>>,
+    relation_columns: OnceLock<HashMap<&'c str, RelationColumns<'c>>>,
     triggers: OnceLock<HashMap<&'c str, Vec<&'c Value>>>,
 }
 
+#[derive(Default)]
+struct RelationColumns<'c> {
+    rows: Vec<&'c Value>,
+    resolved: OnceLock<Arc<Vec<ResolvedColumn>>>,
+}
+
 struct Indexes<'c> {
-    base: HashMap<&'c str, Arc<Vec<ResolvedColumn>>>,
     columns_by_id: HashMap<&'c str, &'c Value>,
-    unordered: HashSet<&'c str>,
     existing: HashSet<&'c str>,
     dependencies: HashMap<(&'c str, &'c str), Vec<&'c Value>>,
 }
@@ -166,19 +170,40 @@ impl<'c> Catalog<'c> {
             .get_or_init(|| references::Relations::new(self.capture))
     }
 
-    pub(super) fn relation_columns(&self, relation: &str) -> Option<&Vec<&'c Value>> {
+    fn columns(&self, relation: &str) -> Option<&RelationColumns<'c>> {
         self.relation_columns
             .get_or_init(|| {
-                let mut columns = HashMap::<_, Vec<_>>::new();
+                let mut columns = HashMap::<_, RelationColumns>::new();
                 for column in list(&self.capture.snapshot["columns"]) {
                     columns
                         .entry(field(column, "objectId"))
                         .or_default()
+                        .rows
                         .push(column);
                 }
                 columns
             })
             .get(relation)
+    }
+
+    pub(super) fn relation_columns(&self, relation: &str) -> Option<&[&'c Value]> {
+        Some(&self.columns(relation)?.rows)
+    }
+
+    fn resolved_columns(&self, relation: &str) -> Option<&Arc<Vec<ResolvedColumn>>> {
+        let columns = self.columns(relation)?;
+        Some(columns.resolved.get_or_init(|| {
+            let resolved = columns.rows.iter().map(|col| ResolvedColumn {
+                name: field(col, "name").into(),
+                source_ids: vec![field(col, "id").into()],
+                shape: composite::Shape {
+                    oid: field(col, "typeOID").into(),
+                    fields: None,
+                },
+                ..ResolvedColumn::default()
+            });
+            Arc::new(resolved.collect())
+        }))
     }
 
     pub(super) fn trigger_tables(&self, owner: &Value) -> Option<Vec<String>> {
@@ -222,8 +247,9 @@ impl<'c> Catalog<'c> {
             if !owners.contains(source) {
                 continue;
             }
-            if let Some(columns) = indexes.base.get(field(object, "parentId")) {
-                for target in columns.iter().flat_map(|column| &column.source_ids) {
+            if let Some(columns) = self.relation_columns(field(object, "parentId")) {
+                for column in columns {
+                    let target = field(column, "id");
                     let id = format!("reads|{source}|{target}");
                     if !indexes.existing.contains(id.as_str()) {
                         edges.push(json!({"id":id,"kind":"reads","source":source,"target":target,"provenance":"parsed"}));
@@ -265,28 +291,10 @@ impl<'c> Catalog<'c> {
 
     fn indexes(&self) -> &Indexes<'c> {
         self.indexes.get_or_init(|| {
-            let mut base: HashMap<_, Arc<Vec<ResolvedColumn>>> = HashMap::new();
-            let columns = list(&self.capture.snapshot["columns"]);
-            let mut columns_by_id = HashMap::with_capacity(columns.len());
-            let mut unordered = HashSet::new();
-            for col in columns {
-                let id = field(col, "id");
-                let parent = field(col, "objectId");
-                columns_by_id.insert(id, col);
-                let columns = Arc::make_mut(base.entry(parent).or_default());
-                if col["position"].as_u64() != Some((columns.len() + 1) as u64) {
-                    unordered.insert(parent);
-                }
-                columns.push(ResolvedColumn {
-                    name: field(col, "name").into(),
-                    source_ids: vec![id.into()],
-                    shape: composite::Shape {
-                        oid: field(col, "typeOID").into(),
-                        fields: None,
-                    },
-                    ..ResolvedColumn::default()
-                });
-            }
+            let columns_by_id = list(&self.capture.snapshot["columns"])
+                .iter()
+                .map(|column| (field(column, "id"), column))
+                .collect();
             let relationships = list(&self.capture.snapshot["relationships"]);
             let mut existing = HashSet::with_capacity(relationships.len());
             let mut dependencies: HashMap<_, Vec<_>> = HashMap::new();
@@ -301,9 +309,7 @@ impl<'c> Catalog<'c> {
                 }
             }
             Indexes {
-                base,
                 columns_by_id,
-                unordered,
                 existing,
                 dependencies,
             }
@@ -477,7 +483,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
         if rel.is_empty() {
             return field_name.is_none().then(Vec::new);
         }
-        let cols = self.indexes.base.get(rel)?;
+        let cols = self.catalog.resolved_columns(rel)?;
         if let Some(col) = field_name {
             return cols
                 .iter()
@@ -640,7 +646,11 @@ impl<'a, 'c> Resolver<'a, 'c> {
                     RowSource {
                         schema: obj.map_or("", |o| field(o, "schema")).into(),
                         name: name.into(),
-                        columns: self.indexes.base.get(id).cloned().unwrap_or_default(),
+                        columns: self
+                            .catalog
+                            .resolved_columns(id)
+                            .cloned()
+                            .unwrap_or_default(),
                         unknown: obj.is_none(),
                         row_type: self
                             .calls
@@ -963,14 +973,19 @@ fn analyze_view(
 impl Resolver<'_, '_> {
     fn record_view_lineage(&mut self, columns: Vec<ResolvedColumn>) {
         // select() already recorded view dependencies. Only pair columns with reliable positions.
-        let Some(outputs) = self.indexes.base.get(self.id()) else {
+        let Some(outputs) = self.catalog.relation_columns(self.id()) else {
             return;
         };
-        if columns.len() != outputs.len() || self.indexes.unordered.contains(self.id()) {
+        if columns.len() != outputs.len()
+            || outputs
+                .iter()
+                .enumerate()
+                .any(|(i, col)| col["position"].as_u64() != Some(i as u64 + 1))
+        {
             return;
         }
         for (output, column) in outputs.iter().zip(columns) {
-            let source = &output.source_ids[0];
+            let source = field(output, "id");
             for target in column.source_ids {
                 let corroborated = self.catalog_deps.contains_key(target.as_str())
                     || column.whole.contains(&target)

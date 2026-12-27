@@ -141,7 +141,11 @@ impl Resolver<'_, '_> {
             } else {
                 "".into()
             },
-            columns: self.indexes.base.get(rel).cloned().unwrap_or_default(),
+            columns: self
+                .catalog
+                .resolved_columns(rel)
+                .cloned()
+                .unwrap_or_default(),
             system: obj
                 .is_some_and(|o| matches!(field(o, "kind"), "table" | "matview" | "foreign")),
             unknown: obj.is_none(),

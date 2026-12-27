@@ -41,7 +41,7 @@ pub(super) fn choose(
             let mut candidates = Vec::new();
             for row in rows {
                 let id = row.as_str();
-                let columns = a.indexes.base.get(id)?;
+                let columns = a.catalog.resolved_columns(id)?;
                 let mut found = false;
                 for column in columns.iter().filter(|s| s.name == name || name == "*") {
                     merge(&mut ids, column.source_ids.clone());
@@ -85,7 +85,7 @@ pub(super) fn choose(
         if current == 0 || policy == "use_variable" {
             let mut ids = Vec::new();
             for row in rows {
-                for column in a.indexes.base.get(row.as_str())?.iter() {
+                for column in a.catalog.resolved_columns(row)?.iter() {
                     merge(&mut ids, column.source_ids.clone());
                 }
             }

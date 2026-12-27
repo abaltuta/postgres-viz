@@ -660,9 +660,8 @@ fn parameter_type<'a>(a: &'a Resolver, arg: &Value) -> Option<&'a str> {
         return match parts.as_slice() {
             [_] => a.calls.relation_types.get(relation.as_str()).copied(),
             [_, field] => a
-                .indexes
-                .base
-                .get(relation.as_str())?
+                .catalog
+                .resolved_columns(relation)?
                 .iter()
                 .find(|column| column.name == *field)
                 .map(|column| column.shape.oid.as_str())
@@ -906,7 +905,7 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     let catalog_shape = a.calls.shapes.get(a.calls.base(&shape.oid));
     let stored = catalog_shape
         .and_then(|sh| sh["relation"].as_str())
-        .and_then(|id| a.indexes.base.get(id))
+        .and_then(|id| a.catalog.resolved_columns(id))
         .map(|columns| columns.as_slice());
     // The form name(row) can name either a cast, a routine or a projected field.
     let lookup = Lookup::from(&*a);
