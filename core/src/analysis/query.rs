@@ -74,6 +74,54 @@ struct RowSource {
     qualified_only: bool,
     system_owner: String,
 }
+
+impl RowSource {
+    fn matches_qualifier(&self, qualifier: &[&str]) -> bool {
+        match qualifier {
+            [table] => self.name == *table,
+            [schema, table] => self.schema == *schema && self.name == *table,
+            _ => false,
+        }
+    }
+}
+
+enum ColumnMatch<'a> {
+    Known(&'a ResolvedColumn),
+    Unknown,
+}
+
+fn resolve_column<'a>(
+    levels: impl IntoIterator<Item = &'a Vec<RowSource>>,
+    parts: &[&str],
+) -> Option<ColumnMatch<'a>> {
+    let (&name, qualifier) = parts.split_last()?;
+    for level in levels {
+        let mut columns = level
+            .iter()
+            .filter(|r| match qualifier {
+                [] => !r.qualified_only,
+                _ => r.matches_qualifier(qualifier),
+            })
+            .flat_map(|r| r.columns.iter())
+            .filter(|c| c.name == name);
+        if let Some(first) = columns.next() {
+            return columns
+                .next()
+                .is_none()
+                .then_some(ColumnMatch::Known(first));
+        }
+        if qualifier.is_empty() {
+            if level.iter().any(|r| r.unknown) {
+                return Some(ColumnMatch::Unknown);
+            }
+        } else if level.iter().any(|r| r.matches_qualifier(qualifier)) {
+            // A matching qualifier hides outer bindings even if the column is missing.
+            return None;
+        }
+    }
+    None
+}
+
 #[derive(Clone, Default)]
 struct Scope {
     levels: Vec<Vec<RowSource>>,
@@ -88,34 +136,14 @@ impl Scope {
         s.levels.push(Vec::new());
         s
     }
-    fn lookup(&self, parts: &[&str]) -> Option<Vec<String>> {
-        let (&name, qualifier) = parts.split_last()?;
-        for row_sources in self.levels.iter().rev() {
-            let mut matching = row_sources.iter().filter(|r| match qualifier {
-                [] => !r.qualified_only,
-                [table] => r.name == *table,
-                [schema, table] => r.schema == *schema && r.name == *table,
-                _ => false,
-            });
-            let mut columns = matching
-                .by_ref()
-                .flat_map(|r| r.columns.iter())
-                .filter(|s| s.name == name);
-            if let Some(first) = columns.next() {
-                return columns.next().is_none().then(|| first.source_ids.clone());
-            }
-            if qualifier.is_empty() && row_sources.iter().any(|r| r.unknown) {
-                return Some(Vec::new());
-            }
-            if !qualifier.is_empty()
-                && row_sources
-                    .iter()
-                    .any(|r| qualifier.last() == Some(&r.name.as_str()))
-            {
-                return None;
-            }
-        }
-        None
+    fn column(&self, parts: &[&str]) -> Option<ColumnMatch<'_>> {
+        resolve_column(self.levels.iter().rev(), parts)
+    }
+    fn source_ids(&self, parts: &[&str]) -> Option<Vec<String>> {
+        Some(match self.column(parts)? {
+            ColumnMatch::Known(column) => column.source_ids.clone(),
+            ColumnMatch::Unknown => Vec::new(),
+        })
     }
 }
 

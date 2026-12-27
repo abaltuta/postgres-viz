@@ -61,13 +61,8 @@ fn nullable_walk(value: &Value, scope: &Scope, refs: &mut Vec<String>) -> Option
         let (&name, qualifier) = parts.split_last()?;
         for row_sources in scope.levels.iter().rev() {
             let mut matching = row_sources.iter().filter(|r| {
-                let grouped = match qualifier {
-                    [] => true,
-                    [table] => r.name == *table,
-                    [schema, table] => r.schema == *schema && r.name == *table,
-                    _ => false,
-                };
-                grouped && r.columns.iter().any(|column| column.name == name)
+                (qualifier.is_empty() || r.matches_qualifier(qualifier))
+                    && r.columns.iter().any(|column| column.name == name)
             });
             if let Some(found) = matching.next() {
                 if matching.next().is_some() {
@@ -527,11 +522,7 @@ fn aggregate_refs(value: &Value, s: &Scope, local: &mut bool, outer: &mut bool) 
     }
     if let Some(reference) = value.get("ColumnRef") {
         let parts = names(&reference["fields"]);
-        let local_scope = Scope {
-            levels: s.levels.last().cloned().into_iter().collect(),
-            ..Scope::default()
-        };
-        if local_scope.lookup(&parts).is_some() {
+        if super::resolve_column(s.levels.last(), &parts).is_some() {
             *local = true;
         } else {
             *outer = true;

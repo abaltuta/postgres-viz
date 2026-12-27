@@ -110,14 +110,7 @@ fn relation_index_preserves_resolution_order_and_visibility() {
 }
 fn qualifier<'s>(scope: &'s Scope, qual: &[&str]) -> Vec<&'s RowSource> {
     for level in scope.levels.iter().rev() {
-        let matches: Vec<_> = level
-            .iter()
-            .filter(|r| match qual {
-                [name] => r.name == *name,
-                [schema, name] => r.name == *name && r.schema == *schema,
-                _ => false,
-            })
-            .collect();
+        let matches: Vec<_> = level.iter().filter(|r| r.matches_qualifier(qual)).collect();
         if !matches.is_empty() {
             return matches;
         }

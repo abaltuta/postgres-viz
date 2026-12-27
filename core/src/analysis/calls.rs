@@ -607,7 +607,7 @@ fn typed_candidates<'a>(
 pub(super) fn whole_row_source<'s>(arg: &Value, scope: &'s Scope) -> Option<&'s super::RowSource> {
     let parts = names(&arg["ColumnRef"]["fields"]);
     let (schema, name) = match parts.as_slice() {
-        [table] if scope.lookup(&parts).is_none() => ("", *table),
+        [table] if scope.column(&parts).is_none() => ("", *table),
         [table, "*"] => ("", *table),
         [schema, table, "*"] => (*schema, *table),
         _ => return None,
@@ -701,8 +701,9 @@ pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Optio
     if let Some(row_source) = whole_row_source(arg, scope) {
         return Some(row_source.row_type.clone()).filter(|t| !t.is_empty());
     }
-    if let Some(ids) = scope.lookup(&names(&arg["ColumnRef"]["fields"]))
-        && let [id] = ids.as_slice()
+    if let Some(super::ColumnMatch::Known(column)) =
+        scope.column(&names(&arg["ColumnRef"]["fields"]))
+        && let [id] = column.source_ids.as_slice()
     {
         return a.indexes.columns_by_id.get(id.as_str())?["typeOID"]
             .as_str()

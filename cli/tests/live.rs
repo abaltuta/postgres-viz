@@ -530,6 +530,37 @@ fn whole_row_predicates() {
 
 #[test]
 #[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
+fn correlated_column_keeps_its_schema_through_a_polymorphic_call() {
+    let mut db = Database::new();
+    db.sql(
+        "CREATE SCHEMA s;
+         CREATE SCHEMA t;
+         CREATE TYPE s.item AS (x int);
+         CREATE TABLE s.feed (payload s.item);
+         CREATE TABLE t.feed (payload text);
+         CREATE FUNCTION s.echo(anyelement) RETURNS anyelement LANGUAGE sql AS 'SELECT $1';
+         CREATE FUNCTION s.pick(s.item) RETURNS int LANGUAGE sql AS 'SELECT ($1).x';
+         CREATE FUNCTION s.pick(text) RETURNS int LANGUAGE sql AS 'SELECT 0';
+         CREATE FUNCTION s.report() RETURNS SETOF int LANGUAGE sql AS $$
+             SELECT (SELECT s.pick(s.echo(s.feed.payload)) FROM t.feed LIMIT 1) FROM s.feed
+         $$;",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = db.scan(&dir.path().join("calls.json"), &[]);
+    let names = endpoint_names(&snapshot);
+    assert!(
+        rows(&snapshot, "relationships").iter().any(|edge| {
+            edge["kind"] == "calls"
+                && names[field(edge, "source")][2] == "report()"
+                && names[field(edge, "target")][2] == "pick(s.item)"
+        }),
+        "{}",
+        snapshot["diagnostics"]
+    );
+}
+
+#[test]
+#[ignore = "requires a live PostgreSQL server; run pnpm test:db"]
 fn mixed_view_lineage_and_evidence() {
     let mut db = Database::new();
     let dir = tempfile::tempdir().unwrap();

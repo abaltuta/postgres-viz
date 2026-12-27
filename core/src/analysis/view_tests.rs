@@ -82,6 +82,34 @@ fn joined_columns_and_filter_have_distinct_evidence_and_lineage() {
 }
 
 #[test]
+fn nested_row_field_keeps_the_schema_qualified_outer_column() {
+    let input = Capture {
+        version: 160000,
+        metadata: vec![],
+        snapshot: json!({
+            "objects":[
+                {"id":"a","schema":"s","name":"tbl","kind":"table"},
+                {"id":"b","schema":"t","name":"tbl","kind":"table"},
+                {"id":"v","schema":"s","name":"v","kind":"view"}
+            ],
+            "columns":[
+                {"id":"ax","objectId":"a","name":"x","position":1},
+                {"id":"bx","objectId":"b","name":"x","position":1},
+                {"id":"vy","objectId":"v","name":"y","position":1}
+            ],
+            "relationships":[
+                {"id":"selects|v|ax","source":"v","target":"ax","kind":"selects","provenance":"catalog"},
+                {"id":"selects|v|bx","source":"v","target":"bx","kind":"selects","provenance":"catalog"}
+            ],
+            "definitions":[{"ownerId":"v","sql":"SELECT (SELECT (ROW(s.tbl.x, t.tbl.x)).f1 FROM t.tbl LIMIT 1) AS y FROM s.tbl"}]
+        }),
+    };
+    let (edges, _) = analyze(&input);
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["id"], "selects|vy|ax");
+}
+
+#[test]
 fn interleaved_columns_preserve_projection_order() {
     let mut input = Capture {
         version: 160000,

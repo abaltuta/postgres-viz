@@ -72,29 +72,9 @@ fn declared_fields(a: &Resolver, oid: &str) -> Option<Vec<ResolvedColumn>> {
     )
 }
 
-fn column<'a>(scope: &'a Scope, parts: &[&str]) -> Option<&'a ResolvedColumn> {
-    let (&name, qualifier) = parts.split_last()?;
-    for level in scope.levels.iter().rev() {
-        let mut matches = level
-            .iter()
-            .filter(|row_source| match qualifier {
-                [] => !row_source.qualified_only,
-                [table] => row_source.name == *table,
-                [schema, table] => row_source.name == *table && row_source.schema == *schema,
-                _ => false,
-            })
-            .flat_map(|row_source| row_source.columns.iter())
-            .filter(|column| column.name == name);
-        if let Some(first) = matches.next() {
-            return matches.next().is_none().then_some(first);
-        }
-    }
-    None
-}
-
 fn sources(v: &Value, scope: &Scope) -> Vec<String> {
     if let Some(col) = v.get("ColumnRef") {
-        return scope.lookup(&names(&col["fields"])).unwrap_or_default();
+        return scope.source_ids(&names(&col["fields"])).unwrap_or_default();
     }
     let children: Vec<_> = if let Some(array) = v.as_array() {
         array.iter().collect()
@@ -203,7 +183,7 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
         return result;
     }
     if let Some(reference) = v.get("ColumnRef")
-        && let Some(column) = column(scope, &names(&reference["fields"]))
+        && let Some(ColumnMatch::Known(column)) = scope.column(&names(&reference["fields"]))
     {
         return column.shape.clone();
     }
@@ -354,7 +334,9 @@ pub(super) fn indirection(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<
     });
     if let (Some(base), [step]) = (simple, steps)
         && let Some(key) = step["String"]["sval"].as_str()
-        && let Some(ids) = a.param(&[base, key]).or_else(|| scope.lookup(&[base, key]))
+        && let Some(ids) = a
+            .param(&[base, key])
+            .or_else(|| scope.source_ids(&[base, key]))
     {
         a.read_ids(&ids, at, &[base, key])?;
         return Some(ids);
