@@ -155,12 +155,15 @@ export default async function commerce({ frame, doc, assert, pick }) {
   const sql = one("textarea");
   find("#workspace button","Try Commerce example").click();
   assert(sql.value.includes("ALTER TABLE billing.invoices"),"Missing migration example");
-  sql.value = "ALTER TABLE billing.invoices ALTER COLUMN total TYPE integer; SELECT 1;";
+  sql.value = "ALTER TABLE billing.invoices DROP COLUMN missing, ALTER COLUMN total TYPE integer; SELECT 1;";
   sql.dispatchEvent(new Event("input"));
   find("#workspace button","Review migration").click();
   for(let i=0;i<200 && !one(".review-list");i++)await new Promise(r=>setTimeout(r,10));
   assert(one(".review-list"),"Migration report missing");
   assert(one("#workspace").textContent.includes("Partial review"),"Missing partial review warning");
+  assert(one("#workspace").textContent.includes("Statement 1, action 1") &&
+    one(".change small").textContent.includes("Statement 1, action 2"),
+    "A partial ALTER TABLE should identify both the skipped and reviewed actions");
   const affected=find(".review-list strong","reporting.receivables");
   assert(affected,"Missing downstream materialized view");
   affected.parentElement.click();
@@ -171,21 +174,27 @@ export default async function commerce({ frame, doc, assert, pick }) {
   assert(one(".trace-map")?.textContent.includes("receivables"),"Cannot trace affected object");
   find("nav button","Migration review").click();
   assert(one("textarea").value===sql.value && one(".review-list"),"Lost review on return");
-  const file = one('.trace-panel input[type="file"]');
-  const transfer = new DataTransfer();
-  transfer.items.add(new File(["DROP VIEW reporting.open_invoices;\r\n"], "change.sql"));
-  file.files = transfer.files;
-  file.dispatchEvent(new Event("change"));
-  for (let i=0;i<100 && one(".review-list");i++) await new Promise(r=>setTimeout(r,10));
+  const loadSql = (contents) => {
+    const file = one('.trace-panel input[type="file"]');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([contents], "change.sql"));
+    file.files = transfer.files;
+    return file.onchange();
+  };
+  const pending = loadSql("DROP TABLE billing.invoices;");
+  await loadSql(new Uint8Array(1048577));
+  await pending;
+  assert(one("textarea").value === sql.value && one("#workspace").textContent.includes("1 MiB") &&
+    !find("#workspace button", "Review migration").disabled,
+    "An earlier read must not replace the SQL or hide a later file error");
+  nav("Object explorer");
+  nav("Migration review");
+  assert(!one(".review-list"), "A failed file selection should not restore the old report");
+  await loadSql("DROP VIEW reporting.open_invoices;\r\n");
   assert(!one(".review-list") && one("textarea").value==="DROP VIEW reporting.open_invoices;\n",
     "File selection should replace SQL and clear the previous review");
 
-  const invalid = new DataTransfer();
-  invalid.items.add(new File(["-- ", new Uint8Array([0xff])], "invalid.sql"));
-  file.files = invalid.files;
-  file.dispatchEvent(new Event("change"));
-  for (let i=0;i<100 && !one("#workspace").textContent.includes("UTF-8");i++)
-    await new Promise(r=>setTimeout(r,10));
+  await loadSql(new Uint8Array([0xff]));
   assert(one("#workspace").textContent.includes("UTF-8") && one("textarea").value.startsWith("DROP VIEW"),
     "Invalid UTF-8 must not silently replace SQL in the editor");
 

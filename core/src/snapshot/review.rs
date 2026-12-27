@@ -1,4 +1,9 @@
-use super::{Node, field, query::Labels, rows, selectors::signature};
+use super::{
+    Node, field,
+    query::Labels,
+    rows,
+    selectors::{push_identifier, signature},
+};
 use crate::analysis::parser::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +19,39 @@ struct Target {
     after: Option<String>,
     args: Option<Vec<String>>,
 }
+
+impl Target {
+    fn object_label(&self) -> String {
+        let mut label = String::new();
+        push_identifier(&mut label, &self.schema);
+        label.push('.');
+        push_identifier(&mut label, &self.name);
+        if let Some(args) = &self.args {
+            write!(label, "({})", args.join(", ")).unwrap();
+        }
+        label
+    }
+
+    fn matches(&self, raw: &str, parser: &mut Parser) -> Result<bool, String> {
+        let Some(args) = &self.args else {
+            return Ok(raw == self.name);
+        };
+        let (base, sig) = signature(raw);
+        if base != self.name {
+            return Ok(false);
+        }
+        // Let PostgreSQL interpret argument names and modes in the captured signature.
+        let declaration = format!("CREATE FUNCTION f{sig} RETURNS void LANGUAGE sql AS 'SELECT 1'");
+        let parsed = parser.sql(&declaration).ok_or_else(|| {
+            parser
+                .failure
+                .unwrap_or("Could not parse captured function signature")
+        })?;
+        let f = &parsed["stmts"][0]["stmt"]["CreateFunctionStmt"];
+        Ok(!f.is_null() && input_types(f).as_ref().ok() == Some(args))
+    }
+}
+
 fn identifier(node: &Value) -> &str {
     field(&node["String"], "sval")
 }
@@ -258,11 +296,8 @@ fn index<'a>(s: &'a Node<'a>, bytes: &[u8]) -> Index<'a> {
         .iter()
         .map(|c| (field(c, "id"), c))
         .collect();
-    let mut members = super::group_rows(rows(s, "columns"), "objectId");
+    let members = super::group_rows(rows(s, "columns"), "objectId");
     let incoming = super::group_rows(rows(s, "relationships"), "target");
-    for columns in members.values_mut() {
-        columns.sort_unstable_by_key(|c| field(*c, "id"));
-    }
     let mut fingerprint = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         write!(fingerprint, "{byte:02x}").unwrap();
@@ -315,7 +350,7 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
         let end = stmt["stmt_len"]
             .as_u64()
             .map_or(sql.len(), |len| start + len as usize);
-        for (j, target) in targets(&stmt["stmt"]).into_iter().enumerate() {
+        'actions: for (j, target) in targets(&stmt["stmt"]).into_iter().enumerate() {
             actions += 1;
             if actions > 256 {
                 return Err(
@@ -338,52 +373,35 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
             let mut candidate = None;
             let key = (t.schema.as_str(), t.kind);
             for &(raw, id) in objects.get(&key).into_iter().flatten() {
-                if let Some(args) = &t.args {
-                    let (base, sig) = signature(raw);
-                    if base != t.name {
-                        continue;
-                    }
-                    // Parse catalog argument names and modes using the same PostgreSQL grammar.
-                    let declaration =
-                        format!("CREATE FUNCTION f{sig} RETURNS void LANGUAGE sql AS 'SELECT 1'");
-                    let parsed = parser
-                        .sql(&declaration)
-                        .ok_or("Could not parse captured function signature")?;
-                    let f = &parsed["stmts"][0]["stmt"]["CreateFunctionStmt"];
-                    if f.is_null() || input_types(f).as_ref().ok() != Some(args) {
-                        continue;
-                    }
-                } else if raw != t.name {
+                if !t.matches(raw, &mut parser)? {
                     continue;
                 }
-                if candidate.replace(id).is_some() {
-                    candidate = None;
-                    break;
+                if candidate.is_some() {
+                    issue(format!("Ambiguous {}: {}", t.kind, t.object_label()));
+                    continue 'actions;
                 }
+                candidate = Some(id);
             }
             let Some(object) = candidate else {
-                issue(format!(
-                    "No unique existing {} match for {}.{}{} in the snapshot",
-                    t.kind,
-                    t.schema,
-                    t.name,
-                    t.args
-                        .as_ref()
-                        .map(|a| format!("({})", a.join(", ")))
-                        .unwrap_or_default()
-                ));
+                issue(format!("No matching {}: {}", t.kind, t.object_label()));
                 continue;
             };
             let root = if let Some(col) = &t.column {
-                let Some(&column) = members
+                let mut matches = members
                     .get(object)
                     .into_iter()
                     .flatten()
-                    .find(|&&c| field(c, "name") == col)
-                else {
-                    issue(format!("Column not found: {}.{col}", name(object)));
+                    .filter(|&&c| field(c, "name") == col);
+                let Some(&column) = matches.next() else {
+                    let mut message = format!("Column not found: {}.", name(object));
+                    push_identifier(&mut message, col);
+                    issue(message);
                     continue;
                 };
+                if matches.next().is_some() {
+                    issue(format!("Ambiguous column: {}", name(field(column, "id"))));
+                    continue;
+                }
                 field(column, "id")
             } else {
                 object

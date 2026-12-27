@@ -144,7 +144,9 @@ postgres-viz review --file database.pgviz.json --json - < migration.sql
 
 The version 1 JSON report includes the snapshot SHA-256, ordered changes with zero-based UTF-8 byte ranges, and affected endpoints sorted by hop count and ID. Follow `viaId` to the changed target for one shortest dependency path. When paths are equally short, review prefers confirmed paths and preserves direct evidence of potential blockers. Each step includes the actual recorded relationship and its provenance. A `possible` step may rely on object-level grouping or fallback provenance. An `effect` such as `potential_blocker` or `check_index` is a review prompt. Actual errors, expression results, row counts and data conversions require separate verification.
 
-Use schema-qualified targets. Supported operations include changing a column type, dropping a column, dropping tables or views (including materialized views), and replacing existing views and functions with supported built-in argument types. All statements are evaluated against the original snapshot. The analyzer does not simulate earlier statements, resolve new dependencies, or run function bodies. Check `partial` and `issues` for unsupported actions, unmatched targets and snapshot diagnostics. An empty list cannot establish safety. Invalid SQL or exceeding the limits of 1 MiB of SQL, 256 actions or 5,000 affected endpoints fails the request.
+Use schema-qualified targets. Supported operations include changing a column type, dropping a column, dropping tables or views (including materialized views), and replacing existing views and functions with supported built-in argument types. All statements are evaluated against the original snapshot. The analyzer does not simulate earlier statements, resolve new dependencies, or run function bodies.
+
+Check `partial` and `issues` for unsupported actions, missing or ambiguous targets and snapshot diagnostics. Statement and action numbers start at 1. In a single `ALTER TABLE` with several changes, each change has its own action number. Snapshot-wide issues have neither number. An empty list cannot establish safety. Invalid SQL or exceeding the limits of 1 MiB of SQL, 256 actions or 5,000 affected endpoints fails the request.
 
 ### Connect an MCP client
 
@@ -161,7 +163,9 @@ Configure a stdio server with a fixed local snapshot. Use absolute paths when th
 }
 ```
 
-Call `review_migration` with `{"sql":"ALTER TABLE billing.invoices ALTER COLUMN total TYPE integer;"}`. The tool returns the CLI JSON in `structuredContent` and as text. It accepts only SQL text and never opens a database connection. Restart the server to load a different snapshot. Reports include database and object names, so use a snapshot appropriate for your agent.
+Call `review_migration` with `{"sql":"ALTER TABLE billing.invoices ALTER COLUMN total TYPE integer;"}`. Check `isError` before reading the result. A successful call returns the CLI JSON in `structuredContent` and as text, even when the review is partial. The 1 MiB SQL limit applies to decoded UTF-8. Each JSON request line can use up to 6 MiB plus 64 KiB to allow for escaping and protocol fields.
+
+The tool accepts only SQL text and never opens a database connection. Restart the server to load a different snapshot. Reports include database and object names, so use a snapshot appropriate for your agent.
 
 ### Compare two saved snapshots
 

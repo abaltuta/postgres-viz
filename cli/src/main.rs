@@ -256,13 +256,18 @@ fn print_review(report: &serde_json::Value, json: bool) -> io::Result<()> {
         )?;
     }
     for issue in report["issues"].as_array().unwrap() {
-        writeln!(out, "! {}", issue["message"])?;
+        write!(out, "! ")?;
+        if let Some(statement) = issue.get("statement") {
+            write!(out, "Statement {statement}, action {}  ", issue["action"])?;
+        }
+        writeln!(out, "{}", issue["message"])?;
     }
     for c in report["changes"].as_array().unwrap() {
         write!(
             out,
-            "\n{}  {} {}",
+            "\nStatement {}, action {}  {} {}",
             c["statement"],
+            c["action"],
             c["operation"].as_str().unwrap(),
             c["target"]["name"]
         )?;

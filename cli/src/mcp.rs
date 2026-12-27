@@ -59,7 +59,8 @@ fn handle(request: Value, reviewer: &Reviewer<'_>) -> Option<Value> {
 pub fn serve(reviewer: &Reviewer<'_>) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = BufWriter::new(io::stdout().lock());
-    const LIMIT: usize = 2 * 1024 * 1024;
+    // One SQL byte can take six bytes as a JSON Unicode escape. Reserve room for RPC fields.
+    const LIMIT: usize = 6 * MAX_MIGRATION_BYTES + 64 * 1024;
     let mut frame = Vec::new();
     loop {
         frame.clear();

@@ -31,6 +31,50 @@ fn repeated_reviews_share_only_the_snapshot() {
 }
 
 #[test]
+fn review_skips_ambiguous_columns_and_keeps_other_actions() {
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
+    snapshot["columns"][1]["name"] = json!("amount");
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let report = read_query(&bytes)
+        .unwrap()
+        .review(r#"ALTER TABLE billing."Invoices" DROP COLUMN amount, DROP COLUMN previous_id;"#)
+        .unwrap();
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(report["changes"][0]["target"]["id"], "previous");
+    assert_eq!(report["issues"][0]["action"], 1);
+    assert_eq!(
+        report["issues"][0]["message"],
+        r#"Ambiguous column: billing."Invoices".amount"#
+    );
+}
+
+#[test]
+fn review_distinguishes_missing_and_duplicate_overloads() {
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
+    snapshot["objects"][1]["name"] = json!("invoice_total(x int)");
+    snapshot["objects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"other","kind":"function","schema":"billing","name":"invoice_total(y integer)"}));
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let report = read_query(&bytes)
+        .unwrap()
+        .review("CREATE OR REPLACE FUNCTION billing.invoice_total(int) RETURNS int LANGUAGE sql RETURN 1;
+                 CREATE OR REPLACE FUNCTION billing.invoice_total() RETURNS int LANGUAGE sql RETURN 1;")
+        .unwrap();
+    assert_eq!(report["changes"], json!([]));
+    assert_eq!(
+        report["issues"][0]["message"],
+        "Ambiguous function: billing.invoice_total(integer)"
+    );
+    assert_eq!(
+        report["issues"][1]["message"],
+        "No matching function: billing.invoice_total()"
+    );
+}
+
+#[test]
 fn review_prefers_confirmed_paths_at_the_same_depth() {
     let mut snapshot: Value = serde_json::from_slice(QUOTED_INVOICES).unwrap();
     snapshot["objects"] = json!([

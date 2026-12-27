@@ -361,18 +361,18 @@ type Affected = Endpoint & {
   effect: string;
   relationship: Relationship & { targetName: string };
 };
+type Action = { statement: number; action: number };
 interface Report {
   scope: string;
   partial: boolean;
-  issues: { statement?: number; message: string }[];
-  changes: {
+  issues: (Partial<Action> & { message: string })[];
+  changes: (Action & {
     target: Endpoint;
-    statement: number;
     operation: string;
     before?: string;
     after?: string;
     affected: Affected[];
-  }[];
+  })[];
 }
 export interface ReviewState {
   sql: string;
@@ -410,6 +410,9 @@ export function migrationReview(
   input.value = state.sql;
   const actions = el(panel, "div", undefined, "tools");
   const result = el(panel, "div");
+  function location({ statement, action }: Partial<Action>) {
+    return statement ? `Statement ${statement}, action ${action} · ` : "";
+  }
   function show(report: Report) {
     result.replaceChildren();
     el(result, "p", report.scope, "muted");
@@ -417,15 +420,11 @@ export function migrationReview(
       el(result, "strong", "Partial review · Some dependencies or actions could not be resolved.");
     }
     for (const issue of report.issues) {
-      el(
-        result,
-        "p",
-        (issue.statement ? "Statement " + issue.statement + " · " : "") + issue.message,
-      );
+      el(result, "p", location(issue) + issue.message);
     }
     for (const c of report.changes) {
       const group = el(result, "section", undefined, "change");
-      el(group, "small", "Statement " + c.statement + " / " + c.operation.replaceAll("_", " "));
+      el(group, "small", location(c) + c.operation.replaceAll("_", " "));
       const row = el(group, "div", undefined, "tools");
       el(row, "h3", c.target.name + (c.after ? " · " + c.before + " → " + c.after : ""));
       button(row, "Trace users", () => go(c.target.id));
@@ -496,6 +495,7 @@ export function migrationReview(
   let version = 0;
   const run = button(actions, "Review migration", async () => {
     const ticket = ++version;
+    state.report = undefined;
     run.disabled = true;
     result.textContent = "Reviewing dependencies…";
     try {
@@ -542,11 +542,13 @@ export function migrationReview(
     if (!selected) {
       return;
     }
+    const ticket = ++version;
+    state.report = undefined;
     if (selected.size > 1048576) {
+      run.disabled = false;
       result.textContent = "Choose a SQL file up to 1 MiB.";
       return;
     }
-    const ticket = ++version;
     run.disabled = true;
     try {
       const sql = strictUtf8.decode(await selected.arrayBuffer());

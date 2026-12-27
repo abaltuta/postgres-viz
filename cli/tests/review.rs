@@ -224,6 +224,32 @@ fn cycles_and_row_order_do_not_change_shortest_paths() {
 }
 
 #[test]
+fn text_review_identifies_each_action_in_a_statement() {
+    let sql = "ALTER TABLE billing.invoices DROP COLUMN missing, DROP COLUMN paid; SELECT 1;";
+    let out = run(&["review", "--file", FILE, "-"], sql);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("! Statement 1, action 1"));
+    assert!(text.contains("Statement 1, action 2  drop_column"));
+    assert!(text.contains("! Statement 2, action 1"));
+}
+
+#[test]
+fn mcp_accepts_json_escapes_up_to_the_decoded_sql_limit() {
+    let sql = "DROP VIEW reporting.open_invoices;";
+    let padding = postgres_viz_core::snapshot::MAX_MIGRATION_BYTES - sql.len();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"review_migration","arguments":{"sql":sql}}});
+    let line = request
+        .to_string()
+        .replace(sql, &format!("{sql}{}", r"\u0020".repeat(padding)));
+    let out = run(&["mcp", "--file", FILE], &line);
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(response["id"], 1, "{response}");
+    assert_eq!(response["result"]["structuredContent"], review(sql));
+}
+
+#[test]
 fn mcp_matches_cli() {
     let messages = [
         json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
