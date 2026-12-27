@@ -72,7 +72,7 @@ fn run() -> Result<ExitCode, String> {
             let worker = std::env::current_exe().map_err(|e| e.to_string())?;
             let query = snapshot::read_query(&bytes, &worker)?;
             match (command, pos) {
-                ("mcp", []) => mcp::serve(&query).map_err(|e| e.to_string()),
+                ("mcp", []) => mcp::serve(&query.reviewer()).map_err(|e| e.to_string()),
                 ("review", [path]) => {
                     let sql = if path == "-" {
                         read_sql(io::stdin())?

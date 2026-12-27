@@ -8,6 +8,67 @@ fn read_query(bytes: &[u8]) -> Result<Query<'_>, String> {
     super::read_query(bytes, std::path::Path::new(""))
 }
 
+#[test]
+fn repeated_reviews_share_only_the_snapshot() {
+    let query = read_query(COMMERCE).unwrap();
+    let reviewer = query.reviewer();
+    let sql = r#"ALTER TABLE billing."Invoices" ALTER COLUMN amount TYPE integer"#;
+    let expected = query.review(sql).unwrap();
+    assert_eq!(
+        expected["changes"][0]["affected"].as_array().unwrap().len(),
+        2
+    );
+    assert!(reviewer.index.get().is_none());
+    assert_eq!(reviewer.review(sql).unwrap(), expected);
+    assert!(reviewer.index.get().is_some());
+    assert!(reviewer.review("ALTER TABLE").is_err());
+    let other = "DROP VIEW billing.summary";
+    assert_eq!(
+        reviewer.review(other).unwrap(),
+        query.review(other).unwrap()
+    );
+    assert_eq!(reviewer.review(sql).unwrap(), expected);
+}
+
+#[test]
+fn review_prefers_confirmed_paths_at_the_same_depth() {
+    let mut snapshot: Value = serde_json::from_slice(COMMERCE).unwrap();
+    snapshot["objects"] = json!([
+        {"id":"t","kind":"table","name":"t","schema":"s"},
+        {"id":"a","kind":"view","name":"a","schema":"s"},
+        {"id":"b","kind":"view","name":"b","schema":"s"},
+        {"id":"c","kind":"view","name":"c","schema":"s"},
+        {"id":"d","kind":"view","name":"d","schema":"s"}
+    ]);
+    snapshot["columns"] =
+        json!([{"id":"x","objectId":"t","name":"x","type":"integer","position":1}]);
+    snapshot["definitions"] = json!([]);
+    snapshot["evidence"] = json!([]);
+    snapshot["diagnostics"] = json!({"warnings":[],"unresolved":[]});
+    snapshot["relationships"] = json!([
+        {"id":"1","source":"a","target":"x","kind":"reads","provenance":"fallback"},
+        {"id":"2","source":"a","target":"x","kind":"reads","provenance":"parsed"},
+        {"id":"3","source":"a","target":"x","kind":"reads","provenance":"catalog"},
+        {"id":"4","source":"b","target":"x","kind":"reads","provenance":"parsed"},
+        {"id":"5","source":"c","target":"a","kind":"reads","provenance":"fallback"},
+        {"id":"6","source":"c","target":"b","kind":"reads","provenance":"parsed"},
+        {"id":"7","source":"d","target":"c","kind":"reads","provenance":"parsed"},
+        {"id":"8","source":"d","target":"x","kind":"reads","provenance":"fallback"}
+    ]);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let report = read_query(&bytes)
+        .unwrap()
+        .review("ALTER TABLE s.t ALTER COLUMN x TYPE bigint")
+        .unwrap();
+    let rows = &report["changes"][0]["affected"];
+    assert_eq!(rows[0]["effect"], "potential_blocker");
+    assert_eq!(rows[0]["relationship"]["id"], "3");
+    assert_eq!(rows[2]["id"], "d");
+    assert_eq!(rows[2]["depth"], 1);
+    assert_eq!(rows[3]["viaId"], "b");
+    assert_eq!(rows[3]["possible"], false);
+}
+
 fn refs(
     s: &Value,
     selector: &str,

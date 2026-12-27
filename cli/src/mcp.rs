@@ -1,4 +1,4 @@
-use postgres_viz_core::snapshot::{MAX_MIGRATION_BYTES, Query};
+use postgres_viz_core::snapshot::{MAX_MIGRATION_BYTES, Reviewer};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufWriter, Read, Write};
 
@@ -6,7 +6,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn handle(request: Value, query: &Query<'_>) -> Option<Value> {
+fn handle(request: Value, reviewer: &Reviewer<'_>) -> Option<Value> {
     let id = &request["id"];
     if request["jsonrpc"] != "2.0"
         || !request["method"].is_string()
@@ -39,7 +39,7 @@ fn handle(request: Value, query: &Query<'_>) -> Option<Value> {
             else {
                 return Some(error(id, -32602, "Expected only a string sql argument"));
             };
-            match query.review(sql) {
+            match reviewer.review(sql) {
                 Ok(value) => {
                     let mut result = json!({"content":[{"type":"text"}]});
                     result["content"][0]["text"] = value.to_string().into();
@@ -56,7 +56,7 @@ fn handle(request: Value, query: &Query<'_>) -> Option<Value> {
     Some(response)
 }
 
-pub fn serve(query: &Query<'_>) -> io::Result<()> {
+pub fn serve(reviewer: &Reviewer<'_>) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = BufWriter::new(io::stdout().lock());
     const LIMIT: usize = 2 * 1024 * 1024;
@@ -77,7 +77,7 @@ pub fn serve(query: &Query<'_>) -> io::Result<()> {
             Some(error(&Value::Null, -32600, "Request too large"))
         } else {
             match serde_json::from_slice(&frame) {
-                Ok(request) => handle(request, query),
+                Ok(request) => handle(request, reviewer),
                 Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
             }
         };

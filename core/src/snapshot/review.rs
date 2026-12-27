@@ -2,7 +2,7 @@ use super::{Node, field, query::Labels, rows, selectors::signature};
 use crate::analysis::parser::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 struct Target {
@@ -216,15 +216,72 @@ fn finding(kind: &str, edge: &str, op: &str, blocker: bool) -> (&'static str, &'
     (if blocker { "potential_blocker" } else { effect }, reason)
 }
 
-pub(super) fn analyze(
-    s: &Node<'_>,
-    worker: &std::path::Path,
-    bytes: &[u8],
-    sql: &str,
-) -> Result<Value, String> {
+struct Step<'a> {
+    edge: &'a Node<'a>,
+    via: &'a str,
+    possible: bool,
+    blocker: bool,
+}
+
+impl Step<'_> {
+    fn rank(&self) -> (bool, bool, bool, &str, &str) {
+        (
+            self.possible,
+            !self.blocker,
+            field(self.edge, "provenance") != "catalog",
+            self.via,
+            field(self.edge, "id"),
+        )
+    }
+}
+
+pub(super) struct Index<'a> {
+    labels: Labels<'a, Node<'a>>,
+    objects: HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str)>>,
+    columns: HashMap<&'a str, &'a Node<'a>>,
+    members: HashMap<&'a str, Vec<&'a Node<'a>>>,
+    incoming: HashMap<&'a str, Vec<&'a Node<'a>>>,
+    fingerprint: String,
+}
+
+fn index<'a>(s: &'a Node<'a>, bytes: &[u8]) -> Index<'a> {
+    let labels = Labels::new(s);
+    let mut objects: HashMap<_, Vec<_>> = HashMap::new();
+    for o in rows(s, "objects") {
+        let key = (field(o, "schema"), field(o, "kind"));
+        objects
+            .entry(key)
+            .or_default()
+            .push((field(o, "name"), field(o, "id")));
+    }
+    let columns = rows(s, "columns")
+        .iter()
+        .map(|c| (field(c, "id"), c))
+        .collect();
+    let mut members = super::group_rows(rows(s, "columns"), "objectId");
+    let incoming = super::group_rows(rows(s, "relationships"), "target");
+    for columns in members.values_mut() {
+        columns.sort_unstable_by_key(|c| field(*c, "id"));
+    }
+    let mut fingerprint = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(fingerprint, "{byte:02x}").unwrap();
+    }
+    Index {
+        labels,
+        objects,
+        columns,
+        members,
+        incoming,
+        fingerprint,
+    }
+}
+
+pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value, String> {
     if sql.len() > super::MAX_MIGRATION_BYTES {
         return Err("Migration exceeds 1 MiB".into());
     }
+    let super::Query(s, worker, bytes) = reviewer.query;
     let mut parser = Parser::with_worker(0, worker);
     let ast = parser
         .sql(sql)
@@ -233,25 +290,15 @@ pub(super) fn analyze(
         .as_array()
         .filter(|v| !v.is_empty())
         .ok_or("Expected migration SQL")?;
-    let labels = Labels::new(s);
-    let mut objects: HashMap<_, Vec<_>> = HashMap::new();
-    for o in rows(s, "objects") {
-        let key = (field(o, "schema"), field(o, "kind"));
-        objects.entry(key).or_default().push((field(o, "name"), o));
-    }
-    let columns = rows(s, "columns")
-        .iter()
-        .map(|c| (field(c, "id"), c))
-        .collect();
-    let mut members = super::group_rows(rows(s, "columns"), "objectId");
-    let name = |id: &str| labels.endpoint(id, &columns);
-    let mut incoming = super::group_rows(rows(s, "relationships"), "target");
-    for edges in incoming.values_mut() {
-        edges.sort_by_key(|e| (field(*e, "source"), field(*e, "id")));
-    }
-    for columns in members.values_mut() {
-        columns.sort_unstable_by_key(|c| field(*c, "id"));
-    }
+    let Index {
+        labels,
+        objects,
+        columns,
+        members,
+        incoming,
+        fingerprint,
+    } = reviewer.index.get_or_init(|| index(s, bytes));
+    let name = |id: &str| labels.endpoint(id, columns);
     let mut changes = Vec::new();
     let mut issues = Vec::new();
     let warnings = rows(&s["diagnostics"], "warnings").len();
@@ -288,7 +335,7 @@ pub(super) fn analyze(
             };
             let mut candidate = None;
             let key = (t.schema.as_str(), t.kind);
-            for &(raw, o) in objects.get(&key).into_iter().flatten() {
+            for &(raw, id) in objects.get(&key).into_iter().flatten() {
                 if let Some(args) = &t.args {
                     let (base, sig) = signature(raw);
                     if base != t.name {
@@ -307,7 +354,7 @@ pub(super) fn analyze(
                 } else if raw != t.name {
                     continue;
                 }
-                if candidate.replace(field(o, "id")).is_some() {
+                if candidate.replace(id).is_some() {
                     candidate = None;
                     break;
                 }
@@ -348,63 +395,83 @@ pub(super) fn analyze(
             change["after"] = json!(t.after);
             let mut affected = Vec::new();
             let mut seen = HashSet::from([root]);
-            let mut queue = VecDeque::from([(root, 0usize, false)]);
-            // A relation-only edge cannot prove a particular column was read.
-            while let Some((id, d, possible)) = queue.pop_front() {
-                let mut inputs = vec![(id, possible)];
-                if id == root && root != object {
-                    inputs.push((object, true));
-                }
-                if matches!(labels.kind(id), "view" | "matview" | "table") {
-                    for &column in members.get(id).into_iter().flatten() {
-                        let member = field(column, "id");
-                        if seen.insert(member) {
-                            inputs.push((member, possible || d > 0));
+            let mut frontier = vec![(root, false)];
+            let mut depth = 0;
+            while !frontier.is_empty() {
+                depth += 1;
+                let mut inputs = Vec::new();
+                for (id, possible) in frontier.drain(..) {
+                    inputs.push((id, id, possible));
+                    // A relation-only edge cannot prove a particular column was read.
+                    if id == root && root != object {
+                        inputs.push((id, object, true));
+                    }
+                    if matches!(labels.kind(id), "view" | "matview" | "table") {
+                        for &column in members.get(id).into_iter().flatten() {
+                            let member = field(column, "id");
+                            if seen.insert(member) {
+                                inputs.push((id, member, possible || depth > 1));
+                            }
                         }
                     }
                 }
-                for (input, indirect) in inputs {
+                // Settle a whole hop before propagating uncertainty to the next one.
+                let mut next: BTreeMap<_, Step> = BTreeMap::new();
+                for (id, input, indirect) in inputs {
                     for &edge in incoming.get(input).into_iter().flatten() {
                         let source = field(edge, "source");
-                        if !seen.insert(source) {
+                        if seen.contains(source) {
                             continue;
                         }
-                        if budget == 0 {
-                            return Err("Review exceeds 5000 affected endpoints. Split the migration or narrow the snapshot.".into());
-                        }
-                        budget -= 1;
                         let k = labels.kind(source);
                         let rel = field(edge, "kind");
                         let uncertain = indirect || field(edge, "provenance") == "fallback";
-                        let blocker = d == 0
+                        let blocker = depth == 1
                             && !uncertain
                             && t.operation == "alter_column_type"
                             && field(edge, "provenance") == "catalog"
                             && (matches!(k, "function" | "procedure" | "view" | "matview")
                                 || (k == "column" && rel == "default"));
-                        let (effect, reason) = finding(k, rel, t.operation, blocker);
-                        affected.push((d + 1, source, json!({
-                            "id":source, "name":name(source), "kind":k, "depth":d+1,
-                            "via":name(id), "viaId":id, "possible":uncertain,
-                            "relationship":{
-                                "id":field(edge,"id"), "kind":rel, "source":source,
-                                "target":input, "targetName":name(input), "provenance":field(edge,"provenance")
-                            },
-                            "effect":effect, "reason":reason
-                        })));
-                        queue.push_back((source, d + 1, uncertain));
+                        let step = Step {
+                            edge,
+                            via: id,
+                            possible: uncertain,
+                            blocker,
+                        };
+                        if next
+                            .get(source)
+                            .is_none_or(|best| step.rank() < best.rank())
+                        {
+                            next.insert(source, step);
+                            if next.len() > budget {
+                                return Err("Review exceeds 5000 affected endpoints. Split the migration or narrow the snapshot.".into());
+                            }
+                        }
                     }
                 }
+                budget -= next.len();
+                for (source, step) in next {
+                    seen.insert(source);
+                    let edge = step.edge;
+                    let input = field(edge, "target");
+                    let k = labels.kind(source);
+                    let rel = field(edge, "kind");
+                    let (effect, reason) = finding(k, rel, t.operation, step.blocker);
+                    affected.push(json!({
+                        "id":source, "name":name(source), "kind":k, "depth":depth,
+                        "via":name(step.via), "viaId":step.via, "possible":step.possible,
+                        "relationship":{
+                            "id":field(edge,"id"), "kind":rel, "source":source,
+                            "target":input, "targetName":name(input), "provenance":field(edge,"provenance")
+                        },
+                        "effect":effect, "reason":reason
+                    }));
+                    frontier.push((source, step.possible));
+                }
             }
-            affected.sort_unstable_by_key(|&(depth, id, _)| (depth, id));
-            change["affected"] =
-                Value::Array(affected.into_iter().map(|(_, _, row)| row).collect());
+            change["affected"] = Value::Array(affected);
             changes.push(change);
         }
-    }
-    let mut fingerprint = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(fingerprint, "{byte:02x}").unwrap();
     }
     let mut report = json!({
         "version":1, "database":field(s,"database"), "snapshotSha256":fingerprint,

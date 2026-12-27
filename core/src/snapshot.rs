@@ -401,9 +401,27 @@ pub fn read(bytes: &[u8]) -> Result<Value, String> {
 
 pub struct Query<'a>(Node<'a>, &'a std::path::Path, &'a [u8]);
 
-impl Query<'_> {
+pub struct Reviewer<'a> {
+    query: &'a Query<'a>,
+    index: std::sync::OnceLock<review::Index<'a>>,
+}
+
+impl Reviewer<'_> {
     pub fn review(&self, sql: &str) -> Result<Value, String> {
-        review::analyze(&self.0, self.1, self.2, sql)
+        review::analyze(self, sql)
+    }
+}
+
+impl Query<'_> {
+    pub fn reviewer(&self) -> Reviewer<'_> {
+        Reviewer {
+            query: self,
+            index: Default::default(),
+        }
+    }
+
+    pub fn review(&self, sql: &str) -> Result<Value, String> {
+        self.reviewer().review(sql)
     }
 
     pub fn find(&self, term: &str) -> Result<String, String> {

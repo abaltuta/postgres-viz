@@ -1,4 +1,4 @@
-use postgres_viz_core::snapshot::{self, Query};
+use postgres_viz_core::snapshot::{self, Reviewer};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -11,7 +11,7 @@ fn respond(
     mut stream: TcpStream,
     host: &str,
     data: &[u8],
-    query: &Query<'_>,
+    reviewer: &Reviewer<'_>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -69,7 +69,7 @@ fn respond(
             reader.read_exact(&mut sql)?;
             let report = std::str::from_utf8(&sql)
                 .map_err(|_| "Expected UTF-8 SQL".to_string())
-                .and_then(|sql| query.review(sql));
+                .and_then(|sql| reviewer.review(sql));
             match report {
                 Ok(value) => {
                     review = value.to_string();
@@ -128,6 +128,7 @@ fn respond(
 pub fn serve(data: Vec<u8>, browser: bool) -> Result<(), String> {
     let worker = std::env::current_exe().map_err(|e| e.to_string())?;
     let query = snapshot::read_query(&data, &worker)?;
+    let reviewer = query.reviewer();
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let host = listener
         .local_addr()
@@ -158,7 +159,7 @@ pub fn serve(data: Vec<u8>, browser: bool) -> Result<(), String> {
         for connection in listener.incoming() {
             let stream = connection.map_err(|e| e.to_string())?;
             scope.spawn(|| {
-                let _ = respond(stream, &host, &data, &query);
+                let _ = respond(stream, &host, &data, &reviewer);
             });
         }
         Ok(())
