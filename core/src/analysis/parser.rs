@@ -260,13 +260,13 @@ struct Worker {
 #[test]
 fn second_worker_start_failure_reaches_the_primary_parser() {
     let missing = tempfile::tempdir().unwrap().path().join("missing-worker");
-    let mut parser = Parser::with_worker(160000, &missing);
+    let mut parser = Parser::new(160000, &missing);
     let mut items = [&Value::Null; 64];
     items[63] = &Value::Bool(true);
     let result = super::batch(
         &items,
         &mut parser,
-        &mut super::Changes::default(),
+        &mut super::AnalysisResult::default(),
         |rows, p, _| {
             if rows.last()?.as_bool() == Some(true) {
                 p.request(Request::SqlScan, "SELECT 1")?;
@@ -330,7 +330,6 @@ impl Drop for Worker {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Parser {
     executable: std::path::PathBuf,
     worker: Option<Worker>,
@@ -342,22 +341,25 @@ pub(crate) struct Parser {
 
 impl Parser {
     #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn for_test() -> Self {
+        Self::for_version(0)
     }
     #[cfg(test)]
     pub(crate) fn for_version(version: i32) -> Self {
-        Self::with_worker(version, std::path::Path::new(""))
+        Self::new(version, std::path::Path::new(""))
     }
-    pub(crate) fn with_worker(version: i32, executable: &std::path::Path) -> Self {
+    pub(crate) fn new(version: i32, executable: &std::path::Path) -> Self {
         Self {
             executable: executable.to_owned(),
+            worker: None,
+            failure: None,
             version,
-            ..Self::default()
+            #[cfg(test)]
+            scans: 0,
         }
     }
     pub(super) fn fork(&self) -> Self {
-        Self::with_worker(self.version, &self.executable)
+        Self::new(self.version, &self.executable)
     }
     fn request(&mut self, request: Request, sql: &str) -> Option<Response> {
         if self.failure.is_some() {

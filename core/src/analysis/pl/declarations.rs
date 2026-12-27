@@ -166,7 +166,7 @@ fn row_types_respect_schema_visibility_and_ambiguity() {
         ));
     }
     let body = "DECLARE a events%ROWTYPE; b s.events%ROWTYPE; c bigint; BEGIN NULL; END";
-    let decls = scan(body, &Parser::new().scan(body).unwrap()).unwrap();
+    let decls = scan(body, &Parser::for_test().scan(body).unwrap()).unwrap();
     let mut routine = cap.metadata[0].1.clone();
     let catalog = Catalog::new(&cap);
     assert_eq!(resolve(&catalog, &routine, &decls[2]), None);

@@ -1,9 +1,9 @@
 use super::*;
 
 fn analyze(input: &Capture) -> (Vec<Value>, Vec<Value>) {
-    let mut changes = Changes::default();
-    views(&Catalog::new(input), &mut Parser::new(), &mut changes).unwrap();
-    (changes.edges, changes.proofs)
+    let mut result = AnalysisResult::default();
+    views(&Catalog::new(input), &mut Parser::for_test(), &mut result).unwrap();
+    (result.edges, result.proofs)
 }
 
 #[test]

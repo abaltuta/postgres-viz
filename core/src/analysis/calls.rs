@@ -840,7 +840,7 @@ fn record(
             a.proof(&edge, node, source, call)?;
         }
         _ => {
-            a.changes.diagnostics.push(ambiguous(a.owner, parts, ids));
+            a.result.diagnostics.push(ambiguous(a.owner, parts, ids));
         }
     }
     Some(())
@@ -1033,8 +1033,8 @@ mod tests {
         ] {
             c.metadata.push(("routine".into(),json!({"kind":"f","schema":"s","name":"evaluate","id":id,"argModes":[mode],"inputCount":1,"inputTypes":types,"variadicType":var})));
         }
-        let mut parser = super::super::Parser::new();
-        let mut changes = super::super::Changes::default();
+        let mut parser = super::super::Parser::for_test();
+        let mut result = super::super::AnalysisResult::default();
         let catalog = super::super::Catalog::new(&c);
         let mut existing = Default::default();
         let (_, a) = Resolver::parse(
@@ -1043,7 +1043,7 @@ mod tests {
             Mode::Routine,
             src,
             &mut parser,
-            &mut changes,
+            &mut result,
             &mut existing,
         )
         .unwrap();
@@ -1072,8 +1072,8 @@ mod tests {
         ] {
             c.metadata.push(("routine".into(),json!({"kind":"f","schema":schema,"name":"pick","id":id,"inputCount":1,"inputTypes":types})));
         }
-        let mut parser = super::super::Parser::new();
-        let mut changes = super::super::Changes::default();
+        let mut parser = super::super::Parser::for_test();
+        let mut result = super::super::AnalysisResult::default();
         let catalog = super::super::Catalog::new(&c);
         let mut existing = Default::default();
         let (tree, mut a) = Resolver::parse(
@@ -1082,17 +1082,17 @@ mod tests {
             Mode::Routine,
             src,
             &mut parser,
-            &mut changes,
+            &mut result,
             &mut existing,
         )
         .unwrap();
         for call in list(&tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"]) {
             resolve(&mut a, &call["ResTarget"]["val"]["FuncCall"], None, false).unwrap();
         }
-        assert_eq!(a.changes.edges[0]["target"], "f2");
-        assert_eq!(a.changes.proofs.len(), 1);
+        assert_eq!(a.result.edges[0]["target"], "f2");
+        assert_eq!(a.result.proofs.len(), 1);
         assert_eq!(
-            a.changes.diagnostics[0],
+            a.result.diagnostics[0],
             json!({"ownerId":"caller","identifier":"pick","snippet":"pick(...)","reason":"ambiguous","candidateIds":["f1","f2"]})
         );
     }

@@ -126,8 +126,8 @@ fn respond(
 }
 
 pub fn serve(data: Vec<u8>, browser: bool) -> Result<(), String> {
-    let worker = std::env::current_exe().map_err(|e| e.to_string())?;
-    let query = snapshot::read_query(&data, &worker)?;
+    let worker_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let query = snapshot::read_query(&data, &worker_path)?;
     let reviewer = query.reviewer();
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let host = listener

@@ -111,7 +111,7 @@ pub(super) fn choose(
 
 #[cfg(test)]
 mod tests {
-    use crate::analysis::{Changes, parser::Parser, routines};
+    use crate::analysis::{AnalysisResult, parser::Parser, routines};
     use crate::catalog::Capture;
     use serde_json::json;
 
@@ -145,7 +145,7 @@ mod tests {
             "language":"plpgsql","schema":"s","name":"f","body":body,"definition":def,"argRelations":[],"argTypes":[],"inputCount":0}),
                 )],
             };
-            let Changes {
+            let AnalysisResult {
                 edges, diagnostics, ..
             } = routines::analyze(
                 &crate::analysis::query::Catalog::new(&c),

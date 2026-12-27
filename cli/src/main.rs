@@ -69,8 +69,8 @@ fn run() -> Result<ExitCode, String> {
         command @ ("review" | "mcp") => {
             let file = args.get("file").ok_or("expected --file SNAPSHOT")?;
             let bytes = read(file)?;
-            let worker = std::env::current_exe().map_err(|e| e.to_string())?;
-            let query = snapshot::read_query(&bytes, &worker)?;
+            let worker_path = std::env::current_exe().map_err(|e| e.to_string())?;
+            let query = snapshot::read_query(&bytes, &worker_path)?;
             match (command, pos) {
                 ("mcp", []) => mcp::serve(&query.reviewer()).map_err(|e| e.to_string()),
                 ("review", [path]) => {
@@ -132,15 +132,15 @@ fn run() -> Result<ExitCode, String> {
             if args.command == "scan" && output.is_none() {
                 return Err("scan requires --out FILE".into());
             }
-            let worker = std::env::current_exe().map_err(|e| e.to_string())?;
-            let result = viz::scan(
+            let worker_path = std::env::current_exe().map_err(|e| e.to_string())?;
+            let snapshot = viz::scan(
                 viz::connect(&conn, |name| std::env::var_os(name))?,
                 args.values("schema"),
                 args.values("exclude-schema"),
                 !args.enabled("no-fks"),
-                &worker,
+                &worker_path,
             )?;
-            present_snapshot(&result, output, args.enabled("no-browser"))
+            present_snapshot(&snapshot, output, args.enabled("no-browser"))
         }
         command @ ("open" | "export-structure") => {
             let file = match pos {
@@ -202,12 +202,12 @@ fn run() -> Result<ExitCode, String> {
             if let Some(("", _)) = target {
                 return Err("impact requires a non-empty destination".into());
             }
-            let worker = if column || matches!(target, Some((_, true))) {
+            let worker_path = if column || matches!(target, Some((_, true))) {
                 std::env::current_exe().map_err(|e| e.to_string())?
             } else {
                 Default::default()
             };
-            let query = snapshot::read_query(&bytes, &worker)?;
+            let query = snapshot::read_query(&bytes, &worker_path)?;
             if command == "refs" {
                 print_output(query.refs(name, column, direction, depth.unwrap_or(2), json)?)
             } else {

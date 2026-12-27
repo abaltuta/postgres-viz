@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn decoder_limits_do_not_report_valid_nested_sql_as_rejected() {
         let sql = format!("SELECT {}1{}", "f(".repeat(96), ")".repeat(96));
-        assert_ne!(Parser::new().sql_rejected(&sql), Some(true));
+        assert_ne!(Parser::for_test().sql_rejected(&sql), Some(true));
     }
 
     #[test]

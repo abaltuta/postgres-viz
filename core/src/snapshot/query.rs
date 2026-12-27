@@ -177,7 +177,7 @@ pub(super) fn endpoint<'a, V: JsonValue>(
     labels: &Labels<'a, V>,
     selector: &str,
     column: bool,
-    worker: &std::path::Path,
+    worker_path: &std::path::Path,
 ) -> Result<&'a V, String> {
     let kind = if column { "column" } else { "object" };
     let missing = || format!("{kind} not found: {selector}");
@@ -194,7 +194,7 @@ pub(super) fn endpoint<'a, V: JsonValue>(
         .ok_or_else(missing);
     }
     if column {
-        let mut names = column_names(selector, worker)?;
+        let mut names = column_names(selector, worker_path)?;
         let lookup = |[schema, table, column]: &[String; 3]| {
             let mut matches = rows(s, "columns").iter().filter(|&c| {
                 if field(c, "name") != column {
@@ -338,7 +338,7 @@ pub(super) fn edge_fields(direction: &str) -> Result<(&'static str, &'static str
 
 pub(super) fn refs(
     s: &Node<'_>,
-    worker: &std::path::Path,
+    worker_path: &std::path::Path,
     selector: &str,
     column: bool,
     direction: &str,
@@ -354,7 +354,7 @@ pub(super) fn refs(
         return Err("--depth must be 1 or 2".into());
     }
     let labels = Labels::new(s);
-    let selected = endpoint(s, &labels, &selector, column, worker)?;
+    let selected = endpoint(s, &labels, &selector, column, worker_path)?;
     let id = field(selected, "id");
     let relationships = rows(s, "relationships");
     let mut first_edges = Vec::new();

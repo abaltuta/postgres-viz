@@ -82,22 +82,25 @@ fn declaration_workloads() {
                 .push(("visible_relation".into(), json!({"name":name,"id":id})));
         }
         let start = Instant::now();
-        let changes = analyze(&query::Catalog::new(black_box(&cap)), &mut Parser::new())
-            .unwrap_or_else(|| panic!("{case}"));
+        let result = analyze(
+            &query::Catalog::new(black_box(&cap)),
+            &mut Parser::for_test(),
+        )
+        .unwrap_or_else(|| panic!("{case}"));
         let elapsed = start.elapsed();
-        assert_eq!(changes.fallbacks, 0, "{case}");
-        assert!(!changes.edges.is_empty(), "{case}");
-        assert!(changes.proofs.len() >= routines, "{case}");
+        assert_eq!(result.fallbacks, 0, "{case}");
+        assert!(!result.edges.is_empty(), "{case}");
+        assert!(result.proofs.len() >= routines, "{case}");
         println!("bench {case} {}", elapsed.as_nanos());
         if let Some(dir) = std::env::var_os("DECLARATION_OUTPUT") {
-            let mut removed: Vec<_> = changes.removed.into_iter().collect();
+            let mut removed: Vec<_> = result.removed.into_iter().collect();
             removed.sort();
             let rows = (
-                changes.edges,
-                changes.proofs,
-                changes.diagnostics,
+                result.edges,
+                result.proofs,
+                result.diagnostics,
                 removed,
-                changes.fallbacks,
+                result.fallbacks,
             );
             std::fs::write(
                 std::path::Path::new(&dir).join(case),

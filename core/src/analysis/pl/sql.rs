@@ -28,9 +28,9 @@ fn calls_distinguish_column_and_whole_row_overloads() {
             json!({"id":id,"kind":"f","schema":"s","name":"pick","inputCount":1,"inputTypes":oid,"argTypes":[oid]}),
         ));
         }
-        let changes = analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
-        assert!(changes.diagnostics.is_empty());
-        let targets: Vec<_> = changes
+        let result = analyze(&query::Catalog::new(&cap), &mut Parser::for_test()).unwrap();
+        assert!(result.diagnostics.is_empty());
+        let targets: Vec<_> = result
             .edges
             .iter()
             .filter(|edge| edge["kind"] == "calls")
@@ -61,7 +61,7 @@ impl State<'_, '_> {
         let parts = names(&f["funcname"])?;
         let catalog = self.catalog.calls();
         let (diags, target) = catalog.procedure(self.capture, self.routine, f)?;
-        self.changes.diagnostics.extend(diags);
+        self.result.diagnostics.extend(diags);
         let Some((id, slots)) = target else {
             return self.scoped_query(parser, source, &f["args"]);
         };

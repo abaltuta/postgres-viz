@@ -317,7 +317,7 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
         return Err("Migration exceeds 1 MiB".into());
     }
     let s = &reviewer.query.snapshot;
-    let mut parser = Parser::with_worker(0, reviewer.query.worker);
+    let mut parser = Parser::new(0, reviewer.query.worker_path);
     let ast = parser
         .sql(sql)
         .ok_or_else(|| parser.failure.unwrap_or("Could not parse migration SQL"))?;

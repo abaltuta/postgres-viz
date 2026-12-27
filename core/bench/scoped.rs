@@ -72,26 +72,29 @@ fn scoped_workloads() {
             cap.metadata.push(("routine".into(), r));
         }
         let start = Instant::now();
-        let changes = analyze(&query::Catalog::new(black_box(&cap)), &mut Parser::new())
-            .unwrap_or_else(|| panic!("{case}"));
+        let result = analyze(
+            &query::Catalog::new(black_box(&cap)),
+            &mut Parser::for_test(),
+        )
+        .unwrap_or_else(|| panic!("{case}"));
         let elapsed = start.elapsed();
-        assert_eq!(changes.fallbacks, 0, "{case}");
+        assert_eq!(result.fallbacks, 0, "{case}");
         assert!(
-            changes.edges.len() >= routines * if case == "simple" { 1 } else { 32 },
+            result.edges.len() >= routines * if case == "simple" { 1 } else { 32 },
             "{case} {}",
-            changes.edges.len()
+            result.edges.len()
         );
-        assert!(changes.proofs.len() >= routines, "{case}");
+        assert!(result.proofs.len() >= routines, "{case}");
         println!("bench {case} {}", elapsed.as_nanos());
         if let Some(dir) = std::env::var_os("PL_OUTPUT") {
-            let mut removed: Vec<_> = changes.removed.into_iter().collect();
+            let mut removed: Vec<_> = result.removed.into_iter().collect();
             removed.sort();
             let rows = (
-                changes.edges,
-                changes.proofs,
-                changes.diagnostics,
+                result.edges,
+                result.proofs,
+                result.diagnostics,
                 removed,
-                changes.fallbacks,
+                result.fallbacks,
             );
             std::fs::write(
                 std::path::Path::new(&dir).join(case),

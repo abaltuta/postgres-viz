@@ -33,7 +33,7 @@ struct Expansion<'a> {
 
 pub(super) fn impact(
     snapshot: &Node<'_>,
-    worker: &std::path::Path,
+    worker_path: &std::path::Path,
     (selector, column): (&str, bool),
     direction: &str,
     depth: Option<usize>,
@@ -58,14 +58,14 @@ pub(super) fn impact(
     }
 
     let labels = Labels::new(snapshot);
-    let selected = endpoint(snapshot, &labels, &selector, column, worker)?;
+    let selected = endpoint(snapshot, &labels, &selector, column, worker_path)?;
     let id = field(selected, "id");
     let destination = if let Some((selector, column)) = options.target {
         let selector = decode_selector(selector)?;
         if selector.is_empty() {
             return Err("impact requires a non-empty destination".into());
         }
-        let row = endpoint(snapshot, &labels, &selector, column, worker)?;
+        let row = endpoint(snapshot, &labels, &selector, column, worker_path)?;
         Some(field(row, "id"))
     } else {
         None

@@ -412,7 +412,7 @@ pub fn read(bytes: &[u8]) -> Result<Value, String> {
 
 pub struct Query<'a> {
     snapshot: Node<'a>,
-    worker: &'a std::path::Path,
+    worker_path: &'a std::path::Path,
     bytes: &'a [u8],
 }
 
@@ -455,7 +455,7 @@ impl Query<'_> {
     ) -> Result<String, String> {
         query::refs(
             &self.snapshot,
-            self.worker,
+            self.worker_path,
             selector,
             column,
             direction,
@@ -475,7 +475,7 @@ impl Query<'_> {
     ) -> Result<String, String> {
         impact::impact(
             &self.snapshot,
-            self.worker,
+            self.worker_path,
             (selector, column),
             direction,
             depth,
@@ -486,10 +486,13 @@ impl Query<'_> {
 }
 
 /// Decode and validate once. Only migration SQL and Unicode escape selectors need the worker.
-pub fn read_query<'a>(bytes: &'a [u8], worker: &'a std::path::Path) -> Result<Query<'a>, String> {
+pub fn read_query<'a>(
+    bytes: &'a [u8],
+    worker_path: &'a std::path::Path,
+) -> Result<Query<'a>, String> {
     Ok(Query {
         snapshot: read_validated(bytes)?,
-        worker,
+        worker_path,
         bytes,
     })
 }

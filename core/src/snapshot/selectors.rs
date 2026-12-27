@@ -130,9 +130,9 @@ fn qualified(input: &str, parser: &mut Parser) -> Option<[String; 3]> {
 
 pub(super) fn column_names(
     selector: &str,
-    worker: &std::path::Path,
+    worker_path: &std::path::Path,
 ) -> Result<[String; 3], String> {
-    let mut parser = Parser::with_worker(0, worker);
+    let mut parser = Parser::new(0, worker_path);
     qualified(selector, &mut parser).ok_or_else(|| {
         parser
             .failure

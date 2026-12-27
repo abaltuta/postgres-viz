@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn scalar_shadow_respects_visibility_and_explicit_schema_without_pinned_inventory() {
-        use super::super::{AddedEdges, Catalog, Changes};
+        use super::super::{AddedEdges, AnalysisResult, Catalog};
         use crate::catalog::Capture;
 
         let capture = Capture {
@@ -720,7 +720,7 @@ mod tests {
         };
         let catalog = Catalog::new(&capture);
         let owner = json!({"id":"v"});
-        let mut changes = Changes::default();
+        let mut result = AnalysisResult::default();
         let mut edges = AddedEdges::default();
         let resolver = Resolver::with_tokens(
             &catalog,
@@ -728,7 +728,7 @@ mod tests {
             Mode::View,
             "",
             Vec::new(),
-            &mut changes,
+            &mut result,
             &mut edges,
         );
         let mut call = json!({"funcname":[{"String":{"sval":"series"}}]});

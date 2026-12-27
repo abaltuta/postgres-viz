@@ -1,4 +1,4 @@
-use super::{Capture, Changes, Parser, Value, json};
+use super::{AnalysisResult, Capture, Parser, Value, json};
 use crate::analysis::evidence::{EvidenceSource, unique_offset};
 use crate::analysis::{field as text, list as array};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -13,20 +13,21 @@ mod sql;
 fn same_line_shadowed_declarations_remain_ambiguous() {
     let body = "DECLARE a bigint; BEGIN DECLARE a text; BEGIN PERFORM a; END; END";
     let cap = super::tests::fixture("plpgsql", body);
-    assert!(super::analyze(&super::query::Catalog::new(&cap), &mut Parser::new()).is_none());
+    assert!(super::analyze(&super::query::Catalog::new(&cap), &mut Parser::for_test()).is_none());
 }
 
 #[test]
 fn scoped_reads_preserve_column_evidence_and_suppress_table_fallback() {
     let body = "BEGIN WITH src AS (SELECT actor FROM s.events) INSERT INTO s.events(actor) SELECT actor FROM src; END";
     let cap = super::tests::fixture("plpgsql", body);
-    let changes = super::analyze(&super::query::Catalog::new(&cap), &mut Parser::new()).unwrap();
-    assert_eq!(changes.fallbacks, 0);
-    let mut ids: Vec<_> = changes.edges.iter().map(|edge| text(edge, "id")).collect();
+    let result =
+        super::analyze(&super::query::Catalog::new(&cap), &mut Parser::for_test()).unwrap();
+    assert_eq!(result.fallbacks, 0);
+    let mut ids: Vec<_> = result.edges.iter().map(|edge| text(edge, "id")).collect();
     ids.sort_unstable();
     assert_eq!(ids, ["inserts|f2|c2", "reads|f2|c2"]);
     assert!(
-        changes
+        result
             .proofs
             .iter()
             .any(|p| p["relationshipId"] == "reads|f2|c2")
@@ -146,7 +147,7 @@ fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
     let body =
         "BEGIN\nPERFORM a(); CALL p(); PERFORM a() + 1; PERFORM a();\nPERFORM /* skip */ b(); END";
     let def = format!("-- 😀\n{body}");
-    let spans = Parser::new().scan(body).unwrap();
+    let spans = Parser::for_test().scan(body).unwrap();
     let mut commands = Commands::new(body, &def, &spans);
     let position = |byte: usize| Some(def[..byte].encode_utf16().count());
     assert_eq!(
@@ -173,7 +174,7 @@ struct State<'a, 'c> {
     capture: &'a Capture,
     catalog: &'a super::query::Catalog<'c>,
     routine: &'a Value,
-    changes: &'a mut Changes,
+    result: &'a mut AnalysisResult,
     variables: HashMap<String, Vec<String>>,
     trigger_tables: Vec<String>,
     seen: &'a mut HashSet<String>,
@@ -230,7 +231,7 @@ impl State<'_, '_> {
         let owner = text(self.routine, "id");
         let id = format!("{kind}|{owner}|{target}");
         if self.seen.insert(id.clone()) {
-            self.changes.edges.push(
+            self.result.edges.push(
                 json!({"id":id,"kind":kind,"source":owner,"target":target,"provenance":provenance}),
             );
         }
@@ -247,7 +248,7 @@ impl State<'_, '_> {
     ) -> Option<()> {
         let id = self.edge(kind, target, "parsed");
         let snippet = source.snippet(location)?;
-        let mut proof = json!({"id":format!("e{}",self.changes.proofs.len()),"ownerId":self.routine["id"],
+        let mut proof = json!({"id":format!("e{}",self.result.proofs.len()),"ownerId":self.routine["id"],
             "relationshipId":id,"provenance":"parsed","snippet":snippet});
         if source.evidence.definition_start.is_some() {
             let pos = location.checked_add_signed(source.delta)?;
@@ -257,7 +258,7 @@ impl State<'_, '_> {
             proof["start"] = json!(source.evidence.position(start)?);
             proof["end"] = json!(source.evidence.position(end)?);
         }
-        self.changes.proofs.push(proof);
+        self.result.proofs.push(proof);
         Some(())
     }
 
@@ -396,7 +397,7 @@ impl State<'_, '_> {
     }
 
     fn diagnostic(&mut self, identifier: &str, snippet: &str) {
-        self.changes
+        self.result
             .diagnostics
             .push(json!({"ownerId":self.routine["id"],"identifier":identifier,
             "reason":"missing","snippet":snippet.chars().take(240).collect::<String>()}));
@@ -503,10 +504,10 @@ impl State<'_, '_> {
             self.edge(kind, target, edge["provenance"].as_str()?);
         }
         for mut proof in result.proofs {
-            proof["id"] = json!(format!("e{}", self.changes.proofs.len()));
-            self.changes.proofs.push(proof);
+            proof["id"] = json!(format!("e{}", self.result.proofs.len()));
+            self.result.proofs.push(proof);
         }
-        self.changes.diagnostics.extend(result.diagnostics);
+        self.result.diagnostics.extend(result.diagnostics);
         Some(())
     }
 
@@ -696,7 +697,7 @@ pub(super) fn analyze(
     catalog: &super::query::Catalog,
     parser: &mut Parser,
     r: &Value,
-    changes: &mut Changes,
+    result: &mut AnalysisResult,
     seen: &mut HashSet<String>,
 ) -> Option<()> {
     let capture = catalog.capture;
@@ -712,14 +713,14 @@ pub(super) fn analyze(
                 if error != "native parser unavailable"
                     && !error.ends_with("is not a known variable") =>
             {
-                return super::fallback::analyze(catalog, r, changes, seen);
+                return super::fallback::analyze(catalog, r, result, seen);
             }
             _ => return None,
         },
     };
     let tree = match declarations::parse(catalog, r, parser, &decls)? {
         Ok(tree) => tree,
-        Err(()) => return super::fallback::analyze(catalog, r, changes, seen),
+        Err(()) => return super::fallback::analyze(catalog, r, result, seen),
     };
     let f = &tree.as_array()?.first()?["PLpgSQL_function"];
     let tables = catalog.trigger_tables(&r["id"])?;
@@ -727,7 +728,7 @@ pub(super) fn analyze(
         capture,
         catalog,
         routine: r,
-        changes,
+        result,
         variables: HashMap::new(),
         trigger_tables: tables,
         seen,

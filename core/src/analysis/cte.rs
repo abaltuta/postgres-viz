@@ -160,8 +160,8 @@ impl Resolver<'_, '_> {
         }
         // The probe computes the fixed point of recursive column origins.
         // Only the final traversal emits SQL evidence or diagnostics.
-        let mut discarded = super::Changes::default();
-        std::mem::swap(self.changes, &mut discarded);
+        let mut discarded = super::AnalysisResult::default();
+        std::mem::swap(self.result, &mut discarded);
         let tables = self.tables.clone();
         let precise = self.precise.clone();
         let uncertain = self.uncertain.clone();
@@ -186,7 +186,7 @@ impl Resolver<'_, '_> {
             }
             Some(())
         })();
-        std::mem::swap(self.changes, &mut discarded);
+        std::mem::swap(self.result, &mut discarded);
         for edge in discarded.edges {
             self.existing.remove(field(&edge, "id"));
         }

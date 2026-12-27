@@ -1,4 +1,4 @@
-use super::{Changes, evidence::EvidenceSource, field, list, oid, parser::Parser};
+use super::{AnalysisResult, evidence::EvidenceSource, field, list, oid, parser::Parser};
 use crate::catalog::Capture;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -361,7 +361,7 @@ struct Resolver<'a, 'c> {
     catalog: &'a Catalog<'c>,
     owner: &'a Value,
     mode: Mode,
-    changes: &'a mut Changes,
+    result: &'a mut AnalysisResult,
     source: EvidenceSource<'a>,
     tokens: Vec<[usize; 2]>,
     indexes: &'a Indexes<'c>,
@@ -381,11 +381,11 @@ impl<'a, 'c> Resolver<'a, 'c> {
         mode: Mode,
         src: &'a str,
         parser: &mut Parser,
-        changes: &'a mut Changes,
+        result: &'a mut AnalysisResult,
         existing: &'a mut AddedEdges,
     ) -> Option<(Value, Self)> {
         let (tree, tokens) = parser.sql_scan(src)?;
-        let resolver = Self::with_tokens(catalog, owner, mode, src, tokens, changes, existing);
+        let resolver = Self::with_tokens(catalog, owner, mode, src, tokens, result, existing);
         Some((tree, resolver))
     }
 
@@ -395,7 +395,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
         mode: Mode,
         src: &'a str,
         tokens: Vec<[usize; 2]>,
-        changes: &'a mut Changes,
+        result: &'a mut AnalysisResult,
         existing: &'a mut AddedEdges,
     ) -> Self {
         let indexes = catalog.indexes();
@@ -427,7 +427,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             catalog,
             owner,
             mode,
-            changes,
+            result,
             source: EvidenceSource::new(src, field(owner, "definition")),
             tokens,
             indexes,
@@ -450,7 +450,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
     fn edge_from(&mut self, source: &str, kind: &str, target: &str, origin: &str) -> String {
         let id = format!("{kind}|{source}|{target}");
         if !self.indexes.existing.contains(id.as_str()) && self.existing.insert(id.clone()) {
-            self.changes.edges.push(
+            self.result.edges.push(
                 json!({"id":id,"kind":kind,"source":source,"target":target,"provenance":origin}),
             );
         }
@@ -892,11 +892,11 @@ pub(super) fn standard(
     catalog: &Catalog,
     p: &mut Parser,
     r: &Value,
-    changes: &mut Changes,
+    result: &mut AnalysisResult,
     existing: &mut AddedEdges,
 ) -> Option<()> {
     let src = field(r, "definition");
-    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Standard, src, p, changes, existing)?;
+    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Standard, src, p, result, existing)?;
     for stmt in list(&tree["stmts"]) {
         let body = stmt["stmt"]["CreateFunctionStmt"].get("sql_body")?;
         a.call_walk(body)?;
@@ -911,11 +911,11 @@ pub(super) fn routine(
     catalog: &Catalog,
     p: &mut Parser,
     r: &Value,
-    changes: &mut Changes,
+    result: &mut AnalysisResult,
     existing: &mut AddedEdges,
 ) -> Option<()> {
     let src = field(r, "body");
-    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Routine, src, p, changes, existing)?;
+    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Routine, src, p, result, existing)?;
     for stmt in list(&tree["stmts"]) {
         a.statement(&stmt["stmt"])?;
     }
@@ -929,8 +929,8 @@ pub(super) fn pl_fragment(
     tokens: Vec<[usize; 2]>,
     scope: PlScope,
     source: &EvidenceSource,
-) -> Option<Changes> {
-    let mut changes = Changes::default();
+) -> Option<AnalysisResult> {
+    let mut result = AnalysisResult::default();
     let mut existing = AddedEdges::default();
     let mut a = Resolver::with_tokens(
         catalog,
@@ -938,7 +938,7 @@ pub(super) fn pl_fragment(
         Mode::Routine,
         source.sql,
         tokens,
-        &mut changes,
+        &mut result,
         &mut existing,
     );
     a.pl = Some(scope);
@@ -951,14 +951,14 @@ pub(super) fn pl_fragment(
         }
     }
     a.finish();
-    Some(changes)
+    Some(result)
 }
 
 #[cfg(test)]
 #[path = "view_tests.rs"]
 mod view_tests;
 
-pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) -> Option<()> {
+pub(super) fn views(catalog: &Catalog, p: &mut Parser, result: &mut AnalysisResult) -> Option<()> {
     let mut views = Vec::new();
     for def in list(&catalog.capture.snapshot["definitions"]) {
         let object = catalog.relations().by_id.get(field(def, "ownerId"))?;
@@ -966,7 +966,7 @@ pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) ->
             views.push(def);
         }
     }
-    super::batch(&views, p, changes, |defs, p, out| {
+    super::batch(&views, p, result, |defs, p, out| {
         let mut existing = out
             .edges
             .iter()
@@ -981,7 +981,7 @@ pub(super) fn views(catalog: &Catalog, p: &mut Parser, changes: &mut Changes) ->
 fn analyze_view(
     catalog: &Catalog,
     p: &mut Parser,
-    changes: &mut Changes,
+    result: &mut AnalysisResult,
     def: &Value,
     existing: &mut AddedEdges,
 ) -> Option<()> {
@@ -989,7 +989,7 @@ fn analyze_view(
     let sql = field(def, "sql");
     let object = catalog.relations().by_id.get(owner)?;
     let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
-    let (tree, mut resolver) = Resolver::parse(catalog, &r, Mode::View, sql, p, changes, existing)?;
+    let (tree, mut resolver) = Resolver::parse(catalog, &r, Mode::View, sql, p, result, existing)?;
     let [stmt] = list(&tree["stmts"]) else {
         return None;
     };
@@ -1058,21 +1058,26 @@ fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
     // Repeat the same owners across the split, including an odd last item.
     let defs = capture.snapshot["definitions"].as_array_mut().unwrap();
     *defs = defs.iter().cycle().take(65).cloned().collect();
-    let mut changes = Changes {
+    let mut result = AnalysisResult {
         edges: vec![json!({"id":"selects|w1|c"})],
-        ..Changes::default()
+        ..AnalysisResult::default()
     };
-    views(&Catalog::new(&capture), &mut Parser::new(), &mut changes).unwrap();
+    views(
+        &Catalog::new(&capture),
+        &mut Parser::for_test(),
+        &mut result,
+    )
+    .unwrap();
     assert_eq!(
-        changes
+        result
             .edges
             .iter()
             .map(|edge| field(edge, "id"))
             .collect::<Vec<_>>(),
         ["selects|w1|c", "selects|v|c"]
     );
-    assert_eq!(changes.proofs.len(), 65);
-    assert_eq!(changes.proofs[64]["id"], "e64");
+    assert_eq!(result.proofs.len(), 65);
+    assert_eq!(result.proofs[64]["id"], "e64");
 }
 
 #[test]
@@ -1087,7 +1092,7 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
                        {"id":"c","objectId":"t","name":"c","position":3}],
         }),
     };
-    let mut parser = Parser::new();
+    let mut parser = Parser::for_test();
     let catalog = Catalog::new(&capture);
     let distinct = &["c"][..];
     let all = &["c", "a", "b"][..];
@@ -1099,7 +1104,7 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
     ] {
         let sql = format!("SELECT a, b FROM s.t {op} SELECT DISTINCT ON (c) b, a FROM s.t");
         let owner = json!({"id":"f","definition":sql});
-        let mut changes = Changes::default();
+        let mut result = AnalysisResult::default();
         let mut existing = AddedEdges::default();
         let (tree, mut resolver) = Resolver::parse(
             &catalog,
@@ -1107,7 +1112,7 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
             Mode::Routine,
             &sql,
             &mut parser,
-            &mut changes,
+            &mut result,
             &mut existing,
         )
         .unwrap();
@@ -1149,9 +1154,9 @@ fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
         SELECT DISTINCT c42, src.*, c2 FROM (SELECT DISTINCT ON (c7) * FROM s.t) src
     ) deduplicated HAVING count(*) > 0";
     let owner = json!({"id":"f","definition":sql});
-    let mut parser = Parser::new();
+    let mut parser = Parser::for_test();
     let catalog = Catalog::new(&capture);
-    let mut changes = Changes::default();
+    let mut result = AnalysisResult::default();
     let mut existing = AddedEdges::default();
     let (tree, mut resolver) = Resolver::parse(
         &catalog,
@@ -1159,7 +1164,7 @@ fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
         Mode::Routine,
         sql,
         &mut parser,
-        &mut changes,
+        &mut result,
         &mut existing,
     )
     .unwrap();
@@ -1186,16 +1191,16 @@ fn quantified_subquery_reads_inner_then_outer_columns() {
         snapshot: json!({"objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
         "columns":[{"id":"col","objectId":"t","name":"n","position":1}],"relationships":[]}),
     };
-    let mut changes = Changes::default();
+    let mut result = AnalysisResult::default();
     routine(
         &Catalog::new(&capture),
-        &mut Parser::new(),
+        &mut Parser::for_test(),
         &owner,
-        &mut changes,
+        &mut result,
         &mut AddedEdges::default(),
     )
     .unwrap();
-    let spans: Vec<_> = changes
+    let spans: Vec<_> = result
         .proofs
         .iter()
         .map(|p| {
@@ -1221,20 +1226,20 @@ fn standard_classifies_catalog_reads_and_preserves_call_proof_order() {
     "relationships":[{"id":"calls|f|g","kind":"calls","source":"f","target":"g","provenance":"catalog"},
     {"id":"dep_cn","kind":"depends-on","source":"f","target":"cn","provenance":"catalog"},{"id":"dep_ci","kind":"depends-on","source":"f","target":"ci","provenance":"catalog"}]}),
     };
-    let mut changes = Changes::default();
+    let mut result = AnalysisResult::default();
     standard(
         &Catalog::new(&capture),
-        &mut Parser::new(),
+        &mut Parser::for_test(),
         &r,
-        &mut changes,
+        &mut result,
         &mut AddedEdges::default(),
     )
     .unwrap();
-    assert_eq!(changes.proofs.len(), 1);
-    assert_eq!(changes.proofs[0]["relationshipId"], "calls|f|g");
-    assert_eq!(changes.removed.len(), 2);
+    assert_eq!(result.proofs.len(), 1);
+    assert_eq!(result.proofs[0]["relationshipId"], "calls|f|g");
+    assert_eq!(result.removed.len(), 2);
     assert_eq!(
-        changes
+        result
             .edges
             .iter()
             .map(|e| e["id"].as_str().unwrap())

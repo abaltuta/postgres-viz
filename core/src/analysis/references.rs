@@ -58,7 +58,7 @@ fn system_column(name: &str) -> bool {
 
 #[test]
 fn relation_index_preserves_resolution_order_and_visibility() {
-    use super::{AddedEdges, Catalog, Changes};
+    use super::{AddedEdges, AnalysisResult, Catalog};
 
     let capture = Capture {
         snapshot: json!({"objects":[
@@ -84,7 +84,7 @@ fn relation_index_preserves_resolution_order_and_visibility() {
     };
     let catalog = Catalog::new(&capture);
     let owner = json!({"id":"r","transitionRelations":{"old":"one"}});
-    let mut changes = Changes::default();
+    let mut result = AnalysisResult::default();
     let mut edges = AddedEdges::default();
     let mut r = Resolver::with_tokens(
         &catalog,
@@ -92,12 +92,12 @@ fn relation_index_preserves_resolution_order_and_visibility() {
         Mode::Routine,
         "",
         Vec::new(),
-        &mut changes,
+        &mut result,
         &mut edges,
     );
     assert!(r.relation("orders", "").is_none());
     assert_eq!(
-        r.changes.diagnostics[0]["candidateIds"],
+        r.result.diagnostics[0]["candidateIds"],
         json!(["two", "one"])
     );
     assert!(r.relation("shadow", "").is_none());
@@ -137,7 +137,7 @@ impl<'a> Resolver<'a, '_> {
         } else {
             snippet.to_owned()
         };
-        let mut e = json!({"id":format!("e{}",self.changes.proofs.len()),"ownerId":self.id(),"relationshipId":edge,"provenance":"parsed","snippet":snippet});
+        let mut e = json!({"id":format!("e{}",self.result.proofs.len()),"ownerId":self.id(),"relationshipId":edge,"provenance":"parsed","snippet":snippet});
         if self.source.definition_start.is_some()
             && let Some((start, end)) = self.source.span(&self.tokens, pos, parts, call)
         {
@@ -145,7 +145,7 @@ impl<'a> Resolver<'a, '_> {
             e["start"] = left.into();
             e["end"] = (left + self.source.sql.get(start..end)?.encode_utf16().count()).into();
         }
-        self.changes.proofs.push(e);
+        self.result.proofs.push(e);
         Some(())
     }
     fn diagnostic(&mut self, kind: &str, label: &str, snippet: &str, ids: Vec<String>) {
@@ -156,7 +156,7 @@ impl<'a> Resolver<'a, '_> {
         if !ids.is_empty() {
             d["candidateIds"] = ids.into();
         }
-        self.changes.diagnostics.push(d);
+        self.result.diagnostics.push(d);
     }
     pub(super) fn relation(&mut self, name: &str, schema: &str) -> Option<&'a Value> {
         let relations = self.catalog.relations();

@@ -17,7 +17,7 @@ fn list(v: &Value) -> &[Value] {
 }
 
 #[derive(Default)]
-struct Changes {
+struct AnalysisResult {
     edges: Vec<Value>,
     proofs: Vec<Value>,
     diagnostics: Vec<Value>,
@@ -28,65 +28,76 @@ struct Changes {
 fn batch(
     items: &[&Value],
     parser: &mut parser::Parser,
-    changes: &mut Changes,
-    run: impl Fn(&[&Value], &mut parser::Parser, &mut Changes) -> Option<()> + Sync,
+    result: &mut AnalysisResult,
+    run: impl Fn(&[&Value], &mut parser::Parser, &mut AnalysisResult) -> Option<()> + Sync,
 ) -> Option<()> {
     // Starting another isolated parser costs more than it saves on small batches.
     if items.len() < 64 {
-        return run(items, parser, changes);
+        return run(items, parser, result);
     }
     let (first, last) = items.split_at(items.len() / 2);
     let mut second = parser.fork();
-    let mut tail = Changes::default();
+    let mut tail = AnalysisResult::default();
     let (tail_result, first_result) = crate::join(
         || run(last, &mut second, &mut tail),
-        || run(first, parser, changes),
+        || run(first, parser, result),
     );
     parser.failure = parser.failure.or(second.failure);
     first_result?;
     tail_result?;
 
     // Keep catalog order, including evidence IDs, regardless of completion order.
-    let seen: HashSet<_> = changes.edges.iter().map(|e| field(e, "id")).collect();
+    let seen: HashSet<_> = result.edges.iter().map(|e| field(e, "id")).collect();
     tail.edges.retain(|e| !seen.contains(field(e, "id")));
-    changes.edges.extend(tail.edges);
+    result.edges.extend(tail.edges);
     for mut proof in tail.proofs {
-        proof["id"] = format!("e{}", changes.proofs.len()).into();
-        changes.proofs.push(proof);
+        proof["id"] = format!("e{}", result.proofs.len()).into();
+        result.proofs.push(proof);
     }
-    changes.diagnostics.extend(tail.diagnostics);
-    changes.removed.extend(tail.removed);
-    changes.fallbacks += tail.fallbacks;
+    result.diagnostics.extend(tail.diagnostics);
+    result.removed.extend(tail.removed);
+    result.fallbacks += tail.fallbacks;
     Some(())
 }
 
-fn native(capture: &Capture, parser: &mut parser::Parser) -> Option<Changes> {
-    let catalog = query::Catalog::new(capture);
+pub fn analyze(catalog_capture: &mut Capture, worker_path: &std::path::Path) -> Result<(), String> {
+    let mut parser = parser::Parser::new(catalog_capture.version, worker_path);
+    let catalog = query::Catalog::new(catalog_capture);
     let mut definitions = catalog.predicate_edges();
-    let mut changes = routines::analyze(&catalog, parser)?;
-    definitions.append(&mut changes.edges);
-    changes.edges = definitions;
-    query::views(&catalog, parser, &mut changes)?;
-    Some(changes)
-}
-
-pub fn analyze(mut capture: Capture, worker: &std::path::Path) -> Result<Value, String> {
-    let mut parser = parser::Parser::with_worker(capture.version, worker);
-    let changes = native(&capture, &mut parser);
+    let result = routines::analyze(&catalog, &mut parser).and_then(|mut result| {
+        definitions.append(&mut result.edges);
+        result.edges = definitions;
+        query::views(&catalog, &mut parser, &mut result)?;
+        Some(result)
+    });
     if let Some(error) = parser.failure {
         return Err(error.into());
     }
-    drop(parser);
-    let changes = changes.ok_or("this capture requires unsupported SQL analysis")?;
-    apply_changes(&mut capture.snapshot, changes);
-    capture.strip_column_types();
-    complete_evidence(&mut capture.snapshot);
-    Ok(capture.snapshot)
+    let result = result.ok_or("this capture requires unsupported SQL analysis")?;
+
+    let snapshot = &mut catalog_capture.snapshot;
+    let relationships = snapshot["relationships"].as_array_mut().unwrap();
+    relationships.retain(|e| {
+        !result
+            .removed
+            .contains(e["id"].as_str().unwrap_or_default())
+    });
+    relationships.extend(result.edges);
+    snapshot["evidence"] = result.proofs.into();
+    let warnings = snapshot["diagnostics"]["warnings"].as_array_mut().unwrap();
+    if result.fallbacks > 0 {
+        warnings.push(format!("{} routines required fallback analysis", result.fallbacks).into());
+    }
+    if !result.diagnostics.is_empty() {
+        warnings.push(format!("{} unresolved SQL references", result.diagnostics.len()).into());
+    }
+    snapshot["diagnostics"]["unresolved"] = result.diagnostics.into();
+    Ok(())
 }
 
 #[test]
-fn unsupported_analysis_reports_native_error() {
-    let capture = Capture {
+fn unsupported_sql_returns_an_analysis_error() {
+    let mut capture = Capture {
         snapshot: json!({
             "objects": [{"id":"r1","kind":"view"}],
             "columns": [],
@@ -97,31 +108,12 @@ fn unsupported_analysis_reports_native_error() {
         version: 160000,
     };
     assert_eq!(
-        analyze(capture, std::path::Path::new("")).unwrap_err(),
+        analyze(&mut capture, std::path::Path::new("")).unwrap_err(),
         "this capture requires unsupported SQL analysis"
     );
 }
 
-fn apply_changes(snapshot: &mut Value, changes: Changes) {
-    let relationships = snapshot["relationships"].as_array_mut().unwrap();
-    relationships.retain(|e| {
-        !changes
-            .removed
-            .contains(e["id"].as_str().unwrap_or_default())
-    });
-    relationships.extend(changes.edges);
-    snapshot["evidence"] = changes.proofs.into();
-    let warnings = snapshot["diagnostics"]["warnings"].as_array_mut().unwrap();
-    if changes.fallbacks > 0 {
-        warnings.push(format!("{} routines required fallback analysis", changes.fallbacks).into());
-    }
-    if !changes.diagnostics.is_empty() {
-        warnings.push(format!("{} unresolved SQL references", changes.diagnostics.len()).into());
-    }
-    snapshot["diagnostics"]["unresolved"] = changes.diagnostics.into();
-}
-
-fn complete_evidence(snapshot: &mut Value) {
+pub(crate) fn complete_evidence(snapshot: &mut Value) {
     let proofs = missing_evidence(snapshot);
     snapshot["evidence"].as_array_mut().unwrap().extend(proofs);
 }

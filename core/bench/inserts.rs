@@ -89,18 +89,22 @@ fn insert_workloads() {
     ] {
         let input = fixture(case, width);
         let start = Instant::now();
-        let changes = analyze(&query::Catalog::new(black_box(&input)), &mut Parser::new()).unwrap();
+        let result = analyze(
+            &query::Catalog::new(black_box(&input)),
+            &mut Parser::for_test(),
+        )
+        .unwrap();
         let elapsed = start.elapsed();
         assert_eq!(
-            changes.edges.len(),
+            result.edges.len(),
             if case == "existing" { 0 } else { width }
         );
-        assert_eq!(changes.proofs.len(), width);
+        assert_eq!(result.proofs.len(), width);
         println!("bench {case} {}", elapsed.as_nanos());
         if let Some(dir) = std::env::var_os("INSERT_OUTPUT") {
             std::fs::write(
                 std::path::Path::new(&dir).join(case),
-                serde_json::to_vec(&(changes.edges, changes.proofs)).unwrap(),
+                serde_json::to_vec(&(result.edges, result.proofs)).unwrap(),
             )
             .unwrap();
         }

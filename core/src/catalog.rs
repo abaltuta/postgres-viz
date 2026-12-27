@@ -18,7 +18,13 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn strip_column_types(&mut self) {
+    fn into_snapshot(mut self) -> Value {
+        self.strip_column_type_oids();
+        analysis::complete_evidence(&mut self.snapshot);
+        self.snapshot
+    }
+
+    fn strip_column_type_oids(&mut self) {
         for column in self.snapshot["columns"].as_array_mut().unwrap() {
             column.as_object_mut().unwrap().remove("typeOID");
         }
@@ -79,16 +85,17 @@ pub fn connect(
     connection::connect(&connection::settings(uri, env)?)
 }
 
-/// The worker executable must call `parser_worker()` when passed `__native-parser`.
+/// `worker_path` points to an executable that calls `parser_worker()` when passed `__native-parser`.
 pub fn scan(
     db: postgres::Client,
     include: &[String],
     exclude: &[String],
     include_fk: bool,
-    worker: &std::path::Path,
+    worker_path: &std::path::Path,
 ) -> Result<Value, String> {
-    let capture = capture(db, include, exclude, include_fk)?;
-    analysis::analyze(capture, worker)
+    let mut capture = capture(db, include, exclude, include_fk)?;
+    analysis::analyze(&mut capture, worker_path)?;
+    Ok(capture.into_snapshot())
 }
 
 fn capture(
@@ -175,41 +182,6 @@ pub(crate) fn call_type_fixture(records: &[&str]) -> Vec<(String, Value)> {
     rows.metadata
 }
 
-impl Rows {
-    fn add_batch(rows: &mut Vec<Value>, fields: &[&str], data: &str) -> Result<(), String> {
-        for line in data.split('\n') {
-            let values: Vec<Value> =
-                serde_json::from_str(line).map_err(|_| "invalid PostgreSQL catalog JSON")?;
-            if values.len() != fields.len() {
-                return Err("invalid PostgreSQL catalog JSON".into());
-            }
-            rows.push(Value::Object(
-                fields
-                    .iter()
-                    .map(|&field| field.to_owned())
-                    .zip(values)
-                    .collect(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn sort(&mut self) {
-        sort_catalog_rows(&mut self.columns, |row| {
-            (field(row, "objectId"), row["position"].as_i64())
-        });
-        fn edge_order(edge: &Value) -> (&str, i64) {
-            (
-                edge["constraintId"]
-                    .as_str()
-                    .unwrap_or_else(|| field(edge, "id")),
-                edge["position"].as_i64().unwrap_or(0),
-            )
-        }
-        sort_catalog_rows(&mut self.edges, edge_order);
-    }
-}
-
 fn sort_catalog_rows<V, P: Ord>(rows: &mut [V], key: impl Fn(&V) -> (&str, P)) {
     rows.sort_by_cached_key(|row| {
         let (owner, position) = key(row);
@@ -292,6 +264,39 @@ impl Rows {
             _ => self.metadata.push((category.to_owned(), value)),
         }
         Ok(())
+    }
+
+    fn add_batch(rows: &mut Vec<Value>, fields: &[&str], data: &str) -> Result<(), String> {
+        for line in data.split('\n') {
+            let values: Vec<Value> =
+                serde_json::from_str(line).map_err(|_| "invalid PostgreSQL catalog JSON")?;
+            if values.len() != fields.len() {
+                return Err("invalid PostgreSQL catalog JSON".into());
+            }
+            rows.push(Value::Object(
+                fields
+                    .iter()
+                    .map(|&field| field.to_owned())
+                    .zip(values)
+                    .collect(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sort(&mut self) {
+        sort_catalog_rows(&mut self.columns, |row| {
+            (field(row, "objectId"), row["position"].as_i64())
+        });
+        fn edge_order(edge: &Value) -> (&str, i64) {
+            (
+                edge["constraintId"]
+                    .as_str()
+                    .unwrap_or_else(|| field(edge, "id")),
+                edge["position"].as_i64().unwrap_or(0),
+            )
+        }
+        sort_catalog_rows(&mut self.edges, edge_order);
     }
 
     fn finish(
@@ -458,11 +463,11 @@ mod tests {
         )
         .unwrap();
         rows.add_json("edge", r#"{"target":"c1_2","source":"c1_2","id":"fk:1:0","provenance":"catalog","kind":"fk","position":1,"constraintId":"k1"}"#).unwrap();
-        let mut capture = rows.finish("db", "2026-01-01T00:00:00Z", None, &None, &[], 160000);
+        let capture = rows.finish("db", "2026-01-01T00:00:00Z", None, &None, &[], 160000);
         assert_eq!(capture.snapshot["columns"][0]["typeOID"], "23");
-        capture.strip_column_types();
-        crate::snapshot::validate(&capture.snapshot).unwrap();
-        let output = crate::wire::marshal_snapshot(&capture.snapshot);
+        let snapshot = capture.into_snapshot();
+        crate::snapshot::validate(&snapshot).unwrap();
+        let output = crate::wire::marshal_snapshot(&snapshot);
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains(concat!(
             r#""columns":[{"id":"c1_2","objectId":"r1","name":"x"#,
@@ -595,15 +600,20 @@ mod tests {
         rows.add_json("routine", &routine.to_string()).unwrap();
         rows.add_json(
             "edge",
-            r#"{"id":"fk:1:2","constraintId":"fk:1","position":2}"#,
+            r#"{"id":"uses:r2:f9","source":"r2","target":"f9","provenance":"catalog"}"#,
         )
         .unwrap();
         rows.add_json(
             "edge",
-            r#"{"id":"fk:1:1","constraintId":"fk:1","position":1}"#,
+            r#"{"id":"fk:1:2","source":"c2_1","constraintId":"fk:1","position":2}"#,
         )
         .unwrap();
-        let mut result = rows.finish("db", "stamp", None, &None, &[], 160000);
+        rows.add_json(
+            "edge",
+            r#"{"id":"fk:1:1","source":"c2_1","constraintId":"fk:1","position":1}"#,
+        )
+        .unwrap();
+        let result = rows.finish("db", "stamp", None, &None, &[], 160000);
         assert_eq!(
             result.snapshot["objects"][0],
             json!({"id":"f9","schema":"s","name":"f()",
@@ -615,13 +625,15 @@ mod tests {
         );
         assert_eq!(result.snapshot["columns"][0]["id"], "c2_1");
         assert_eq!(result.snapshot["columns"][0]["typeOID"], "23");
-        result.strip_column_types();
-        assert!(result.snapshot["columns"][0].get("typeOID").is_none());
         assert_eq!(
             result.snapshot["definitions"][0],
             json!({"ownerId":"f9","sql":"SELECT 2"})
         );
         assert_eq!(result.snapshot["relationships"][0]["position"], 1);
         assert_eq!(result.metadata, vec![("routine".into(), routine)]);
+        let snapshot = result.into_snapshot();
+        assert!(snapshot["columns"][0].get("typeOID").is_none());
+        assert_eq!(snapshot["columns"][0]["type"], "integer");
+        assert_eq!(snapshot["evidence"][0]["relationshipId"], "uses:r2:f9");
     }
 }

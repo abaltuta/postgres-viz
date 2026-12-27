@@ -1,4 +1,4 @@
-use super::{Changes, evidence::EvidenceSource, oid, parser::Parser, query};
+use super::{AnalysisResult, evidence::EvidenceSource, oid, parser::Parser, query};
 use crate::catalog::Capture;
 use query::InsertColumns;
 use regex::{Match, Regex};
@@ -146,7 +146,7 @@ fn statement<'a>(tokens: &'a [Match<'a>], pl: bool) -> Option<&'a [Match<'a>]> {
     (keyword(begin, "begin") && keyword(end, "end") && semi.as_str() == ";").then_some(rest)
 }
 
-pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<Changes> {
+pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<AnalysisResult> {
     let capture = catalog.capture;
     let mut routines: Vec<_> = capture
         .metadata
@@ -157,21 +157,21 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<C
         .map(|(_, r)| r)
         .collect();
     if routines.is_empty() {
-        return Some(Changes::default());
+        return Some(AnalysisResult::default());
     }
     routines.sort_by_key(|r| r["id"].as_str());
-    let mut changes = Changes::default();
-    super::batch(&routines, parser, &mut changes, |rows, p, out| {
+    let mut result = AnalysisResult::default();
+    super::batch(&routines, parser, &mut result, |rows, p, out| {
         analyze_routines(catalog, p, rows, out)
     })?;
-    Some(changes)
+    Some(result)
 }
 
 fn analyze_routines(
     catalog: &query::Catalog,
     parser: &mut Parser,
     routines: &[&Value],
-    changes: &mut Changes,
+    result: &mut AnalysisResult,
 ) -> Option<()> {
     let inserts = std::cell::LazyCell::new(|| catalog.insert_columns());
     let mut standard_dependencies = HashSet::new();
@@ -193,17 +193,17 @@ fn analyze_routines(
             if standard_dependencies.contains(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
-                query::standard(catalog, parser, r, changes, &mut seen)?;
+                query::standard(catalog, parser, r, result, &mut seen)?;
             }
-        } else if simple(r, || inserts.as_ref(), changes, &mut seen).is_some() {
+        } else if simple(r, || inserts.as_ref(), result, &mut seen).is_some() {
             continue;
         } else if r["language"] == "plpgsql" {
-            pl::analyze(catalog, parser, r, changes, &mut seen)?;
-        } else if query::routine(catalog, parser, r, changes, &mut seen).is_none() {
+            pl::analyze(catalog, parser, r, result, &mut seen)?;
+        } else if query::routine(catalog, parser, r, result, &mut seen).is_none() {
             if !parser.sql_rejected(r["body"].as_str()?)? {
                 return None;
             }
-            fallback::analyze(catalog, r, changes, &mut seen)?;
+            fallback::analyze(catalog, r, result, &mut seen)?;
         }
     }
     Some(())
@@ -212,11 +212,11 @@ fn analyze_routines(
 fn simple<'a>(
     r: &Value,
     catalog: impl FnOnce() -> Option<&'a InsertColumns<'a>>,
-    changes: &mut Changes,
+    result: &mut AnalysisResult,
     seen: &mut HashSet<String>,
 ) -> Option<()> {
-    let edges = &mut changes.edges;
-    let proofs = &mut changes.proofs;
+    let edges = &mut result.edges;
+    let proofs = &mut result.proofs;
     let owner = r["id"].as_str()?;
     if r["argRelations"].as_array()?.iter().any(|v| v != "") {
         return None;
@@ -283,8 +283,8 @@ mod tests {
     use super::*;
 
     fn analyze(capture: &Capture) -> Option<(Vec<Value>, Vec<Value>)> {
-        let changes = super::analyze(&query::Catalog::new(capture), &mut Parser::new())?;
-        Some((changes.edges, changes.proofs))
+        let result = super::analyze(&query::Catalog::new(capture), &mut Parser::for_test())?;
+        Some((result.edges, result.proofs))
     }
 
     #[test]
@@ -353,27 +353,27 @@ mod tests {
             row.1["id"] = format!("f{i:02}").into();
             capture.metadata.push(row);
         }
-        let mut parser = Parser::new();
-        let changes = super::analyze(&query::Catalog::new(&capture), &mut parser).unwrap();
+        let mut parser = Parser::for_test();
+        let result = super::analyze(&query::Catalog::new(&capture), &mut parser).unwrap();
         assert_eq!(parser.scans, 32);
-        assert_eq!(changes.proofs.len(), 64);
-        for (i, proof) in changes.proofs.iter().enumerate() {
+        assert_eq!(result.proofs.len(), 64);
+        for (i, proof) in result.proofs.iter().enumerate() {
             assert_eq!(proof["id"], format!("e{i}"));
             assert_eq!(proof["ownerId"], format!("f{i:02}"));
-            assert_eq!(proof["relationshipId"], changes.edges[i]["id"]);
+            assert_eq!(proof["relationshipId"], result.edges[i]["id"]);
         }
     }
 
     #[test]
     fn shadowed_declarations_preserve_lines_and_block_bindings() {
         let body = "DECLARE\n a bigint; b text;\nBEGIN\n DECLARE a text;\n BEGIN PERFORM actor FROM s.events; END;\n INSERT INTO s.events(actor) VALUES (a);\nEND";
-        let mut parser = Parser::new();
+        let mut parser = Parser::for_test();
         let cap = fixture("plpgsql", body);
-        let changes = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
-        assert_eq!(changes.fallbacks, 0);
-        assert_eq!(changes.edges.len(), 2);
-        assert_eq!(changes.edges[0]["id"], "reads|f2|c2");
-        assert_eq!(changes.edges[1]["id"], "inserts|f2|c2");
+        let result = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
+        assert_eq!(result.fallbacks, 0);
+        assert_eq!(result.edges.len(), 2);
+        assert_eq!(result.edges[0]["id"], "reads|f2|c2");
+        assert_eq!(result.edges[1]["id"], "inserts|f2|c2");
     }
 
     #[test]
@@ -451,7 +451,7 @@ mod tests {
                 simple(
                     &cap.metadata[0].1,
                     || Some(&catalog),
-                    &mut Changes::default(),
+                    &mut AnalysisResult::default(),
                     &mut HashSet::new()
                 )
                 .is_none(),
@@ -491,10 +491,11 @@ mod tests {
     fn rejected_bodies_use_lexical_fallback_only_after_parse_failure() {
         for language in ["sql", "plpgsql"] {
             let cap = fixture(language, "SELECT actor FROM s.events ! broken");
-            let changes = super::analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
-            assert_eq!(changes.fallbacks, 1);
+            let result =
+                super::analyze(&query::Catalog::new(&cap), &mut Parser::for_test()).unwrap();
+            assert_eq!(result.fallbacks, 1);
             assert_eq!(
-                changes.edges,
+                result.edges,
                 [
                     json!({"id":"reads|f2|r1","kind":"reads","source":"f2","target":"r1","provenance":"fallback"})
                 ]
@@ -506,10 +507,10 @@ mod tests {
     fn invalid_dynamic_command_retains_a_diagnostic_with_its_source_expression() {
         let body = "BEGIN EXECUTE 'SELECT ! broken !'; END";
         let cap = fixture("plpgsql", body);
-        let changes = super::analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
-        assert_eq!(changes.fallbacks, 0);
+        let result = super::analyze(&query::Catalog::new(&cap), &mut Parser::for_test()).unwrap();
+        assert_eq!(result.fallbacks, 0);
         assert_eq!(
-            changes.diagnostics,
+            result.diagnostics,
             [
                 json!({"ownerId":"f2","identifier":"EXECUTE","reason":"missing","snippet":"'SELECT ! broken !'"})
             ]
@@ -523,10 +524,10 @@ mod tests {
             "BEGIN\n/* 😀 */ PERFORM {tail}; PERFORM {tail};\nPERFORM\n {tail} /* end */; END"
         );
         let cap = fixture("plpgsql", &body);
-        let mut parser = Parser::new();
-        let changes = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
+        let mut parser = Parser::for_test();
+        let result = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
         let def = cap.metadata[0].1["definition"].as_str().unwrap();
-        let starts: Vec<_> = changes
+        let starts: Vec<_> = result
             .proofs
             .iter()
             .map(|p| p["start"].as_u64().unwrap() as usize)
@@ -553,12 +554,12 @@ mod tests {
         last.1["id"] = "f4".into();
         capture.metadata.extend([intervening, last.clone(), last]);
         let catalog = query::Catalog::new(&capture);
-        let changes = super::analyze(&catalog, &mut Parser::new()).unwrap();
+        let result = super::analyze(&catalog, &mut Parser::for_test()).unwrap();
         assert_eq!(
-            changes.edges.iter().map(|e| &e["id"]).collect::<Vec<_>>(),
+            result.edges.iter().map(|e| &e["id"]).collect::<Vec<_>>(),
             ["reads|f2|c2", "reads|f3|c2", "reads|f4|c2"]
         );
-        assert_eq!(changes.proofs.len(), 4);
+        assert_eq!(result.proofs.len(), 4);
     }
 
     #[test]
@@ -630,25 +631,25 @@ mod tests {
     fn pl_batch_keeps_catalog_and_intervening_edges_when_recording_proofs() {
         let capture = fixture("plpgsql", "BEGIN PERFORM e.actor FROM s.events AS e; END");
         let catalog = query::Catalog::new(&capture);
-        let mut parser = Parser::new();
-        let mut changes = Changes::default();
+        let mut parser = Parser::for_test();
+        let mut result = AnalysisResult::default();
         let mut known = HashSet::from(["reads|f2|c2".to_owned()]);
         let mut routine = capture.metadata[0].1.clone();
-        pl::analyze(&catalog, &mut parser, &routine, &mut changes, &mut known).unwrap();
-        assert!(changes.edges.is_empty());
+        pl::analyze(&catalog, &mut parser, &routine, &mut result, &mut known).unwrap();
+        assert!(result.edges.is_empty());
 
         routine["id"] = "f3".into();
         let sql =
             json!({"id":"f3","body":"SELECT actor FROM s.events","schema":"s","language":"sql"});
-        query::routine(&catalog, &mut parser, &sql, &mut changes, &mut known).unwrap();
-        assert_eq!(changes.edges.len(), 1);
-        assert_eq!(changes.edges[0]["id"], "reads|f3|c2");
-        pl::analyze(&catalog, &mut parser, &routine, &mut changes, &mut known).unwrap();
-        assert_eq!(changes.edges.len(), 1);
-        assert_eq!(changes.proofs.len(), 3);
-        assert_eq!(changes.proofs[0]["relationshipId"], "reads|f2|c2");
-        assert_eq!(changes.proofs[1]["relationshipId"], "reads|f3|c2");
-        assert_eq!(changes.proofs[2]["relationshipId"], "reads|f3|c2");
+        query::routine(&catalog, &mut parser, &sql, &mut result, &mut known).unwrap();
+        assert_eq!(result.edges.len(), 1);
+        assert_eq!(result.edges[0]["id"], "reads|f3|c2");
+        pl::analyze(&catalog, &mut parser, &routine, &mut result, &mut known).unwrap();
+        assert_eq!(result.edges.len(), 1);
+        assert_eq!(result.proofs.len(), 3);
+        assert_eq!(result.proofs[0]["relationshipId"], "reads|f2|c2");
+        assert_eq!(result.proofs[1]["relationshipId"], "reads|f3|c2");
+        assert_eq!(result.proofs[2]["relationshipId"], "reads|f3|c2");
     }
 
     #[test]
@@ -663,10 +664,10 @@ mod tests {
                 "argTypes":[],"inputTypes":""
             }),
         ));
-        let mut parser = Parser::new();
-        let changes = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
+        let mut parser = Parser::for_test();
+        let result = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
         assert_eq!(parser.scans, 1);
-        let proof = &changes.proofs[0];
+        let proof = &result.proofs[0];
         assert_eq!(proof["relationshipId"], "calls|f2|p");
         let def = cap.metadata[0].1["definition"].as_str().unwrap();
         let start = def[..def.find(name).unwrap()].encode_utf16().count();
@@ -681,9 +682,9 @@ mod tests {
         for (id, oid) in [("f3", "25"), ("f4", "1043")] {
             cap.metadata.push(("routine".into(),json!({"id":id,"kind":"f","schema":"s","name":"pick","inputCount":1,"inputTypes":oid,"argTypes":[oid]})));
         }
-        let changes = super::analyze(&query::Catalog::new(&cap), &mut Parser::new()).unwrap();
+        let result = super::analyze(&query::Catalog::new(&cap), &mut Parser::for_test()).unwrap();
         assert_eq!(
-            changes.diagnostics,
+            result.diagnostics,
             [
                 json!({"ownerId":"f2","identifier":"pick","reason":"ambiguous","snippet":"pick(...)","candidateIds":["f3","f4"]})
             ]

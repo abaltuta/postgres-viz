@@ -1,4 +1,4 @@
-use super::{Changes, Value, json};
+use super::{AnalysisResult, Value, json};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -179,7 +179,7 @@ fn candidates<'c>(
 pub(super) fn analyze(
     catalog: &super::query::Catalog,
     r: &Value,
-    changes: &mut Changes,
+    result: &mut AnalysisResult,
     seen: &mut HashSet<String>,
 ) -> Option<()> {
     let body = mask(r["body"].as_str()?);
@@ -198,7 +198,7 @@ pub(super) fn analyze(
     let mut edge = |kind: &str, target: &str| {
         let id = format!("{kind}|{owner}|{target}");
         if seen.insert(id.clone()) {
-            changes.edges.push(
+            result.edges.push(
                 json!({"id":id,"kind":kind,"source":owner,"target":target,"provenance":"fallback"}),
             );
         }
@@ -236,7 +236,7 @@ pub(super) fn analyze(
                 } else if rows.len() > 1 {
                     let identifier = parts.join(".");
                     let ids: Vec<_> = rows.iter().map(|(_, r)| &r["id"]).collect();
-                    changes.diagnostics.push(
+                    result.diagnostics.push(
                         json!({"ownerId":owner,"reason":"ambiguous","identifier":identifier,
                         "snippet":format!("{identifier}(...)"),"candidateIds":ids}),
                     );
@@ -245,7 +245,7 @@ pub(super) fn analyze(
         }
         i += 1;
     }
-    changes.fallbacks += 1;
+    result.fallbacks += 1;
     Some(())
 }
 
@@ -254,7 +254,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn run(body: &str, routines: Vec<(String, Value)>, transition: Value) -> Changes {
+    fn run(body: &str, routines: Vec<(String, Value)>, transition: Value) -> AnalysisResult {
         let c = crate::catalog::Capture {
             snapshot: json!({"relationships":[],"objects":[
                 {"id":"O","name":"orders","schema":"public","kind":"table"},
@@ -266,7 +266,7 @@ mod tests {
             metadata: routines,
         };
         let owner = json!({"id":"subject","body":body,"transitionRelations":transition});
-        let mut ch = Changes::default();
+        let mut ch = AnalysisResult::default();
         analyze(
             &crate::analysis::query::Catalog::new(&c),
             &owner,
