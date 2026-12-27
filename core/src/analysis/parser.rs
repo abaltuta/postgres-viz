@@ -34,7 +34,7 @@ fn parse_pl(sql: &str) -> pg_query::Result<Value> {
         Err(err @ pg_query::Error::InvalidJson(_)) => err,
         result => return result,
     };
-    // libpg_query 18.6 emits an extra '}' for each unsupported trigger
+    // libpg_query 18.1.0 emits an extra '}' for each unsupported trigger
     // datum. Keep the empty slots so later datum numbers still resolve.
     let input = CString::new(sql)?;
     // The safe wrapper discards the original bytes on a decoding error.
@@ -64,6 +64,19 @@ fn parse_pl(sql: &str) -> pg_query::Result<Value> {
     }
     raw.replace_range(start..end, &",{}".repeat((end - start) / 4));
     serde_json::from_str(&raw).map_err(|_| err)
+}
+
+#[test]
+fn upstream_trigger_json_still_needs_repair() {
+    // https://github.com/pganalyze/pg_query.rs/issues/87
+    let sql = "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$";
+    match pg_query::parse_plpgsql(sql) {
+        Err(pg_query::Error::InvalidJson(_)) => {}
+        Ok(_) => panic!(
+            "Upstream fixed trigger JSON. Replace parse_pl with pg_query::parse_plpgsql and remove its PL/pgSQL C bindings and this test."
+        ),
+        Err(err) => panic!("Expected invalid trigger JSON, got {err}"),
+    }
 }
 
 fn with_sql_json<T>(sql: &str, map: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
