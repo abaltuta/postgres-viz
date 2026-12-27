@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-viz"
-version = "0.24.2"
+version = "0.25.0"
 dependencies = [
  "ctrlc",
  "httparse",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-viz-core"
-version = "0.24.2"
+version = "0.25.0"
 dependencies = [
  "native-tls",
  "percent-encoding",
