@@ -110,7 +110,7 @@ fn relation_index_preserves_resolution_order_and_visibility() {
 impl<'a> Resolver<'a, '_> {
     pub(super) fn proof(
         &mut self,
-        edge: &str,
+        edge: String,
         node: &Value,
         parts: &[&str],
         call: bool,
@@ -126,15 +126,14 @@ impl<'a> Resolver<'a, '_> {
         } else {
             snippet.to_owned()
         };
-        let mut e = json!({"id":format!("e{}",self.result.proofs.len()),"ownerId":self.id(),"relationshipId":edge,"provenance":"parsed","snippet":snippet});
-        if self.source.definition_start.is_some()
-            && let Some((start, end)) = self.source.span(&self.tokens, pos, parts, call)
+        let range = if self.source.definition_start.is_some()
+            && let Some(bytes) = self.source.identifier_bytes(&self.tokens, pos, parts, call)
         {
-            let left = self.source.position(start)?;
-            e["start"] = left.into();
-            e["end"] = (left + self.source.sql.get(start..end)?.encode_utf16().count()).into();
-        }
-        self.result.proofs.push(e);
+            Some(self.source.utf16_range(bytes)?)
+        } else {
+            None
+        };
+        self.result.push_proof(self.id(), edge, snippet, range);
         Some(())
     }
     fn diagnostic(&mut self, kind: &str, label: &str, snippet: &str, ids: Vec<String>) {
@@ -192,7 +191,7 @@ impl<'a> Resolver<'a, '_> {
                     name,
                     available
                         .iter()
-                        .map(|o| field(o, "id").to_owned())
+                        .map(|&o| field(o, "id").to_owned())
                         .collect(),
                 );
                 None
@@ -326,7 +325,7 @@ impl<'a> Resolver<'a, '_> {
             {
                 let edge = self.edge("reads", parent, origin);
                 if self.mode != Mode::Standard {
-                    self.proof(&edge, n, &parts, false)?;
+                    self.proof(edge, n, &parts, false)?;
                 }
             }
             return Some(ids);

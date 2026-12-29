@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn trigger_datums_preserve_sql_literals() {
         let def = "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM ',{}},'; RETURN NEW; END $$";
-        let tree = Parser::for_version(180000).pl_error(def).unwrap();
+        let tree = Parser::for_version(180000).pl(def).unwrap().unwrap();
         let body = &tree[0]["PLpgSQL_function"]["action"]["PLpgSQL_stmt_block"]["body"];
         assert_eq!(
             body[0]["PLpgSQL_stmt_perform"]["expr"]["PLpgSQL_expr"]["query"],
@@ -365,7 +365,7 @@ mod tests {
         let def = format!(
             "CREATE FUNCTION f() RETURNS SETOF integer LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY {sql}; END $$"
         );
-        let tree = Parser::for_version(180000).pl_error(&def).unwrap();
+        let tree = Parser::for_version(180000).pl(&def).unwrap().unwrap();
         let stmt = &tree[0]["PLpgSQL_function"]["action"]["PLpgSQL_stmt_block"]["body"][0]["PLpgSQL_stmt_return_query"];
         assert_eq!(stmt["query"]["PLpgSQL_expr"]["query"], sql);
     }

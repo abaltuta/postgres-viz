@@ -2,6 +2,10 @@ use super::Record;
 use serde_json::{Number, Value};
 use std::ops::Index;
 
+pub(crate) fn field<'a>(row: &'a impl JsonValue, key: &str) -> &'a str {
+    row[key].as_str().unwrap_or_default()
+}
+
 pub(crate) enum Kind<'a, V> {
     Null,
     Bool(bool),

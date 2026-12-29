@@ -224,7 +224,7 @@ struct Lookup<'a, 'c> {
     catalog: &'a super::Catalog<'c>,
     owner: &'a Value,
     mode: Mode,
-    added: Option<&'a HashSet<String>>,
+    added_edge_ids: Option<&'a HashSet<String>>,
 }
 
 impl<'a, 'c> From<&'a Resolver<'_, 'c>> for Lookup<'a, 'c> {
@@ -234,7 +234,7 @@ impl<'a, 'c> From<&'a Resolver<'_, 'c>> for Lookup<'a, 'c> {
             catalog: a.catalog,
             owner: a.owner,
             mode: a.mode,
-            added: Some(&a.result.added),
+            added_edge_ids: Some(&a.result.added_edge_ids),
         }
     }
 }
@@ -250,9 +250,9 @@ fn visible<'a>(
     if a.mode != Mode::Routine {
         rows.retain(|r| {
             (r.hidden
-                || a.added.is_some_and(|added| {
+                || a.added_edge_ids.is_some_and(|ids| {
                     let id = format!("calls|{}|{}", field(a.owner, "id"), field(r.row, "id"));
-                    a.catalog.has_edge(&id) || added.contains(&id)
+                    a.catalog.has_edge(&id) || ids.contains(&id)
                 }))
                 && (parts.len() > 1 || r.row["visible"] == true)
         });
@@ -778,7 +778,7 @@ impl super::Catalog<'_> {
             catalog: self,
             owner,
             mode: Mode::Routine,
-            added: None,
+            added_edge_ids: None,
         };
         let rows = typed_candidates(&lookup, f, None, true);
         let ids = exported_ids(&rows);
@@ -807,7 +807,7 @@ fn record(
         [] => (),
         [id] => {
             let edge = a.edge("calls", id, "parsed");
-            a.proof(&edge, node, source, call)?;
+            a.proof(edge, node, source, call)?;
         }
         _ => {
             a.result.diagnostics.push(ambiguous(a.owner, parts, ids));
@@ -979,7 +979,7 @@ mod tests {
             catalog: &catalog,
             owner: &owner,
             mode: Mode::Routine,
-            added: None,
+            added_edge_ids: None,
         };
         assert_eq!(named_type(&lookup, &["t"], true), Some("501"));
         assert_eq!(

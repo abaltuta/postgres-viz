@@ -1,9 +1,8 @@
-use super::{Source, State, Value, array};
+use super::{Parser, State, Value, field, list};
 
 #[test]
 fn calls_distinguish_column_and_whole_row_overloads() {
-    use super::super::{Parser, analyze, query, tests::fixture};
-    use super::text;
+    use super::super::{analyze, query, tests::fixture};
     use serde_json::json;
 
     for body in [
@@ -34,7 +33,7 @@ fn calls_distinguish_column_and_whole_row_overloads() {
             .edges
             .iter()
             .filter(|edge| edge["kind"] == "calls")
-            .map(|edge| text(edge, "target"))
+            .map(|edge| field(edge, "target"))
             .collect();
         assert_eq!(targets, ["scalar", "whole"]);
     }
@@ -52,27 +51,34 @@ fn names(v: &Value) -> Option<Vec<&str>> {
 }
 
 impl State<'_, '_> {
-    pub(super) fn procedure(
-        &mut self,
-        parser: &mut super::Parser,
-        f: &Value,
-        source: Source,
-    ) -> Option<()> {
-        let parts = names(&f["funcname"])?;
-        let (diags, target) = self.catalog.procedure(self.routine, f)?;
-        self.result.diagnostics.extend(diags);
+    pub(super) fn procedure(&mut self, parser: &mut Parser, stmt: &Value) -> Option<()> {
+        let sql = stmt["expr"]["PLpgSQL_expr"]["query"].as_str()?;
+        let tree = parser.sql(sql)?;
+        let call = &tree["stmts"][0]["stmt"]["CallStmt"]["funccall"];
+        let start = call["location"].as_u64()? as usize;
+        let source = self
+            .body
+            .command_source(stmt, "call", sql.get(start..)?, start)?;
+        let parts = names(&call["funcname"])?;
+        let (diagnostics, target) = self.catalog.procedure(self.routine, call)?;
+        self.result.diagnostics.extend(diagnostics);
         let Some((id, slots)) = target else {
-            return self.scoped_query(parser, source, &f["args"]);
+            return self.scoped_query(parser, source, &call["args"]);
         };
-        self.proof(
-            "calls",
-            &id,
-            &source,
-            f["location"].as_u64()? as usize,
-            &parts,
-        )?;
+        let edge = self.edge("calls", &id, "parsed");
+        let bytes = source
+            .evidence
+            .identifier_bytes(source.tokens.as_deref()?, 0, &parts, true)?;
+        let range = source.evidence.utf16_range(bytes)?;
+        self.result.push_proof(
+            field(self.routine, "id"),
+            edge,
+            source.evidence.snippet(0).to_owned(),
+            Some(range),
+        );
+
         let mut inputs = Vec::new();
-        for (arg, (_, mode)) in array(&f["args"]).iter().zip(slots) {
+        for (arg, (_, mode)) in list(&call["args"]).iter().zip(slots) {
             let arg = arg["NamedArgExpr"].get("arg").unwrap_or(arg);
             if matches!(mode.as_str(), "o" | "b") {
                 if arg.get("ParamRef").is_some() {

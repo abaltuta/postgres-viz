@@ -16,7 +16,7 @@ impl Resolver<'_, '_> {
         self.precise.insert((kind.into(), rel.into()));
         let edge = self.edge(kind, id, origin);
         if let Some(r) = at {
-            self.proof(&edge, r, &[field(r, "name")], false)?;
+            self.proof(edge, r, &[field(r, "name")], false)?;
         }
         Some(())
     }
@@ -132,7 +132,9 @@ impl Resolver<'_, '_> {
         } else {
             self.relation(name, field(rv, "schemaname"))
         }
-        .filter(|o| self.mode != Mode::Standard || self.catalog_relations.contains(field(o, "id")));
+        .filter(|&o| {
+            self.mode != Mode::Standard || self.catalog_relations.contains(field(o, "id"))
+        });
         let rel = obj.map_or("", |o| field(o, "id"));
         let base = RowSource {
             name: rv["alias"]["aliasname"].as_str().unwrap_or(name).into(),

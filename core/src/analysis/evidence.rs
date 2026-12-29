@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::ops::Range;
 
 fn snippet(line: &str) -> Cow<'_, str> {
     let line = line.trim();
@@ -94,13 +95,13 @@ impl<'a> EvidenceSource<'a> {
         })
     }
 
-    pub(super) fn span(
+    pub(super) fn identifier_bytes(
         &self,
         tokens: &[[usize; 2]],
         pos: usize,
         parts: &[&str],
         call: bool,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<Range<usize>> {
         let mut i = tokens.binary_search_by_key(&pos, |r| r[0]).ok()?;
         let mut start = i;
         let token = |i: usize| {
@@ -132,13 +133,7 @@ impl<'a> EvidenceSource<'a> {
                 } else {
                     raw.to_ascii_lowercase()
                 };
-            if word.len() > 63 {
-                let mut end = 63;
-                while !word.is_char_boundary(end) {
-                    end -= 1;
-                }
-                word.truncate(end);
-            }
+            word.truncate(word.floor_char_boundary(63));
             if word != *part {
                 return None;
             }
@@ -146,7 +141,13 @@ impl<'a> EvidenceSource<'a> {
         if i <= start || call && token(i) != Some("(") {
             return None;
         }
-        Some((tokens[start][0], tokens.get(i - 1)?[1]))
+        Some(tokens[start][0]..tokens.get(i - 1)?[1])
+    }
+
+    pub(super) fn utf16_range(&self, bytes: Range<usize>) -> Option<Range<usize>> {
+        let start = self.position(bytes.start)?;
+        let len = self.sql.get(bytes)?.encode_utf16().count();
+        Some(start..start + len)
     }
 
     pub(super) fn position(&self, pos: usize) -> Option<usize> {
@@ -179,6 +180,17 @@ impl<'a> EvidenceSource<'a> {
         let start = self.sql.floor_char_boundary(block * BLOCK);
         Some(prefix + blocks[block] + self.sql[start..pos].encode_utf16().count())
     }
+}
+
+#[test]
+fn repeated_references_share_their_normalized_source_line() {
+    let sql = "𐐀a   +\tb\nc";
+    let source = EvidenceSource::new(sql, sql);
+    let first = source.snippet(0);
+    let second = source.snippet(sql.find('b').unwrap());
+    assert_eq!(first, "𐐀a + b");
+    assert_eq!(second, first);
+    assert_eq!(first.as_ptr(), second.as_ptr());
 }
 
 #[test]

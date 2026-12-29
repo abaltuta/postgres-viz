@@ -7,7 +7,7 @@ pub(super) fn origin(a: &mut Resolver, target: &str) -> Option<&'static str> {
         return Some("parsed");
     }
     if let Some(id) = a.catalog_deps.get(target) {
-        a.result.removed.insert((*id).into());
+        a.result.removed_edge_ids.insert((*id).into());
         Some("catalog")
     } else {
         a.catalog_relations.contains(target).then_some("parsed")

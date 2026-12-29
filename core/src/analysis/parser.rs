@@ -407,17 +407,14 @@ impl Parser {
     pub(super) fn sql_rejected(&mut self, sql: &str) -> Option<bool> {
         self.json(Request::SqlRejected, sql)?.as_bool()
     }
-    pub(super) fn pl_error(&mut self, sql: &str) -> Result<Value, String> {
-        let mut response = self
-            .json(Request::PlResult, sql)
-            .ok_or("native parser unavailable")?;
+    pub(super) fn pl(&mut self, sql: &str) -> Option<Result<Value, String>> {
+        let mut response = self.json(Request::PlResult, sql)?;
         if let Some(tree) = response.get_mut("tree") {
-            Ok(tree.take())
-        } else {
-            Err(response["error"]
-                .as_str()
-                .unwrap_or("native parser unavailable")
-                .into())
+            return Some(Ok(tree.take()));
+        }
+        match response.get_mut("error")?.take() {
+            Value::String(error) => Some(Err(error)),
+            _ => None,
         }
     }
     pub(crate) fn scan(&mut self, sql: &str) -> Option<Vec<[usize; 2]>> {

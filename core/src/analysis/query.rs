@@ -270,7 +270,7 @@ impl<'c> Catalog<'c> {
     fn resolved_columns(&self, relation: &str) -> Option<&Arc<Vec<ResolvedColumn>>> {
         let columns = self.columns(relation)?;
         Some(columns.resolved.get_or_init(|| {
-            let resolved = columns.rows.iter().map(|col| ResolvedColumn {
+            let resolved = columns.rows.iter().map(|&col| ResolvedColumn {
                 name: field(col, "name").into(),
                 source_ids: vec![field(col, "id").into()],
                 shape: composite::Shape {
@@ -323,7 +323,7 @@ impl<'c> Catalog<'c> {
                 continue;
             }
             if let Some(columns) = self.relation_columns(field(object, "parentId")) {
-                for column in columns {
+                for &column in columns {
                     let target = field(column, "id");
                     result.edge(self, source, "reads", target, "parsed");
                 }
@@ -536,7 +536,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
             self.precise.insert((kind.into(), parent.into()));
             let edge = self.edge(kind, target, origin);
             if origin == "parsed" {
-                self.proof(&edge, node, parts, false)?;
+                self.proof(edge, node, parts, false)?;
             }
         }
         Some(())
@@ -707,7 +707,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
                         ..RowSource::default()
                     }
                 } else {
-                    let obj = self.relation(name, schema).filter(|o| {
+                    let obj = self.relation(name, schema).filter(|&o| {
                         self.mode != Mode::Standard
                             || self.catalog_relations.contains(field(o, "id"))
                     });
@@ -988,7 +988,7 @@ mod view_tests;
 pub(super) fn views(catalog: &Catalog, p: &mut Parser, result: &mut AnalysisResult) -> Option<()> {
     let mut views = Vec::new();
     for def in list(&catalog.capture.snapshot["definitions"]) {
-        let object = catalog.relations().by_id.get(field(def, "ownerId"))?;
+        let &object = catalog.relations().by_id.get(field(def, "ownerId"))?;
         if matches!(field(object, "kind"), "view" | "matview") {
             views.push(def);
         }
@@ -1033,7 +1033,7 @@ impl Resolver<'_, '_> {
         {
             return;
         }
-        for (output, column) in outputs.iter().zip(columns) {
+        for (&output, column) in outputs.iter().zip(columns) {
             let source = field(output, "id");
             for target in column.source_ids {
                 let corroborated = self.catalog_deps.contains_key(target.as_str())
@@ -1042,7 +1042,7 @@ impl Resolver<'_, '_> {
                             .catalog
                             .column_parent(&target)
                             .is_some_and(|parent| self.catalog_relations.contains(parent));
-                if source != &target && corroborated {
+                if source != target && corroborated {
                     self.edge_from(source, "selects", &target, "parsed");
                 }
             }
@@ -1244,31 +1244,24 @@ fn standard_classifies_catalog_reads_and_preserves_call_proof_order() {
     let def = "CREATE FUNCTION s.f(bigint) RETURNS bigint LANGUAGE SQL RETURN (SELECT s.g(t.n) FROM s.t t WHERE t.id = $1)";
     let r = json!({"id":"f","schema":"s","name":"f","hasSQLBody":true,"language":"sql","definition":def,"argRelations":[""],"argTypes":["20"],"inputCount":1});
     let g = json!({"id":"g","name":"g","schema":"s","kind":"f","inputCount":1,"inputTypes":"20","visible":false});
-    let capture = Capture {
+    let mut capture = Capture {
         version: 160000,
-        metadata: vec![("routine".into(), r.clone()), ("routine".into(), g)],
-        snapshot: json!({"objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
+        metadata: vec![("routine".into(), r), ("routine".into(), g)],
+        snapshot: json!({"diagnostics":{"warnings":[],"unresolved":[]},
+    "objects":[{"id":"t","schema":"s","name":"t","kind":"table"}],
     "columns":[{"id":"cn","name":"n","objectId":"t","position":1},{"id":"ci","name":"id","objectId":"t","position":2}],
     "relationships":[{"id":"calls|f|g","kind":"calls","source":"f","target":"g","provenance":"catalog"},
     {"id":"dep_cn","kind":"depends-on","source":"f","target":"cn","provenance":"catalog"},{"id":"dep_ci","kind":"depends-on","source":"f","target":"ci","provenance":"catalog"}]}),
     };
-    let mut result = AnalysisResult::default();
-    standard(
-        &Catalog::new(&capture),
-        &mut Parser::for_test(),
-        &r,
-        &mut result,
-    )
-    .unwrap();
-    assert_eq!(result.proofs.len(), 1);
-    assert_eq!(result.proofs[0]["relationshipId"], "calls|f|g");
-    assert_eq!(result.removed.len(), 2);
+    crate::analysis::analyze(&mut capture, std::path::Path::new("")).unwrap();
+    let proofs = list(&capture.snapshot["evidence"]);
+    assert_eq!(proofs.len(), 1);
+    assert_eq!(proofs[0]["relationshipId"], "calls|f|g");
     assert_eq!(
-        result
-            .edges
+        list(&capture.snapshot["relationships"])
             .iter()
-            .map(|e| e["id"].as_str().unwrap())
+            .map(|edge| field(edge, "id"))
             .collect::<Vec<_>>(),
-        ["reads|f|cn", "reads|f|ci"]
+        ["calls|f|g", "reads|f|cn", "reads|f|ci"]
     );
 }

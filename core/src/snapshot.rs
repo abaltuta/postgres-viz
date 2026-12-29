@@ -2,7 +2,7 @@
 mod tests;
 use crate::wire::{
     self, Record,
-    value::{JsonValue, Kind},
+    value::{JsonValue, Kind, field},
 };
 use borrowed::Node;
 use serde_json::Value;
@@ -77,10 +77,6 @@ fn group_rows<'a>(rows: &'a [Node<'a>], key: &str) -> HashMap<&'a str, Vec<&'a N
         groups.entry(field(row, key)).or_default().push(row);
     }
     groups
-}
-
-fn field<'a>(row: &'a impl JsonValue, key: &str) -> &'a str {
-    row[key].as_str().unwrap_or_default()
 }
 
 fn number(value: &impl JsonValue) -> Option<i64> {

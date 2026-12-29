@@ -247,14 +247,9 @@ fn simple(r: &Value, catalog: &query::Catalog, result: &mut AnalysisResult) -> O
     let evidence = EvidenceSource::new(source, def);
     for target in targets {
         let id = result.edge(catalog, owner, "inserts", target.id, "parsed");
-        let at = target.range.start - delta;
-        let snippet = evidence.snippet(at);
-        let mut proof = json!({"id":format!("e{}",result.proofs.len()),"ownerId":owner,"relationshipId":id,"provenance":"parsed","snippet":snippet});
-        if let Some(start) = evidence.position(at) {
-            proof["start"] = json!(start);
-            proof["end"] = json!(start + body[target.range].encode_utf16().count());
-        }
-        result.proofs.push(proof);
+        let bytes = target.range.start - delta..target.range.end - delta;
+        let snippet = evidence.snippet(bytes.start);
+        result.push_proof(owner, id, snippet.to_owned(), evidence.utf16_range(bytes));
     }
     Some(())
 }
@@ -657,9 +652,9 @@ mod tests {
     }
 
     #[test]
-    fn quoted_call_uses_the_body_scan_and_preserves_the_name_range() {
+    fn repeated_quoted_calls_share_the_body_scan_and_keep_distinct_ranges() {
         let name = r#"s."log""🗺""#;
-        let body = format!("BEGIN /* 🎯 */ CALL {name}(); END");
+        let body = format!("BEGIN /* 🎯 */ CALL {name}(); CALL {name}(); END");
         let mut cap = fixture("plpgsql", &body);
         cap.metadata.push((
             "routine".into(),
@@ -671,12 +666,18 @@ mod tests {
         let mut parser = Parser::for_test();
         let result = super::analyze(&query::Catalog::new(&cap), &mut parser).unwrap();
         assert_eq!(parser.scans, 1);
-        let proof = &result.proofs[0];
-        assert_eq!(proof["relationshipId"], "calls|f2|p");
+        assert_eq!(result.edges.len(), 1);
+        assert_eq!(result.proofs.len(), 2);
         let def = cap.metadata[0].1["definition"].as_str().unwrap();
-        let start = def[..def.find(name).unwrap()].encode_utf16().count();
-        assert_eq!(proof["start"], start);
-        assert_eq!(proof["end"], start + name.encode_utf16().count());
+        for (i, (offset, _)) in def.match_indices(name).enumerate() {
+            let proof = &result.proofs[i];
+            assert_eq!(proof["id"], format!("e{i}"));
+            assert_eq!(proof["relationshipId"], "calls|f2|p");
+            assert_eq!(proof["snippet"], format!("{name}()"));
+            let start = def[..offset].encode_utf16().count();
+            assert_eq!(proof["start"], start);
+            assert_eq!(proof["end"], start + name.encode_utf16().count());
+        }
     }
 
     #[test]

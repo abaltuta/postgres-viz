@@ -51,6 +51,12 @@ implementations write to the same temporary path, so their status messages can
 be compared directly. Only the timestamp in a newly captured snapshot is
 normalized in this mode.
 
+The [record initializer fixture](record-initializers.sql) repeats one query in
+512 PL/pgSQL declarations after a non-BMP character. Load it in an empty
+database with psql and run the strict comparison with
+`--find events --column bench.events.actor`. The scan should produce one
+read relationship and 512 distinct evidence ranges for `actor`.
+
 The [cardinality fixture](cardinality.sql) exercises native analysis of
 set-returning functions, correlated subqueries, aggregates, XMLTABLE, and
 ordering. Load it in its own empty PostgreSQL database and run the strict

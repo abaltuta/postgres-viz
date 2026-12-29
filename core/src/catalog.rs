@@ -1,4 +1,5 @@
 use crate::analysis;
+use crate::wire::value::field;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::{ToSql, Type};
 use postgres::{Error, IsolationLevel};
@@ -19,15 +20,11 @@ pub struct Capture {
 
 impl Capture {
     fn into_snapshot(mut self) -> Value {
-        self.strip_column_type_oids();
-        analysis::complete_evidence(&mut self.snapshot);
-        self.snapshot
-    }
-
-    fn strip_column_type_oids(&mut self) {
         for column in self.snapshot["columns"].as_array_mut().unwrap() {
             column.as_object_mut().unwrap().remove("typeOID");
         }
+        analysis::complete_evidence(&mut self.snapshot);
+        self.snapshot
     }
 
     #[cfg(test)]
@@ -155,7 +152,7 @@ fn capture(
     let stream = tx
         .query_typed_raw(&catalog_query(version), params)
         .map_err(stage("cannot query PostgreSQL catalogs"))?;
-    let mut rows = Rows::default();
+    let mut rows = CatalogRows::default();
     stream
         .map_err(stage("cannot read catalog snapshot"))
         .for_each(|row| rows.add_json(row.get(0), row.get(1)))?;
@@ -165,7 +162,7 @@ fn capture(
 }
 
 #[derive(Default)]
-struct Rows {
+struct CatalogRows {
     objects: Vec<Value>,
     columns: Vec<Value>,
     edges: Vec<Value>,
@@ -175,7 +172,7 @@ struct Rows {
 
 #[cfg(test)]
 pub(crate) fn call_type_fixture(records: &[&str]) -> Vec<(String, Value)> {
-    let mut rows = Rows::default();
+    let mut rows = CatalogRows::default();
     for record in records {
         rows.add_json("call_type", record).unwrap();
     }
@@ -189,25 +186,21 @@ fn sort_catalog_rows<V, P: Ord>(rows: &mut [V], key: impl Fn(&V) -> (&str, P)) {
     });
 }
 
-fn field<'a>(row: &'a Value, key: &str) -> &'a str {
-    row[key].as_str().unwrap_or_default()
-}
-
-impl Rows {
+impl CatalogRows {
     fn add_json(&mut self, category: &str, data: &str) -> Result<(), String> {
         match category {
             // These positions follow column_lines and edge_lines in catalog.sql.
             "column_batch" => {
                 return Self::add_batch(
                     &mut self.columns,
-                    &["id", "objectId", "name", "type", "position", "typeOID"],
+                    ["id", "objectId", "name", "type", "position", "typeOID"],
                     data,
                 );
             }
             "edge_batch" => {
                 return Self::add_batch(
                     &mut self.edges,
-                    &["id", "source", "target", "kind", "provenance"],
+                    ["id", "source", "target", "kind", "provenance"],
                     data,
                 );
             }
@@ -266,19 +259,19 @@ impl Rows {
         Ok(())
     }
 
-    fn add_batch(rows: &mut Vec<Value>, fields: &[&str], data: &str) -> Result<(), String> {
+    fn add_batch<const N: usize>(
+        rows: &mut Vec<Value>,
+        fields: [&str; N],
+        data: &str,
+    ) -> Result<(), String>
+    where
+        [Value; N]: serde::de::DeserializeOwned,
+    {
         for line in data.split('\n') {
-            let values: Vec<Value> =
+            let values: [Value; N] =
                 serde_json::from_str(line).map_err(|_| "invalid PostgreSQL catalog JSON")?;
-            if values.len() != fields.len() {
-                return Err("invalid PostgreSQL catalog JSON".into());
-            }
             rows.push(Value::Object(
-                fields
-                    .iter()
-                    .map(|&field| field.to_owned())
-                    .zip(values)
-                    .collect(),
+                fields.into_iter().map(str::to_owned).zip(values).collect(),
             ));
         }
         Ok(())
@@ -347,7 +340,7 @@ mod tests {
             ("edge_batch", r#"["e1","a","b","reads","catalog",0]"#),
         ] {
             assert_eq!(
-                Rows::default().add_json(category, row).unwrap_err(),
+                CatalogRows::default().add_json(category, row).unwrap_err(),
                 "invalid PostgreSQL catalog JSON"
             );
         }
@@ -355,7 +348,7 @@ mod tests {
 
     #[test]
     fn catalog_batches_keep_row_boundaries() {
-        let mut rows = Rows::default();
+        let mut rows = CatalogRows::default();
         rows.add_json(
             "column_batch",
             r#"["c1_1","r1","first","integer",1,"23"]
@@ -393,7 +386,7 @@ mod tests {
 
     #[test]
     fn call_types_decode_escapes() {
-        let mut rows = Rows::default();
+        let mut rows = CatalogRows::default();
         for row in [
             r#"{"oid":"23","name":"int4","schema":"pg_catalog","visible":true,"stringType":false,"castTarget":true}"#,
             r#"{"oid":"42","name":"quote\"type","schema":"test\u2028schema","visible":false,"stringType":true,"castTarget":false}"#,
@@ -410,7 +403,7 @@ mod tests {
 
     #[test]
     fn stream_objects_keep_definitions_and_omit_empty_fields() {
-        let mut rows = Rows::default();
+        let mut rows = CatalogRows::default();
         for data in [
             r#"{"id":"r2","schema":"s","name":"v\u2028","kind":"view","sql":"SELECT 1","parentId":"","detail":false}"#,
             r#"{"id":"r1","schema":"s","name":"t","kind":"table","sql":{},"parentId":[],"detail":{"nested":true}}"#,
@@ -439,14 +432,14 @@ mod tests {
 
     #[test]
     fn simple_catalog_uses_full_capture() {
-        let rows = Rows::default();
+        let rows = CatalogRows::default();
         let capture: Capture = rows.finish("db", "stamp", None, &None, &[], 160000);
         assert_eq!(capture.snapshot["objects"], json!([]));
     }
 
     #[test]
     fn catalog_rows_preserve_wire_fields_and_analysis_type() {
-        let mut rows = Rows::default();
+        let mut rows = CatalogRows::default();
         rows.add_json(
             "object",
             r#"{"id":"r1","schema":"s","name":"tbl","kind":"table"}"#,
@@ -586,7 +579,7 @@ mod tests {
 
     #[test]
     fn capture_preserves_analysis_data_and_strips_private_fields() {
-        let mut rows = Rows::default();
+        let mut rows = CatalogRows::default();
         rows.add_json(
             "object",
             r#"{"id":"r2","schema":"s","name":"v","kind":"view",

@@ -93,7 +93,7 @@ fn declaration_workloads() {
         assert!(result.proofs.len() >= routines, "{case}");
         println!("bench {case} {}", elapsed.as_nanos());
         if let Some(dir) = std::env::var_os("DECLARATION_OUTPUT") {
-            let mut removed: Vec<_> = result.removed.into_iter().collect();
+            let mut removed: Vec<_> = result.removed_edge_ids.into_iter().collect();
             removed.sort();
             let rows = (
                 result.edges,

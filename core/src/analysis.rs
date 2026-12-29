@@ -1,16 +1,14 @@
 use crate::catalog::Capture;
+use crate::wire::value::field;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::ops::Range;
 
 mod evidence;
 mod oid;
 pub(crate) mod parser;
 mod query;
 mod routines;
-
-fn field<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or_default()
-}
 
 fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -19,10 +17,10 @@ fn list(v: &Value) -> &[Value] {
 #[derive(Default)]
 struct AnalysisResult {
     edges: Vec<Value>,
-    added: HashSet<String>,
+    added_edge_ids: HashSet<String>,
     proofs: Vec<Value>,
     diagnostics: Vec<Value>,
-    removed: HashSet<String>,
+    removed_edge_ids: HashSet<String>,
     fallbacks: usize,
 }
 
@@ -37,7 +35,7 @@ impl AnalysisResult {
         origin: &str,
     ) -> String {
         let id = format!("{kind}|{source}|{target}");
-        if !catalog.has_edge(&id) && self.added.insert(id.clone()) {
+        if !catalog.has_edge(&id) && self.added_edge_ids.insert(id.clone()) {
             self.edges.push(
                 json!({"id":id,"kind":kind,"source":source,"target":target,"provenance":origin}),
             );
@@ -45,20 +43,56 @@ impl AnalysisResult {
         id
     }
 
+    fn push_proof(
+        &mut self,
+        owner_id: &str,
+        relationship_id: String,
+        snippet: String,
+        range: Option<Range<usize>>,
+    ) {
+        let mut proof = json!({"ownerId":owner_id,"provenance":"parsed"});
+        proof["id"] = format!("e{}", self.proofs.len()).into();
+        proof["relationshipId"] = relationship_id.into();
+        proof["snippet"] = snippet.into();
+        if let Some(range) = range {
+            proof["start"] = range.start.into();
+            proof["end"] = range.end.into();
+        }
+        self.proofs.push(proof);
+    }
+
     fn append(&mut self, other: Self) {
         self.edges.extend(
             other
                 .edges
                 .into_iter()
-                .filter(|e| self.added.insert(field(e, "id").into())),
+                .filter(|e| self.added_edge_ids.insert(field(e, "id").into())),
         );
         for mut proof in other.proofs {
             proof["id"] = format!("e{}", self.proofs.len()).into();
             self.proofs.push(proof);
         }
         self.diagnostics.extend(other.diagnostics);
-        self.removed.extend(other.removed);
+        self.removed_edge_ids.extend(other.removed_edge_ids);
         self.fallbacks += other.fallbacks;
+    }
+
+    fn apply_to(self, snapshot: &mut Value) {
+        let relationships = snapshot["relationships"].as_array_mut().unwrap();
+        if !self.removed_edge_ids.is_empty() {
+            relationships.retain(|edge| !self.removed_edge_ids.contains(field(edge, "id")));
+        }
+        relationships.extend(self.edges);
+        snapshot["evidence"] = self.proofs.into();
+
+        let warnings = snapshot["diagnostics"]["warnings"].as_array_mut().unwrap();
+        if self.fallbacks > 0 {
+            warnings.push(format!("{} routines required fallback analysis", self.fallbacks).into());
+        }
+        if !self.diagnostics.is_empty() {
+            warnings.push(format!("{} unresolved SQL references", self.diagnostics.len()).into());
+        }
+        snapshot["diagnostics"]["unresolved"] = self.diagnostics.into();
     }
 }
 
@@ -102,32 +136,15 @@ fn analyze_definitions(
     Some(result)
 }
 
-pub fn analyze(catalog_capture: &mut Capture, worker_path: &std::path::Path) -> Result<(), String> {
-    let mut parser = parser::Parser::new(catalog_capture.version, worker_path);
-    let catalog = query::Catalog::new(catalog_capture);
-    let result = analyze_definitions(&catalog, &mut parser);
+pub fn analyze(capture: &mut Capture, worker_path: &std::path::Path) -> Result<(), String> {
+    let mut parser = parser::Parser::new(capture.version, worker_path);
+    let result = analyze_definitions(&query::Catalog::new(capture), &mut parser);
     if let Some(error) = parser.failure {
         return Err(error.into());
     }
-    let result = result.ok_or("this capture requires unsupported SQL analysis")?;
-
-    let snapshot = &mut catalog_capture.snapshot;
-    let relationships = snapshot["relationships"].as_array_mut().unwrap();
-    relationships.retain(|e| {
-        !result
-            .removed
-            .contains(e["id"].as_str().unwrap_or_default())
-    });
-    relationships.extend(result.edges);
-    snapshot["evidence"] = result.proofs.into();
-    let warnings = snapshot["diagnostics"]["warnings"].as_array_mut().unwrap();
-    if result.fallbacks > 0 {
-        warnings.push(format!("{} routines required fallback analysis", result.fallbacks).into());
-    }
-    if !result.diagnostics.is_empty() {
-        warnings.push(format!("{} unresolved SQL references", result.diagnostics.len()).into());
-    }
-    snapshot["diagnostics"]["unresolved"] = result.diagnostics.into();
+    result
+        .ok_or("this capture requires unsupported SQL analysis")?
+        .apply_to(&mut capture.snapshot);
     Ok(())
 }
 
@@ -167,39 +184,45 @@ pub(crate) fn complete_evidence(snapshot: &mut Value) {
 
 fn missing_evidence(snapshot: &Value) -> Vec<Value> {
     let rows = |k: &str| snapshot[k].as_array().unwrap().iter();
-    let defs: HashSet<_> = rows("definitions")
+    let owners: HashSet<_> = rows("definitions")
         .filter(|d| d["sql"].as_str() != Some(""))
         .map(|d| d["ownerId"].as_str().unwrap())
         .collect();
-    if defs.is_empty() {
+    if owners.is_empty() {
         return Vec::new();
     }
-    let seen: HashSet<_> = rows("evidence")
+    let covered: HashSet<_> = rows("evidence")
         .map(|e| e["relationshipId"].as_str().unwrap())
         .collect();
-    let mut reserved = None;
-    let mut next = snapshot["evidence"].as_array().unwrap().len();
+    let mut reserved_ids = None;
+    let mut next = rows("evidence").len();
     let mut proofs = Vec::new();
-    for r in rows("relationships") {
-        let source = r["source"].as_str().unwrap();
-        if defs.contains(source) && !seen.contains(r["id"].as_str().unwrap()) {
-            let reserved = reserved.get_or_insert_with(|| {
-                ["objects", "columns", "relationships", "evidence"]
-                    .into_iter()
-                    .flat_map(rows)
-                    .filter_map(|v| v["id"].as_str())
-                    .filter(|id| id.starts_with('e'))
-                    .collect::<HashSet<_>>()
-            });
-            let id = loop {
-                let id = format!("e{next}");
-                next += 1;
-                if !reserved.contains(id.as_str()) {
-                    break id;
-                }
-            };
-            proofs.push(json!({"id":id, "relationshipId":r["id"].as_str(), "ownerId":source,"provenance":r["provenance"].as_str(), "snippet":""}));
+    for edge in rows("relationships") {
+        let source = edge["source"].as_str().unwrap();
+        if !owners.contains(source) || covered.contains(edge["id"].as_str().unwrap()) {
+            continue;
         }
+        let reserved = reserved_ids.get_or_insert_with(|| {
+            ["objects", "columns", "relationships", "evidence"]
+                .into_iter()
+                .flat_map(rows)
+                .filter_map(|row| row["id"].as_str())
+                .filter(|id| id.starts_with('e'))
+                .collect::<HashSet<_>>()
+        });
+        let id = loop {
+            let id = format!("e{next}");
+            next += 1;
+            if !reserved.contains(id.as_str()) {
+                break id;
+            }
+        };
+        let mut proof = json!({
+            "ownerId": source, "relationshipId": edge["id"].as_str(),
+            "provenance": edge["provenance"].as_str(), "snippet": ""
+        });
+        proof["id"] = id.into();
+        proofs.push(proof);
     }
     proofs
 }
