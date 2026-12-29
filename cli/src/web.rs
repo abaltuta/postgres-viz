@@ -125,9 +125,9 @@ fn respond(
     Ok(())
 }
 
-pub fn serve(data: Vec<u8>, browser: bool) -> Result<(), String> {
+pub fn serve(data: &[u8], browser: bool) -> Result<(), String> {
     let worker_path = std::env::current_exe().map_err(|e| e.to_string())?;
-    let query = snapshot::read_query(&data, &worker_path)?;
+    let query = snapshot::read_query(data, &worker_path)?;
     let reviewer = query.reviewer();
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let host = listener
@@ -159,7 +159,7 @@ pub fn serve(data: Vec<u8>, browser: bool) -> Result<(), String> {
         for connection in listener.incoming() {
             let stream = connection.map_err(|e| e.to_string())?;
             scope.spawn(|| {
-                let _ = respond(stream, &host, &data, &reviewer);
+                let _ = respond(stream, &host, data, &reviewer);
             });
         }
         Ok(())

@@ -3,16 +3,16 @@ use super::*;
 #[derive(Clone, Default)]
 pub(super) struct Shape {
     pub(super) oid: String,
-    pub(super) fields: Option<Vec<ResolvedColumn>>,
+    pub(super) fields: Option<Arc<Vec<ResolvedColumn>>>,
 }
 
-pub(super) fn merge_types(_a: &Resolver, left: &Shape, right: &Shape) -> Shape {
-    let oid = if left.oid == right.oid {
-        left.oid.clone()
-    } else {
-        String::new()
-    };
-    Shape { oid, fields: None }
+impl Shape {
+    pub(super) fn merge_type(&mut self, other: &Self) {
+        if self.oid != other.oid {
+            self.oid.clear();
+        }
+        self.fields = None;
+    }
 }
 
 fn common<'a>(a: &Resolver, inputs: impl IntoIterator<Item = &'a Value>, scope: &Scope) -> Shape {
@@ -48,20 +48,19 @@ fn catalog_shape<'a>(a: &'a Resolver, oid: &str) -> Option<&'a Value> {
     a.calls.shapes.get(a.calls.base(oid)).copied()
 }
 
-fn declared_fields(a: &Resolver, oid: &str) -> Option<Vec<ResolvedColumn>> {
+fn declared_fields(a: &Resolver, oid: &str) -> Option<Arc<Vec<ResolvedColumn>>> {
     let shape = catalog_shape(a, oid)?;
     if let Some(relation) = shape["relation"].as_str()
         && let Some(columns) = a.catalog.resolved_columns(relation)
     {
-        return Some(columns.as_ref().clone());
+        return Some(columns.clone());
     }
     let fields = shape["fields"].as_array()?;
-    Some(
+    Some(Arc::new(
         fields
             .iter()
             .map(|field| ResolvedColumn {
                 name: super::field(field, "name").into(),
-                source_ids: Vec::new(),
                 shape: Shape {
                     oid: super::field(field, "typeOID").into(),
                     fields: None,
@@ -69,7 +68,7 @@ fn declared_fields(a: &Resolver, oid: &str) -> Option<Vec<ResolvedColumn>> {
                 ..ResolvedColumn::default()
             })
             .collect(),
-    )
+    ))
 }
 
 fn sources(v: &Value, scope: &Scope) -> Vec<String> {
@@ -146,7 +145,7 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
             .collect();
         return Shape {
             oid: oid::RECORD.into(),
-            fields: Some(fields),
+            fields: Some(Arc::new(fields)),
         };
     }
     if let Some(cast) = v.get("TypeCast") {
@@ -161,24 +160,17 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
         };
         if a.mode == Mode::View
             && previous.oid == oid::RECORD
-            && let Some(fields) = previous.fields
+            && let Some(mut fields) = previous.fields
             && let Some(declared) = declared_fields(a, oid)
             && fields.len() == declared.len()
         {
-            result.fields = Some(
-                fields
-                    .into_iter()
-                    .zip(declared)
-                    .map(|(mut field, target)| {
-                        field.name = target.name.clone();
-                        let expected = target.shape;
-                        if field.shape.oid != expected.oid {
-                            field.shape = expected;
-                        }
-                        field
-                    })
-                    .collect(),
-            );
+            for (field, target) in Arc::make_mut(&mut fields).iter_mut().zip(declared.iter()) {
+                field.name.clone_from(&target.name);
+                if field.shape.oid != target.shape.oid {
+                    field.shape.clone_from(&target.shape);
+                }
+            }
+            result.fields = Some(fields);
         }
         return result;
     }
@@ -194,7 +186,7 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
             } else {
                 row_source.row_type.clone()
             },
-            fields: (!row_source.unknown).then(|| row_source.columns.as_ref().clone()),
+            fields: (!row_source.unknown).then(|| row_source.columns.clone()),
         };
     }
     if let Some(indirection) = v.get("A_Indirection") {
@@ -206,6 +198,11 @@ pub(super) fn shape(a: &Resolver, v: &Value, scope: &Scope) -> Shape {
         oid: calls::expression_type(a, v, scope).unwrap_or_default(),
         fields: None,
     }
+}
+
+// Consecutive subscripts address one multidimensional array. Each field is a separate step.
+fn indirection_steps(steps: &[Value]) -> impl Iterator<Item = &[Value]> {
+    steps.chunk_by(|a, b| a.get("A_Indices").is_some() && b.get("A_Indices").is_some())
 }
 
 fn index_type(a: &Resolver, current: &mut Shape, indexes: &[Value]) {
@@ -229,18 +226,12 @@ fn field_column<'a>(fields: &'a [ResolvedColumn], name: &str) -> Option<&'a Reso
 fn walk(a: &Resolver, n: &Value, scope: &Scope) -> Option<(Shape, bool)> {
     let mut current = shape(a, &n["arg"], scope);
     let mut set_method = false;
-    let mut steps = list(&n["indirection"]);
-    while let Some(step) = steps.first() {
-        let indexes = steps
-            .iter()
-            .take_while(|step| step.get("A_Indices").is_some())
-            .count();
-        if indexes != 0 {
-            index_type(a, &mut current, &steps[..indexes]);
-            steps = &steps[indexes..];
+    for step in indirection_steps(list(&n["indirection"])) {
+        if step[0].get("A_Indices").is_some() {
+            index_type(a, &mut current, step);
             continue;
         }
-        let name = step["String"]["sval"].as_str()?;
+        let name = step[0]["String"]["sval"].as_str()?;
         let declared = declared_fields(a, &current.oid);
         let selected = current
             .fields
@@ -255,7 +246,6 @@ fn walk(a: &Resolver, n: &Value, scope: &Scope) -> Option<(Shape, bool)> {
         } else {
             current = Shape::default();
         }
-        steps = &steps[1..];
     }
     Some((current, set_method))
 }
@@ -265,23 +255,15 @@ pub(super) fn set_method(a: &Resolver, expr: &Value, scope: &Scope) -> bool {
         return walk(a, indirection, scope).is_some_and(|(_, set)| set);
     }
     let parts = names(&expr["ColumnRef"]["fields"]);
-    let (schema, table, name) = match parts.as_slice() {
-        [table, name] => (None, *table, *name),
-        [schema, table, name] => (Some(*schema), *table, *name),
-        _ => return false,
+    let Some((&name, qualifier)) = parts.split_last() else {
+        return false;
     };
-    for level in scope.levels.iter().rev() {
-        let mut candidates = level.iter().filter(|row_source| {
-            row_source.name == table && schema.is_none_or(|schema| row_source.schema == schema)
-        });
-        if let Some(row_source) = candidates.next() {
-            return candidates.next().is_none()
-                && !row_source.unknown
-                && !row_source.columns.iter().any(|column| column.name == name)
-                && calls::method_shape(a, name, &row_source.row_type).is_some_and(|(_, set)| set);
-        }
-    }
-    false
+    let Some(row) = scope.qualified_source(qualifier) else {
+        return false;
+    };
+    !row.unknown
+        && !row.columns.iter().any(|column| column.name == name)
+        && calls::method_shape(a, name, &row.row_type).is_some_and(|(_, set)| set)
 }
 
 pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Option<String> {
@@ -324,7 +306,7 @@ pub(super) fn indirection(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<
         .get("ColumnRef")
         .or_else(|| leaf.get("ParamRef"))
         .unwrap_or(&unknown);
-    let mut steps = list(&n["indirection"]);
+    let steps = list(&n["indirection"]);
     let parameter = arg["ParamRef"]["number"]
         .as_u64()
         .map(|number| format!("${number}"));
@@ -344,22 +326,16 @@ pub(super) fn indirection(a: &mut Resolver, n: &Value, scope: &Scope) -> Option<
 
     let mut ids = a.expr(arg, scope)?;
     let mut current = shape(a, arg, scope);
-    while let Some(step) = steps.first() {
-        let indexes = steps
-            .iter()
-            .take_while(|step| step.get("A_Indices").is_some())
-            .count();
-        if indexes != 0 {
-            for step in &steps[..indexes] {
-                merge(&mut ids, a.children(&step["A_Indices"], scope)?);
+    for step in indirection_steps(steps) {
+        if step[0].get("A_Indices").is_some() {
+            for index in step {
+                merge(&mut ids, a.children(&index["A_Indices"], scope)?);
             }
-            index_type(a, &mut current, &steps[..indexes]);
+            index_type(a, &mut current, step);
             source.clear();
-            steps = &steps[indexes..];
             continue;
         }
-        let name = step["String"]["sval"].as_str()?;
-        steps = &steps[1..];
+        let name = step[0]["String"]["sval"].as_str()?;
         if !source.is_empty() {
             source.push(name);
         }

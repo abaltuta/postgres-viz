@@ -1,7 +1,7 @@
-use super::{AnalysisResult, Capture, Parser, Value, json};
+use super::{AnalysisResult, Parser, Value, json};
 use crate::analysis::evidence::{EvidenceSource, unique_offset};
 use crate::analysis::{field as text, list as array};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 mod declarations;
 #[cfg(test)]
@@ -14,6 +14,27 @@ fn same_line_shadowed_declarations_remain_ambiguous() {
     let body = "DECLARE a bigint; BEGIN DECLARE a text; BEGIN PERFORM a; END; END";
     let cap = super::tests::fixture("plpgsql", body);
     assert!(super::analyze(&super::query::Catalog::new(&cap), &mut Parser::for_test()).is_none());
+}
+
+#[test]
+fn table_reads_wait_for_later_fragments_and_keep_fallbacks() {
+    for (last, fallback) in [("actor", false), ("e.missing", true)] {
+        let body = format!(
+            "BEGIN PERFORM 1 FROM s.events; PERFORM actor FROM s.events; PERFORM {last} FROM s.events e; END"
+        );
+        let cap = super::tests::fixture("plpgsql", &body);
+        let result =
+            super::analyze(&super::query::Catalog::new(&cap), &mut Parser::for_test()).unwrap();
+        assert_eq!(result.edges[0]["id"], "reads|f2|c2");
+        if fallback {
+            assert_eq!(result.edges[1]["id"], "reads|f2|r1");
+            assert_eq!(result.edges[1]["provenance"], "fallback");
+        } else {
+            assert_eq!(result.edges.len(), 1);
+            assert_eq!(result.proofs.len(), 2);
+            assert_eq!(result.proofs[1]["id"], "e1");
+        }
+    }
 }
 
 #[test]
@@ -171,16 +192,13 @@ fn pl_commands_match_exact_tails_even_when_visited_out_of_order() {
 }
 
 struct State<'a, 'c> {
-    capture: &'a Capture,
     catalog: &'a super::query::Catalog<'c>,
     routine: &'a Value,
     result: &'a mut AnalysisResult,
     variables: HashMap<String, Vec<String>>,
     trigger_tables: Vec<String>,
-    seen: &'a mut HashSet<String>,
-    whole: BTreeSet<(String, String)>,
-    precise: HashSet<(String, String)>,
-    uncertain: HashSet<String>,
+    table_reads: BTreeMap<&'c str, &'static str>,
+    column_reads: HashSet<&'c str>,
     conflict: String,
     declarations: HashMap<usize, Vec<declarations::Declaration>>,
     datums: HashMap<(&'a str, u64), Option<(usize, &'a Value)>>,
@@ -203,7 +221,7 @@ fn trigger_tables_preserve_catalog_order_and_validate_only_matching_triggers() {
             {"kind":"executes","source":"missing","target":"g"}
         ]
     });
-    let capture = Capture {
+    let capture = super::Capture {
         snapshot,
         metadata: vec![],
         version: 160000,
@@ -229,13 +247,8 @@ fn repeated_pl_references_share_their_normalized_source_line() {
 impl State<'_, '_> {
     fn edge(&mut self, kind: &str, target: &str, provenance: &str) -> String {
         let owner = text(self.routine, "id");
-        let id = format!("{kind}|{owner}|{target}");
-        if self.seen.insert(id.clone()) {
-            self.result.edges.push(
-                json!({"id":id,"kind":kind,"source":owner,"target":target,"provenance":provenance}),
-            );
-        }
-        id
+        self.result
+            .edge(self.catalog, owner, kind, target, provenance)
     }
 
     fn proof(
@@ -273,10 +286,11 @@ impl State<'_, '_> {
         Some(())
     }
 
-    fn trigger_writes(&mut self, f: &Value) -> Option<()> {
+    fn trigger_writes(&mut self) -> Option<()> {
         if self.trigger_tables.is_empty() {
             return Some(());
         }
+        let f = self.function;
         let datums = f["datums"].as_array()?;
         // PostgreSQL 18 omits zero-valued fields in its sparse JSON.
         let new = f["new_varno"]
@@ -327,15 +341,11 @@ impl State<'_, '_> {
         Some(())
     }
 
-    fn returned_copy(
-        &mut self,
-        parser: &mut Parser,
-        f: &Value,
-        mut initial: HashSet<u64>,
-    ) -> Option<()> {
+    fn returned_copy(&mut self, parser: &mut Parser, mut initial: HashSet<u64>) -> Option<()> {
         if self.trigger_tables.is_empty() {
             return Some(());
         }
+        let f = self.function;
         let datums = f["datums"].as_array()?;
         let mut copy = None;
         let mut fields = Vec::new();
@@ -459,10 +469,8 @@ impl State<'_, '_> {
                     src.evidence.definition_start = None;
                 }
                 let old = std::mem::take(&mut self.variables);
-                let tables = std::mem::take(&mut self.trigger_tables);
                 let outcome = self.scoped_query(parser, src, &commands);
                 self.variables = old;
-                self.trigger_tables = tables;
                 outcome?;
             } else {
                 self.diagnostic("EXECUTE", sql);
@@ -476,7 +484,7 @@ impl State<'_, '_> {
             Some(tokens) => tokens,
             None => parser.scan(src.evidence.sql)?,
         };
-        let result = super::query::pl_fragment(
+        let mut fragment = super::query::pl_fragment(
             self.catalog,
             self.routine,
             tree,
@@ -486,28 +494,29 @@ impl State<'_, '_> {
                 conflict: &self.conflict,
                 delta: src.delta,
             },
-            &src.evidence,
+            src.evidence,
         )?;
-        for edge in result.edges {
-            let kind = edge["kind"].as_str()?;
-            let target = edge["target"].as_str()?;
-            if kind == "reads" && self.catalog.relations().by_id.contains_key(target) {
-                self.whole.insert((kind.into(), target.into()));
+        // A later statement can narrow a table read to specific columns.
+        fragment.edges.retain(|edge| {
+            if edge["kind"] != "reads" {
+                return true;
+            }
+            let target = text(edge, "target");
+            if let Some(&table) = self.catalog.relations().by_id.get(target) {
+                let id = text(table, "id");
                 if edge["provenance"] == "fallback" {
-                    self.uncertain.insert(target.into());
+                    self.table_reads.insert(id, "fallback");
+                } else {
+                    self.table_reads.entry(id).or_insert("parsed");
                 }
-                continue;
+                return false;
             }
             if let Some(parent) = self.catalog.column_parent(target) {
-                self.precise.insert((kind.into(), parent.into()));
+                self.column_reads.insert(parent);
             }
-            self.edge(kind, target, edge["provenance"].as_str()?);
-        }
-        for mut proof in result.proofs {
-            proof["id"] = json!(format!("e{}", self.result.proofs.len()));
-            self.result.proofs.push(proof);
-        }
-        self.result.diagnostics.extend(result.diagnostics);
+            true
+        });
+        self.result.append(fragment);
         Some(())
     }
 
@@ -678,7 +687,7 @@ impl State<'_, '_> {
             self.variables.insert(d.name, rows);
         }
         if root {
-            self.returned_copy(parser, self.function, copies)?;
+            self.returned_copy(parser, copies)?;
         }
         self.walk(parser, &n["body"], false)?;
         if !n["exceptions"].is_null() {
@@ -698,9 +707,7 @@ pub(super) fn analyze(
     parser: &mut Parser,
     r: &Value,
     result: &mut AnalysisResult,
-    seen: &mut HashSet<String>,
 ) -> Option<()> {
-    let capture = catalog.capture;
     let body = text(r, "body");
     let spans = parser.scan(body);
     let decls = match spans
@@ -713,28 +720,25 @@ pub(super) fn analyze(
                 if error != "native parser unavailable"
                     && !error.ends_with("is not a known variable") =>
             {
-                return super::fallback::analyze(catalog, r, result, seen);
+                return super::fallback::analyze(catalog, r, result);
             }
             _ => return None,
         },
     };
     let tree = match declarations::parse(catalog, r, parser, &decls)? {
         Ok(tree) => tree,
-        Err(()) => return super::fallback::analyze(catalog, r, result, seen),
+        Err(()) => return super::fallback::analyze(catalog, r, result),
     };
     let f = &tree.as_array()?.first()?["PLpgSQL_function"];
     let tables = catalog.trigger_tables(&r["id"])?;
     let mut s = State {
-        capture,
         catalog,
         routine: r,
         result,
         variables: HashMap::new(),
         trigger_tables: tables,
-        seen,
-        whole: BTreeSet::new(),
-        precise: HashSet::new(),
-        uncertain: HashSet::new(),
+        table_reads: BTreeMap::new(),
+        column_reads: HashSet::new(),
         conflict: match text(r, "variableConflict").to_ascii_lowercase().as_str() {
             "use_column" => "use_column",
             "use_variable" => "use_variable",
@@ -800,16 +804,14 @@ pub(super) fn analyze(
     for decl in decls {
         s.declarations.entry(decl.block).or_default().push(decl);
     }
-    s.trigger_writes(f)?;
+    s.trigger_writes()?;
     s.walk(parser, &f["action"], false)?;
     if !s.declarations.is_empty() {
         return None;
     }
-    for (kind, rel) in std::mem::take(&mut s.whole) {
-        if kind == "reads" && s.uncertain.contains(&rel) {
-            s.edge(&kind, &rel, "fallback");
-        } else if !s.precise.contains(&(kind.clone(), rel.clone())) {
-            s.edge(&kind, &rel, "parsed");
+    for (table, origin) in std::mem::take(&mut s.table_reads) {
+        if origin == "fallback" || !s.column_reads.contains(table) {
+            s.edge("reads", table, origin);
         }
     }
     Some(())

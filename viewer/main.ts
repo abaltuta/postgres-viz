@@ -63,8 +63,6 @@ let columns: SnapshotIndex["columns"] = new Map();
 let label: (id: string) => string;
 let catalogMatches: ReturnType<typeof searchCatalog> | undefined;
 let explorerView: ReturnType<typeof mountExplorer> | undefined;
-let groups = new Map<string, SnapshotObject[]>();
-const snapshotKinds = new Set<SnapshotObject["kind"]>();
 const hiddenKinds = new Set<SnapshotObject["kind"]>();
 const hiddenObjects = new Set<string>();
 const titles = {
@@ -106,10 +104,10 @@ function linksSchemas(p: Pair, source: string, target: string) {
 
 function visibleGroups() {
   if (!hiddenObjects.size && !hiddenKinds.size) {
-    return groups;
+    return index.objectsBySchema;
   }
   const result = new Map<string, SnapshotObject[]>();
-  for (const [schema, items] of groups) {
+  for (const [schema, items] of index.objectsBySchema) {
     const visible = items.filter(visibleObject);
     if (visible.length) {
       result.set(schema, visible);
@@ -131,11 +129,11 @@ function visibilityControls() {
   });
 
   function describeVisibility() {
-    const count = [...snapshotKinds].filter((kind) => !hiddenKinds.has(kind)).length;
+    const count = [...index.objectKinds].filter((kind) => !hiddenKinds.has(kind)).length;
     const filtered = [];
 
-    if (count !== snapshotKinds.size) {
-      filtered.push(`${count} of ${snapshotKinds.size} types`);
+    if (count !== index.objectKinds.size) {
+      filtered.push(`${count} of ${index.objectKinds.size} types`);
     }
     if (hiddenObjects.size) {
       filtered.push(`${hiddenObjects.size} individually hidden`);
@@ -148,7 +146,7 @@ function visibilityControls() {
 
   describeVisibility();
   for (const kind of Object.keys(titles) as (keyof typeof titles)[]) {
-    if (!snapshotKinds.has(kind)) {
+    if (!index.objectKinds.has(kind)) {
       continue;
     }
 
@@ -225,7 +223,7 @@ function options(
 }
 
 function swatch(name: string) {
-  return colors[[...groups.keys()].indexOf(name) % colors.length]!;
+  return colors[[...index.objectsBySchema.keys()].indexOf(name) % colors.length]!;
 }
 
 function openEndpoint(id: string, next: Tab = tab, destination?: string) {
@@ -285,8 +283,8 @@ function load(
       : undefined;
 
   const previousDisclosures = disclosures;
-  const previousObjects = objects;
-  const previousColumns = columns;
+  const previousIndex = preserve ? index : undefined;
+  const sameEndpoint = (id: string) => !!previousIndex && nextIndex.sameEndpoint(previousIndex, id);
 
   data = next;
   // POST /review sends only SQL, so the displayed snapshot must be the server's.
@@ -298,39 +296,10 @@ function load(
   columns = index.columns;
   label = createLabeler(objects, columns);
 
-  function sameEndpoint(id: string): boolean {
-    const oldColumn = previousColumns.get(id);
-    if (oldColumn) {
-      const current = columns.get(id);
-      return (
-        current?.name === oldColumn.name &&
-        current.objectId === oldColumn.objectId &&
-        sameEndpoint(current.objectId)
-      );
-    }
-
-    const oldObject = previousObjects.get(id);
-    const current = objects.get(id);
-    return (
-      !!oldObject &&
-      !!current &&
-      oldObject.kind === current.kind &&
-      oldObject.name === current.name &&
-      oldObject.schema === current.schema &&
-      oldObject.parentId === current.parentId &&
-      (!current.parentId || sameEndpoint(current.parentId))
-    );
-  }
-
   catalogMatches = undefined;
   explorerView = undefined;
 
-  groups = new Map();
-  snapshotKinds.clear();
-  for (const o of data.objects) {
-    snapshotKinds.add(o.kind);
-    append(groups, o.schema, o);
-  }
+  const groups = index.objectsBySchema;
   const pairs = index.objectPairs;
   if (
     !preserve ||
@@ -374,7 +343,7 @@ function load(
 
   const selectedSchema = schema;
   if (!preserve || !sameEndpoint(objectId)) {
-    const previousSchema = previousObjects.get(objectId)?.schema;
+    const previousSchema = previousIndex?.objects.get(objectId)?.schema;
     const sameSchema = previousSchema === undefined ? undefined : groups.get(previousSchema);
     const survives = (o: SnapshotObject) => sameEndpoint(o.id);
     const selected = preserve
@@ -765,7 +734,7 @@ function overview() {
 
   el(main, "h2", "Schemas");
   const cards = el(main, "div", undefined, "cards");
-  const kinds = [...snapshotKinds].filter((kind) => !hiddenKinds.has(kind));
+  const kinds = [...index.objectKinds].filter((kind) => !hiddenKinds.has(kind));
   if (!shownGroups.size) {
     el(main, "p", "No visible objects.", "muted");
   }
@@ -842,7 +811,7 @@ function count(n: number, noun: string) {
 }
 
 function schemaFocus(
-  shown: Map<string, SnapshotObject[]>,
+  shown: ReadonlyMap<string, SnapshotObject[]>,
   links: Map<string, Map<string, Pair[]>>,
 ) {
   const panel = el(workspace, "section", undefined, "trace-panel schema-focus");
@@ -1000,7 +969,7 @@ function schemaDetails(aside: HTMLElement, links: Map<string, Map<string, Pair[]
   const list = el(aside, "div", undefined, "list");
   if (targetSchema === undefined) {
     button(aside, "Focus schema", () => selectTab("Schema focus"));
-    catalogSections(list, groups.get(schema) ?? [], (group, o) => {
+    catalogSections(list, index.objectsBySchema.get(schema) ?? [], (group, o) => {
       button(group, objectLabel(o, objects, false), () => openEndpoint(o.id, tabs[6]), "entry");
     });
   } else {

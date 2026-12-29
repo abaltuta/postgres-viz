@@ -19,10 +19,47 @@ fn list(v: &Value) -> &[Value] {
 #[derive(Default)]
 struct AnalysisResult {
     edges: Vec<Value>,
+    added: HashSet<String>,
     proofs: Vec<Value>,
     diagnostics: Vec<Value>,
     removed: HashSet<String>,
     fallbacks: usize,
+}
+
+impl AnalysisResult {
+    // Every occurrence can have evidence, even when the relationship already exists.
+    fn edge(
+        &mut self,
+        catalog: &query::Catalog,
+        source: &str,
+        kind: &str,
+        target: &str,
+        origin: &str,
+    ) -> String {
+        let id = format!("{kind}|{source}|{target}");
+        if !catalog.has_edge(&id) && self.added.insert(id.clone()) {
+            self.edges.push(
+                json!({"id":id,"kind":kind,"source":source,"target":target,"provenance":origin}),
+            );
+        }
+        id
+    }
+
+    fn append(&mut self, other: Self) {
+        self.edges.extend(
+            other
+                .edges
+                .into_iter()
+                .filter(|e| self.added.insert(field(e, "id").into())),
+        );
+        for mut proof in other.proofs {
+            proof["id"] = format!("e{}", self.proofs.len()).into();
+            self.proofs.push(proof);
+        }
+        self.diagnostics.extend(other.diagnostics);
+        self.removed.extend(other.removed);
+        self.fallbacks += other.fallbacks;
+    }
 }
 
 fn batch(
@@ -31,6 +68,9 @@ fn batch(
     result: &mut AnalysisResult,
     run: impl Fn(&[&Value], &mut parser::Parser, &mut AnalysisResult) -> Option<()> + Sync,
 ) -> Option<()> {
+    if items.is_empty() {
+        return Some(());
+    }
     // Starting another isolated parser costs more than it saves on small batches.
     if items.len() < 64 {
         return run(items, parser, result);
@@ -47,29 +87,25 @@ fn batch(
     tail_result?;
 
     // Keep catalog order, including evidence IDs, regardless of completion order.
-    let seen: HashSet<_> = result.edges.iter().map(|e| field(e, "id")).collect();
-    tail.edges.retain(|e| !seen.contains(field(e, "id")));
-    result.edges.extend(tail.edges);
-    for mut proof in tail.proofs {
-        proof["id"] = format!("e{}", result.proofs.len()).into();
-        result.proofs.push(proof);
-    }
-    result.diagnostics.extend(tail.diagnostics);
-    result.removed.extend(tail.removed);
-    result.fallbacks += tail.fallbacks;
+    result.append(tail);
     Some(())
+}
+
+fn analyze_definitions(
+    catalog: &query::Catalog,
+    parser: &mut parser::Parser,
+) -> Option<AnalysisResult> {
+    let mut result = AnalysisResult::default();
+    catalog.predicate_edges(&mut result);
+    routines::analyze_into(catalog, parser, &mut result)?;
+    query::views(catalog, parser, &mut result)?;
+    Some(result)
 }
 
 pub fn analyze(catalog_capture: &mut Capture, worker_path: &std::path::Path) -> Result<(), String> {
     let mut parser = parser::Parser::new(catalog_capture.version, worker_path);
     let catalog = query::Catalog::new(catalog_capture);
-    let mut definitions = catalog.predicate_edges();
-    let result = routines::analyze(&catalog, &mut parser).and_then(|mut result| {
-        definitions.append(&mut result.edges);
-        result.edges = definitions;
-        query::views(&catalog, &mut parser, &mut result)?;
-        Some(result)
-    });
+    let result = analyze_definitions(&catalog, &mut parser);
     if let Some(error) = parser.failure {
         return Err(error.into());
     }
@@ -93,6 +129,17 @@ pub fn analyze(catalog_capture: &mut Capture, worker_path: &std::path::Path) -> 
     }
     snapshot["diagnostics"]["unresolved"] = result.diagnostics.into();
     Ok(())
+}
+
+#[test]
+fn empty_batch_does_not_initialize_analysis() {
+    batch(
+        &[],
+        &mut parser::Parser::for_test(),
+        &mut AnalysisResult::default(),
+        |_, _, _| panic!("empty batch started analysis"),
+    )
+    .unwrap();
 }
 
 #[test]

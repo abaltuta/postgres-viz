@@ -1,3 +1,4 @@
+use super::select_expr::merge_dependencies;
 use super::{
     ResolvedColumn, Resolver, RowSource, Rows, Scope, cardinality, field, merge, names, oid, rename,
 };
@@ -23,6 +24,7 @@ impl Resolver<'_, '_> {
         self.row_source(&n["larg"], s)?;
         let mid = s.levels.last()?.len();
         self.row_source(&n["rarg"], s)?;
+        // ON can see the join operands and outer scopes, but not earlier FROM items.
         let mut local = s.clone();
         local.levels.last_mut()?.drain(..start);
         self.expr(&n["quals"], &local)?;
@@ -60,10 +62,15 @@ impl Resolver<'_, '_> {
         }
         let mut merged = Vec::new();
         let mut cardinality = Rows::default();
-        for r in &row_sources[start..] {
-            merge(&mut cardinality.existence, r.cardinality.existence.clone());
-            merge(&mut cardinality.count, r.cardinality.count.clone());
-        }
+        let inputs = &row_sources[start..];
+        merge_dependencies(
+            &mut cardinality.existence,
+            inputs.iter().flat_map(|r| &r.cardinality.existence),
+        );
+        merge_dependencies(
+            &mut cardinality.count,
+            inputs.iter().flat_map(|r| &r.cardinality.count),
+        );
         for k in &keys {
             let l = key(&left, k)?;
             let r = key(&right, k)?;
@@ -102,7 +109,7 @@ impl Resolver<'_, '_> {
         let output = RowSource {
             name: field(&n["alias"], "aliasname").into(),
             columns: Arc::new(columns),
-            unknown: row_sources[start..].iter().any(|r| r.unknown),
+            unknown: inputs.iter().any(|r| r.unknown),
             row_type: oid::RECORD.into(),
             cardinality,
             ..RowSource::default()

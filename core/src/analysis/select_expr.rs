@@ -231,7 +231,7 @@ impl Resolver<'_, '_> {
         }
         for (l, r) in columns.iter_mut().zip(right) {
             if cte.is_none() {
-                l.shape = super::composite::merge_types(self, &l.shape, &r.shape);
+                l.shape.merge_type(&r.shape);
             }
             if op != "SETOP_EXCEPT" {
                 merge(&mut l.source_ids, r.source_ids);
@@ -247,8 +247,12 @@ impl Resolver<'_, '_> {
         rows.apply_offset(&n["limitOffset"]);
         Some((columns, rows))
     }
-    pub(super) fn expand_star(&mut self, n: &Value, s: &Scope) -> Option<Vec<ResolvedColumn>> {
-        let parts = names(&n["fields"]);
+    pub(super) fn expand_star(
+        &mut self,
+        n: &Value,
+        parts: &[&str],
+        s: &Scope,
+    ) -> Option<(Vec<ResolvedColumn>, Vec<String>)> {
         let (_, qualifier) = parts.split_last()?;
         let row_sources: Vec<&RowSource> = if qualifier.is_empty() {
             s.levels
@@ -257,21 +261,13 @@ impl Resolver<'_, '_> {
                 .filter(|r| !r.qualified_only)
                 .collect()
         } else {
-            let name = *qualifier.last()?;
-            let mut result = Vec::new();
-            for level in s.levels.iter().rev() {
-                result.extend(level.iter().filter(|r| {
-                    r.name == name
-                        && (qualifier.len() < 2 || r.schema == qualifier[qualifier.len() - 2])
-                }));
-                if !result.is_empty() {
-                    break;
-                }
-            }
-            if result.len() != 1 {
+            // A database-qualified star still matches on schema and table.
+            let qualifier = &qualifier[qualifier.len().saturating_sub(2)..];
+            let rows = s.qualified_sources(qualifier);
+            if rows.len() != 1 {
                 return None;
             }
-            result
+            rows
         };
         let unknown = row_sources.iter().any(|r| r.unknown);
         if unknown && self.mode != super::Mode::Routine {
@@ -286,11 +282,11 @@ impl Resolver<'_, '_> {
             &mut ids,
             columns.iter().flat_map(|column| &column.source_ids),
         );
-        self.read_fields(&ids, n, &parts, false, false)?;
+        self.read_ids(&ids, n, parts)?;
         if unknown {
             columns.push(ResolvedColumn::default());
         }
-        Some(columns)
+        Some((columns, ids))
     }
     pub(super) fn indirection(&mut self, n: &Value, s: &Scope) -> Option<Vec<String>> {
         super::composite::indirection(self, n, s)

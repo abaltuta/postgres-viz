@@ -7,7 +7,7 @@ use super::{
 use crate::analysis::parser::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::fmt::Write;
 
 struct Target {
@@ -32,24 +32,38 @@ impl Target {
         label
     }
 
-    fn matches(&self, raw: &str, parser: &mut Parser) -> Result<bool, String> {
-        let Some(args) = &self.args else {
-            return Ok(raw == self.name);
-        };
-        let (base, sig) = signature(raw);
-        if base != self.name {
+    fn matches<'a>(
+        &self,
+        object: &Candidate<'a>,
+        parser: &mut Parser,
+        signatures: &mut HashMap<&'a str, Option<Vec<String>>>,
+    ) -> Result<bool, String> {
+        if object.name != self.name {
             return Ok(false);
         }
-        // Let PostgreSQL interpret argument names and modes in the captured signature.
-        let declaration = format!("CREATE FUNCTION f{sig} RETURNS void LANGUAGE sql AS 'SELECT 1'");
-        let parsed = parser.sql(&declaration).ok_or_else(|| {
-            parser
-                .failure
-                .unwrap_or("Could not parse captured function signature")
-        })?;
-        let f = &parsed["stmts"][0]["stmt"]["CreateFunctionStmt"];
-        Ok(!f.is_null() && input_types(f).as_ref().ok() == Some(args))
+        let Some(args) = &self.args else {
+            return Ok(true);
+        };
+        let inputs = match signatures.entry(object.signature) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(captured_inputs(parser, object.signature)?),
+        };
+        Ok(inputs.as_ref() == Some(args))
     }
+}
+
+fn captured_inputs(parser: &mut Parser, sig: &str) -> Result<Option<Vec<String>>, String> {
+    // Let PostgreSQL interpret argument names and modes in the captured signature.
+    let declaration = format!("CREATE FUNCTION f{sig} RETURNS void LANGUAGE sql AS 'SELECT 1'");
+    let parsed = parser.sql(&declaration).ok_or_else(|| {
+        parser
+            .failure
+            .unwrap_or("Could not parse captured function signature")
+    })?;
+    let stmt = &parsed["stmts"][0]["stmt"];
+    Ok(stmt
+        .get("CreateFunctionStmt")
+        .and_then(|f| input_types(f).ok()))
 }
 
 fn identifier(node: &Value) -> &str {
@@ -255,7 +269,10 @@ fn finding(kind: &str, edge: &str, op: &str, blocker: bool) -> (&'static str, &'
 }
 
 struct Step<'a> {
-    edge: &'a Node<'a>,
+    relationship_id: &'a str,
+    kind: &'a str,
+    provenance: &'a str,
+    target: &'a str,
     via: &'a str,
     possible: bool,
     blocker: bool,
@@ -266,17 +283,22 @@ impl Step<'_> {
         (
             self.possible,
             !self.blocker,
-            field(self.edge, "provenance") != "catalog",
+            self.provenance != "catalog",
             self.via,
-            field(self.edge, "id"),
+            self.relationship_id,
         )
     }
 }
 
+struct Candidate<'a> {
+    id: &'a str,
+    name: &'a str,
+    signature: &'a str,
+}
+
 pub(super) struct Index<'a> {
     labels: Labels<'a, Node<'a>>,
-    objects: HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str)>>,
-    columns: HashMap<&'a str, &'a Node<'a>>,
+    objects: HashMap<(&'a str, &'a str), Vec<Candidate<'a>>>,
     members: HashMap<&'a str, Vec<&'a Node<'a>>>,
     incoming: HashMap<&'a str, Vec<&'a Node<'a>>>,
     fingerprint: String,
@@ -286,16 +308,15 @@ fn index<'a>(s: &'a Node<'a>, bytes: &[u8]) -> Index<'a> {
     let labels = Labels::new(s);
     let mut objects: HashMap<_, Vec<_>> = HashMap::new();
     for o in rows(s, "objects") {
-        let key = (field(o, "schema"), field(o, "kind"));
-        objects
-            .entry(key)
-            .or_default()
-            .push((field(o, "name"), field(o, "id")));
+        let kind = field(o, "kind");
+        let (name, signature) = signature(kind, field(o, "name"));
+        let key = (field(o, "schema"), kind);
+        objects.entry(key).or_default().push(Candidate {
+            id: field(o, "id"),
+            name,
+            signature,
+        });
     }
-    let columns = rows(s, "columns")
-        .iter()
-        .map(|c| (field(c, "id"), c))
-        .collect();
     let members = super::group_rows(rows(s, "columns"), "objectId");
     let incoming = super::group_rows(rows(s, "relationships"), "target");
     let mut fingerprint = String::with_capacity(64);
@@ -305,10 +326,100 @@ fn index<'a>(s: &'a Node<'a>, bytes: &[u8]) -> Index<'a> {
     Index {
         labels,
         objects,
-        columns,
         members,
         incoming,
         fingerprint,
+    }
+}
+
+impl Index<'_> {
+    fn affected(
+        &self,
+        object: &str,
+        root: &str,
+        operation: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let labels = &self.labels;
+        let mut affected = Vec::new();
+        let mut seen = HashSet::from([root]);
+        let mut frontier = vec![(root, false)];
+        let mut depth = 0;
+        while !frontier.is_empty() {
+            depth += 1;
+            let mut inputs = Vec::new();
+            for (id, possible) in frontier.drain(..) {
+                inputs.push((id, id, possible));
+                // A relation-only edge cannot prove a particular column was read.
+                if id == root && root != object {
+                    inputs.push((id, object, true));
+                }
+                if matches!(labels.kind(id), "view" | "matview" | "table") {
+                    for &column in self.members.get(id).into_iter().flatten() {
+                        let member = field(column, "id");
+                        if seen.insert(member) {
+                            inputs.push((id, member, possible || depth > 1));
+                        }
+                    }
+                }
+            }
+            // Settle a whole hop before propagating uncertainty to the next one.
+            let mut next: BTreeMap<_, Step> = BTreeMap::new();
+            for (id, input, indirect) in inputs {
+                for &edge in self.incoming.get(input).into_iter().flatten() {
+                    let source = field(edge, "source");
+                    if seen.contains(source) {
+                        continue;
+                    }
+                    let kind = field(edge, "kind");
+                    let provenance = field(edge, "provenance");
+                    let possible = indirect || provenance == "fallback";
+                    let blocker = depth == 1
+                        && !possible
+                        && operation == "alter_column_type"
+                        && provenance == "catalog"
+                        && match labels.kind(source) {
+                            "function" | "procedure" | "view" | "matview" => true,
+                            "column" => kind == "default",
+                            _ => false,
+                        };
+                    let step = Step {
+                        relationship_id: field(edge, "id"),
+                        kind,
+                        provenance,
+                        target: input,
+                        via: id,
+                        possible,
+                        blocker,
+                    };
+                    if next
+                        .get(source)
+                        .is_none_or(|best| step.rank() < best.rank())
+                    {
+                        next.insert(source, step);
+                        if affected.len() + next.len() > limit {
+                            return Err("Review exceeds 5000 affected endpoints. Split the migration or narrow the snapshot.".into());
+                        }
+                    }
+                }
+            }
+            for (source, step) in next {
+                seen.insert(source);
+                let source_kind = labels.kind(source);
+                let (effect, reason) = finding(source_kind, step.kind, operation, step.blocker);
+                affected.push(json!({
+                    "id":source, "name":labels.endpoint(source), "kind":source_kind, "depth":depth,
+                    "via":labels.endpoint(step.via), "viaId":step.via, "possible":step.possible,
+                    "relationship":{
+                        "id":step.relationship_id, "kind":step.kind, "source":source,
+                        "target":step.target, "targetName":labels.endpoint(step.target), "provenance":step.provenance
+                    },
+                    "effect":effect, "reason":reason
+                }));
+                frontier.push((source, step.possible));
+            }
+        }
+        Ok(affected)
     }
 }
 
@@ -325,17 +436,10 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
         .as_array()
         .filter(|v| !v.is_empty())
         .ok_or("Expected migration SQL")?;
-    let Index {
-        labels,
-        objects,
-        columns,
-        members,
-        incoming,
-        fingerprint,
-    } = reviewer
+    let index = reviewer
         .index
         .get_or_init(|| index(s, reviewer.query.bytes));
-    let name = |id: &str| labels.endpoint(id, columns);
+    let labels = &index.labels;
     let mut changes = Vec::new();
     let mut issues = Vec::new();
     let warnings = rows(&s["diagnostics"], "warnings").len();
@@ -345,6 +449,7 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
     } else if warnings + unresolved > 0 {
         issues.push(json!({"message":format!("Snapshot contains {warnings} warnings and {unresolved} unresolved references")}));
     }
+    let mut signatures = HashMap::new();
     let mut actions = 0;
     let mut budget = 5000usize;
     for (i, stmt) in stmts.iter().enumerate() {
@@ -374,129 +479,58 @@ pub(super) fn analyze(reviewer: &super::Reviewer<'_>, sql: &str) -> Result<Value
             };
             let mut candidate = None;
             let key = (t.schema.as_str(), t.kind);
-            for &(raw, id) in objects.get(&key).into_iter().flatten() {
-                if !t.matches(raw, &mut parser)? {
+            for object in index.objects.get(&key).into_iter().flatten() {
+                if !t.matches(object, &mut parser, &mut signatures)? {
                     continue;
                 }
                 if candidate.is_some() {
                     issue(format!("Ambiguous {}: {}", t.kind, t.object_label()));
                     continue 'actions;
                 }
-                candidate = Some(id);
+                candidate = Some(object.id);
             }
             let Some(object) = candidate else {
                 issue(format!("No matching {}: {}", t.kind, t.object_label()));
                 continue;
             };
+            let mut change = action();
             let root = if let Some(col) = &t.column {
-                let mut matches = members
+                let mut matches = index
+                    .members
                     .get(object)
                     .into_iter()
                     .flatten()
                     .filter(|&&c| field(c, "name") == col);
                 let Some(&column) = matches.next() else {
-                    let mut message = format!("Column not found: {}.", name(object));
+                    let mut message = format!("Column not found: {}.", labels.endpoint(object));
                     push_identifier(&mut message, col);
                     issue(message);
                     continue;
                 };
                 if matches.next().is_some() {
-                    issue(format!("Ambiguous column: {}", name(field(column, "id"))));
+                    issue(format!(
+                        "Ambiguous column: {}",
+                        labels.endpoint(field(column, "id"))
+                    ));
                     continue;
                 }
+                change["before"] = json!(field(column, "type"));
                 field(column, "id")
             } else {
                 object
             };
-            let mut change = action();
             change["operation"] = json!(t.operation);
-            change["target"] = json!({"id":root,"name":name(root),"kind":labels.kind(root)});
-            if let Some(c) = columns.get(root) {
-                change["before"] = json!(field(*c, "type"));
-            }
+            change["target"] =
+                json!({"id":root,"name":labels.endpoint(root),"kind":labels.kind(root)});
             change["after"] = json!(t.after);
-            let mut affected = Vec::new();
-            let mut seen = HashSet::from([root]);
-            let mut frontier = vec![(root, false)];
-            let mut depth = 0;
-            while !frontier.is_empty() {
-                depth += 1;
-                let mut inputs = Vec::new();
-                for (id, possible) in frontier.drain(..) {
-                    inputs.push((id, id, possible));
-                    // A relation-only edge cannot prove a particular column was read.
-                    if id == root && root != object {
-                        inputs.push((id, object, true));
-                    }
-                    if matches!(labels.kind(id), "view" | "matview" | "table") {
-                        for &column in members.get(id).into_iter().flatten() {
-                            let member = field(column, "id");
-                            if seen.insert(member) {
-                                inputs.push((id, member, possible || depth > 1));
-                            }
-                        }
-                    }
-                }
-                // Settle a whole hop before propagating uncertainty to the next one.
-                let mut next: BTreeMap<_, Step> = BTreeMap::new();
-                for (id, input, indirect) in inputs {
-                    for &edge in incoming.get(input).into_iter().flatten() {
-                        let source = field(edge, "source");
-                        if seen.contains(source) {
-                            continue;
-                        }
-                        let k = labels.kind(source);
-                        let rel = field(edge, "kind");
-                        let uncertain = indirect || field(edge, "provenance") == "fallback";
-                        let blocker = depth == 1
-                            && !uncertain
-                            && t.operation == "alter_column_type"
-                            && field(edge, "provenance") == "catalog"
-                            && (matches!(k, "function" | "procedure" | "view" | "matview")
-                                || (k == "column" && rel == "default"));
-                        let step = Step {
-                            edge,
-                            via: id,
-                            possible: uncertain,
-                            blocker,
-                        };
-                        if next
-                            .get(source)
-                            .is_none_or(|best| step.rank() < best.rank())
-                        {
-                            next.insert(source, step);
-                            if next.len() > budget {
-                                return Err("Review exceeds 5000 affected endpoints. Split the migration or narrow the snapshot.".into());
-                            }
-                        }
-                    }
-                }
-                budget -= next.len();
-                for (source, step) in next {
-                    seen.insert(source);
-                    let edge = step.edge;
-                    let input = field(edge, "target");
-                    let k = labels.kind(source);
-                    let rel = field(edge, "kind");
-                    let (effect, reason) = finding(k, rel, t.operation, step.blocker);
-                    affected.push(json!({
-                        "id":source, "name":name(source), "kind":k, "depth":depth,
-                        "via":name(step.via), "viaId":step.via, "possible":step.possible,
-                        "relationship":{
-                            "id":field(edge,"id"), "kind":rel, "source":source,
-                            "target":input, "targetName":name(input), "provenance":field(edge,"provenance")
-                        },
-                        "effect":effect, "reason":reason
-                    }));
-                    frontier.push((source, step.possible));
-                }
-            }
+            let affected = index.affected(object, root, t.operation, budget)?;
+            budget -= affected.len();
             change["affected"] = Value::Array(affected);
             changes.push(change);
         }
     }
     let mut report = json!({
-        "version":1, "database":field(s,"database"), "snapshotSha256":fingerprint,
+        "version":1, "database":field(s,"database"), "snapshotSha256":index.fingerprint,
         "partial":!issues.is_empty(), "issues":issues,
         "scope":"Existing dependencies in the original snapshot only. SQL is not executed. Earlier statements, new dependencies and data changes are not simulated."
     });

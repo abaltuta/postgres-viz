@@ -134,26 +134,15 @@ fn candidates<'c>(
     };
     let mut selected = Vec::new();
     let mut visible = HashSet::new();
-    let filters = &catalog.capture.snapshot["schemas"];
-    let include = filters["include"].as_array();
-    let exclude = filters["exclude"].as_array();
     for s in schemas {
-        if routine && s == "pg_temp" {
-            continue;
-        }
-        let filtered = if let Some(include) = include {
-            !include.iter().any(|v| v == s)
-        } else {
-            s.starts_with("pg_")
-                || s == "information_schema"
-                || exclude.is_some_and(|xs| xs.iter().any(|v| v == s))
-        };
-        if s == "$user"
-            || !routine && s == "pg_catalog" && catalog.relations().catalog.contains(name)
-            || (!routine || !catalog.calls().has_overloads)
-                && s != "pg_catalog"
-                && (s == "pg_temp" || filtered)
-        {
+        if routine {
+            if s == "pg_temp" {
+                continue;
+            }
+            if !catalog.can_search_routines(s) {
+                return Some(vec![]);
+            }
+        } else if !catalog.can_search_relation(s, name) {
             return Some(vec![]);
         }
         for &(hidden, r) in &rows {
@@ -180,7 +169,6 @@ pub(super) fn analyze(
     catalog: &super::query::Catalog,
     r: &Value,
     result: &mut AnalysisResult,
-    seen: &mut HashSet<String>,
 ) -> Option<()> {
     let body = mask(r["body"].as_str()?);
     let tokens: Vec<_> = TOKENS
@@ -195,14 +183,6 @@ pub(super) fn analyze(
         })
         .collect();
     let owner = r["id"].as_str()?;
-    let mut edge = |kind: &str, target: &str| {
-        let id = format!("{kind}|{owner}|{target}");
-        if seen.insert(id.clone()) {
-            result.edges.push(
-                json!({"id":id,"kind":kind,"source":owner,"target":target,"provenance":"fallback"}),
-            );
-        }
-    };
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -223,7 +203,7 @@ pub(super) fn analyze(
             && !(kind == "reads" && transition)
             && let [(_, row)] = candidates(catalog, r, &parts, false)?.as_slice()
         {
-            edge(kind, row["id"].as_str()?);
+            result.edge(catalog, owner, kind, row["id"].as_str()?, "fallback");
         }
         if matches!(kind, None | Some("reads")) && tokens.get(i + 1).is_some_and(|v| v == "(") {
             let rows = candidates(catalog, r, &parts, true)?;
@@ -231,7 +211,7 @@ pub(super) fn analyze(
                 if let [(_, r)] = rows.as_slice() {
                     let id = r["id"].as_str()?;
                     if id != owner {
-                        edge("calls", id);
+                        result.edge(catalog, owner, "calls", id, "fallback");
                     }
                 } else if rows.len() > 1 {
                     let identifier = parts.join(".");
@@ -267,14 +247,32 @@ mod tests {
         };
         let owner = json!({"id":"subject","body":body,"transitionRelations":transition});
         let mut ch = AnalysisResult::default();
-        analyze(
-            &crate::analysis::query::Catalog::new(&c),
-            &owner,
-            &mut ch,
-            &mut HashSet::new(),
-        )
-        .unwrap();
+        analyze(&crate::analysis::query::Catalog::new(&c), &owner, &mut ch).unwrap();
         ch
+    }
+
+    #[test]
+    fn search_path_stops_at_uncaptured_schemas_but_calls_skip_pg_temp() {
+        let mut capture = super::super::tests::fixture("plpgsql", "");
+        capture.metadata[0].1["schema"] = json!("s");
+        capture.metadata[0].1["name"] = json!("write_event");
+        capture.snapshot["schemas"] = json!({"include":["s"],"exclude":["s"]});
+        let catalog = super::super::query::Catalog::new(&capture);
+        for (first, tables, calls) in [
+            ("s", 1, 1),
+            ("other", 0, 0),
+            ("$user", 0, 0),
+            ("pg_temp", 0, 1),
+        ] {
+            let owner = json!({"searchPath":[first,"s"]});
+            let lookup = |name: &str, routine| {
+                candidates(&catalog, &owner, &[name.into()], routine)
+                    .unwrap()
+                    .len()
+            };
+            assert_eq!(lookup("events", false), tables, "{first}");
+            assert_eq!(lookup("write_event", true), calls, "{first}");
+        }
     }
 
     #[test]

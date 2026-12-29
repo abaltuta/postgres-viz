@@ -99,7 +99,7 @@ pub(in crate::analysis) struct Catalog<'a> {
     casts: HashMap<(&'a str, &'a str), &'a str>,
     ancestors: HashSet<(&'a str, &'a str)>,
     implicit: HashSet<(&'a str, &'a str)>,
-    pub(in crate::analysis) has_overloads: bool,
+    pub(super) has_overloads: bool,
 }
 
 struct NamedType<'a> {
@@ -221,20 +221,20 @@ impl<'a> Catalog<'a> {
 
 struct Lookup<'a, 'c> {
     calls: &'a Catalog<'c>,
-    capture: &'a Capture,
+    catalog: &'a super::Catalog<'c>,
     owner: &'a Value,
     mode: Mode,
-    existing: Option<(&'a HashSet<&'c str>, &'a HashSet<String>)>,
+    added: Option<&'a HashSet<String>>,
 }
 
 impl<'a, 'c> From<&'a Resolver<'_, 'c>> for Lookup<'a, 'c> {
     fn from(a: &'a Resolver<'_, 'c>) -> Self {
         Self {
             calls: a.calls,
-            capture: a.catalog.capture,
+            catalog: a.catalog,
             owner: a.owner,
             mode: a.mode,
-            existing: Some((&a.indexes.existing, a.existing)),
+            added: Some(&a.result.added),
         }
     }
 }
@@ -250,9 +250,9 @@ fn visible<'a>(
     if a.mode != Mode::Routine {
         rows.retain(|r| {
             (r.hidden
-                || a.existing.is_some_and(|(snapshot, added)| {
+                || a.added.is_some_and(|added| {
                     let id = format!("calls|{}|{}", field(a.owner, "id"), field(r.row, "id"));
-                    snapshot.contains(id.as_str()) || added.contains(&id)
+                    a.catalog.has_edge(&id) || added.contains(&id)
                 }))
                 && (parts.len() > 1 || r.row["visible"] == true)
         });
@@ -264,27 +264,14 @@ fn visible<'a>(
     let Some(schemas) = super::search_path(a.owner) else {
         return rows;
     };
-    let filters = &a.capture.snapshot["schemas"];
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
     for schema in schemas {
         if schema == "pg_temp" {
             continue;
         }
-        if schema == "$user" {
+        if !a.catalog.can_search_routines(schema) {
             return Vec::new();
-        }
-        if !a.calls.has_overloads && schema != "pg_catalog" {
-            let filtered = if let Some(include) = filters["include"].as_array() {
-                !include.iter().any(|v| v == schema)
-            } else {
-                list(&filters["exclude"]).iter().any(|v| v == schema)
-                    || schema.starts_with("pg_")
-                    || schema == "information_schema"
-            };
-            if filtered {
-                return Vec::new();
-            }
         }
         for r in rows.iter().filter(|r| r.row["schema"] == schema) {
             if let Some(sig) = r.row["inputTypes"].as_str()
@@ -305,7 +292,7 @@ fn visible<'a>(
 
 fn named_type<'a>(a: &Lookup<'a, '_>, parts: &[&str], function: bool) -> Option<&'a str> {
     let mut parts = parts;
-    if function && parts.len() == 3 && a.capture.snapshot["database"] == parts[0] {
+    if function && parts.len() == 3 && a.catalog.capture.snapshot["database"] == parts[0] {
         parts = &parts[1..];
     }
     let group = a.calls.types.get(*parts.last()?)?;
@@ -606,21 +593,11 @@ fn typed_candidates<'a>(
 
 pub(super) fn whole_row_source<'s>(arg: &Value, scope: &'s Scope) -> Option<&'s super::RowSource> {
     let parts = names(&arg["ColumnRef"]["fields"]);
-    let (schema, name) = match parts.as_slice() {
-        [table] if scope.column(&parts).is_none() => ("", *table),
-        [table, "*"] => ("", *table),
-        [schema, table, "*"] => (*schema, *table),
-        _ => return None,
-    };
-    for level in scope.levels.iter().rev() {
-        let mut found = level
-            .iter()
-            .filter(|r| r.name == name && (schema.is_empty() || r.schema == schema));
-        if let Some(row_source) = found.next() {
-            return found.next().is_none().then_some(row_source);
-        }
+    match parts.as_slice() {
+        [_] if scope.column(&parts).is_none() => scope.qualified_source(&parts),
+        [qualifier @ .., "*"] => scope.qualified_source(qualifier),
+        _ => None,
     }
-    None
 }
 
 pub(super) fn parameter_index(owner: &Value, name: &str) -> Option<usize> {
@@ -705,9 +682,7 @@ pub(super) fn expression_type(a: &Resolver, arg: &Value, scope: &Scope) -> Optio
         scope.column(&names(&arg["ColumnRef"]["fields"]))
         && let [id] = column.source_ids.as_slice()
     {
-        return a.indexes.columns_by_id.get(id.as_str())?["typeOID"]
-            .as_str()
-            .map(str::to_owned);
+        return a.catalog.column(id)?["typeOID"].as_str().map(str::to_owned);
     }
     if let Some(oid) = parameter_type(a, arg) {
         return Some(oid.into());
@@ -796,19 +771,14 @@ fn exported_ids(rows: &[&Routine]) -> Vec<String> {
 type BoundRoutine = (String, Vec<(usize, String)>);
 type CallResult = (Vec<Value>, Option<BoundRoutine>);
 
-impl Catalog<'_> {
-    pub(in crate::analysis) fn procedure(
-        &self,
-        capture: &Capture,
-        owner: &Value,
-        f: &Value,
-    ) -> Option<CallResult> {
+impl super::Catalog<'_> {
+    pub(in crate::analysis) fn procedure(&self, owner: &Value, f: &Value) -> Option<CallResult> {
         let lookup = Lookup {
-            calls: self,
-            capture,
+            calls: self.calls(),
+            catalog: self,
             owner,
             mode: Mode::Routine,
-            existing: None,
+            added: None,
         };
         let rows = typed_candidates(&lookup, f, None, true);
         let ids = exported_ids(&rows);
@@ -906,8 +876,7 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     let catalog_shape = a.calls.shapes.get(a.calls.base(&shape.oid));
     let stored = catalog_shape
         .and_then(|sh| sh["relation"].as_str())
-        .and_then(|id| a.catalog.resolved_columns(id))
-        .map(|columns| columns.as_slice());
+        .and_then(|id| a.catalog.resolved_columns(id));
     // The form name(row) can name either a cast, a routine or a projected field.
     let lookup = Lookup::from(&*a);
     let mut chosen = type_or_exact(
@@ -935,8 +904,8 @@ pub(super) fn single(a: &mut Resolver, f: &Value, scope: &Scope) -> Option<Optio
     if chosen.is_none()
         && let [name] = parts.as_slice()
         && let Some(columns) = whole
-            .map(|r| r.columns.as_slice())
-            .or(shape.fields.as_deref())
+            .map(|r| &r.columns)
+            .or(shape.fields.as_ref())
             .or(stored)
     {
         let mut fields = columns.iter().filter(|column| column.name == *name);
@@ -971,6 +940,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ambiguous_inner_rows_hide_outer_rows_unless_schema_qualified() {
+        let row = |schema: &str| super::super::RowSource {
+            schema: schema.into(),
+            name: "items".into(),
+            ..Default::default()
+        };
+        let scope = Scope {
+            levels: vec![vec![row("a")], vec![row("b"), row("c")]],
+            ..Default::default()
+        };
+        let star = json!({"ColumnRef":{"fields":[{"String":{"sval":"items"}},{"A_Star":{}}]}});
+        assert!(whole_row_source(&star, &scope).is_none());
+        let qualified = json!({"ColumnRef":{"fields":[
+            {"String":{"sval":"a"}},{"String":{"sval":"items"}},{"A_Star":{}}
+        ]}});
+        assert_eq!(whole_row_source(&qualified, &scope).unwrap().schema, "a");
+    }
+
+    #[test]
     fn call_types_keep_name_priority_and_last_oid_flags() {
         let capture = Capture {
             version: 160000,
@@ -983,14 +971,15 @@ mod tests {
                 r#"{"name":"alias","schema":"pg_catalog","oid":"501","castTarget":false,"stringType":true,"visible":false}"#,
             ]),
         };
-        let calls = Catalog::new(&capture);
+        let catalog = super::super::Catalog::new(&capture);
+        let calls = catalog.calls();
         let owner = json!({"searchPath": ["first", "second", "pg_catalog"]});
         let mut lookup = Lookup {
-            calls: &calls,
-            capture: &capture,
+            calls,
+            catalog: &catalog,
             owner: &owner,
             mode: Mode::Routine,
-            existing: None,
+            added: None,
         };
         assert_eq!(named_type(&lookup, &["t"], true), Some("501"));
         assert_eq!(
@@ -1036,7 +1025,6 @@ mod tests {
         let mut parser = super::super::Parser::for_test();
         let mut result = super::super::AnalysisResult::default();
         let catalog = super::super::Catalog::new(&c);
-        let mut existing = Default::default();
         let (_, a) = Resolver::parse(
             &catalog,
             &owner,
@@ -1044,7 +1032,6 @@ mod tests {
             src,
             &mut parser,
             &mut result,
-            &mut existing,
         )
         .unwrap();
         let matches = composite(&(&a).into(), &["s", "evaluate"], "501");
@@ -1075,7 +1062,6 @@ mod tests {
         let mut parser = super::super::Parser::for_test();
         let mut result = super::super::AnalysisResult::default();
         let catalog = super::super::Catalog::new(&c);
-        let mut existing = Default::default();
         let (tree, mut a) = Resolver::parse(
             &catalog,
             &owner,
@@ -1083,7 +1069,6 @@ mod tests {
             src,
             &mut parser,
             &mut result,
-            &mut existing,
         )
         .unwrap();
         for call in list(&tree["stmts"][0]["stmt"]["SelectStmt"]["targetList"]) {

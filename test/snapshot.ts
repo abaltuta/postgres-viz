@@ -75,6 +75,15 @@ const index = new SnapshotIndex(fixture);
 const reordered = new SnapshotIndex({ ...fixture, columns: [...fixture.columns].reverse() });
 assert.deepEqual(reordered.columnsByObject.get("t"), fixture.columns);
 const reduced = new SnapshotIndex({ ...fixture, columns: fixture.columns.slice(0, 1) });
+assert.equal(reordered.sameEndpoint(index, "a"), true);
+assert.equal(reduced.sameEndpoint(index, "b"), false);
+const renamed = new SnapshotIndex({
+  ...fixture,
+  objects: fixture.objects.map((o) => (o.id === "t" ? { ...o, name: "replacement" } : o)),
+});
+assert.equal(renamed.sameEndpoint(index, "a"), false);
+assert.equal(renamed.sameEndpoint(index, "k"), false);
+assert.equal(renamed.sameEndpoint(index, "f"), true);
 assert.deepEqual([...reduced.columnNames], ["amount"]);
 assert.equal(index.columnNames.has("memo"), true);
 const repeated = { ...fixture.evidence[0]!, id: "repeat" };

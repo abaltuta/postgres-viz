@@ -9,11 +9,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn present_snapshot(
-    data: &serde_json::Value,
+    data: serde_json::Value,
     output: Option<&str>,
     no_browser: bool,
 ) -> Result<(), String> {
-    snapshot::validate(data)?;
+    snapshot::validate(&data)?;
     for msg in data["diagnostics"]["warnings"]
         .as_array()
         .into_iter()
@@ -24,10 +24,11 @@ fn present_snapshot(
         }
     }
     if let Some(path) = output {
-        save_with(path, |writer| viz::write_snapshot(writer, data))
-    } else {
-        web::serve(viz::marshal_snapshot(data), !no_browser)
+        return save_with(path, |writer| viz::write_snapshot(writer, &data));
     }
+    let bytes = viz::marshal_snapshot(&data);
+    drop(data);
+    web::serve(&bytes, !no_browser)
 }
 
 fn save_with(
@@ -110,7 +111,7 @@ fn run() -> Result<ExitCode, String> {
                 return Err("demo takes no positional arguments".into());
             }
             web::serve(
-                include_bytes!("../../examples/commerce/commerce.pgviz.json").to_vec(),
+                include_bytes!("../../examples/commerce/commerce.pgviz.json"),
                 !args.enabled("no-browser"),
             )
         }
@@ -140,7 +141,7 @@ fn run() -> Result<ExitCode, String> {
                 !args.enabled("no-fks"),
                 &worker_path,
             )?;
-            present_snapshot(&snapshot, output, args.enabled("no-browser"))
+            present_snapshot(snapshot, output, args.enabled("no-browser"))
         }
         command @ ("open" | "redact") => {
             let file = match pos {
@@ -148,8 +149,7 @@ fn run() -> Result<ExitCode, String> {
                 _ => return Err(format!("{command} expects one snapshot file")),
             };
             if command == "open" {
-                let bytes = read(file)?;
-                web::serve(bytes, !args.enabled("no-browser"))
+                web::serve(&read(file)?, !args.enabled("no-browser"))
             } else {
                 let dest = output.ok_or("redact requires --out FILE")?;
                 let bytes = read(file)?;

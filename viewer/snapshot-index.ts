@@ -21,6 +21,8 @@ export type Pair = { source: string; target: string; relationships: Relationship
 export class SnapshotIndex {
   readonly objectPairs: readonly Pair[];
   readonly objects: ReadonlyMap<string, SnapshotObject>;
+  readonly objectsBySchema: ReadonlyMap<string, SnapshotObject[]>;
+  readonly objectKinds: ReadonlySet<SnapshotObject["kind"]>;
   readonly columns: ReadonlyMap<string, SnapshotColumn>;
   readonly columnsByObject: ReadonlyMap<string, SnapshotColumn[]>;
   readonly columnNames: ReadonlySet<string>;
@@ -40,10 +42,16 @@ export class SnapshotIndex {
       append(this.byOwner, record.ownerId, record);
     }
     const objects = new Map<string, SnapshotObject>();
+    const objectsBySchema = new Map<string, SnapshotObject[]>();
+    const objectKinds = new Set<SnapshotObject["kind"]>();
     for (const o of snapshot.objects) {
       objects.set(o.id, o);
+      append(objectsBySchema, o.schema, o);
+      objectKinds.add(o.kind);
     }
     this.objects = objects;
+    this.objectsBySchema = objectsBySchema;
+    this.objectKinds = objectKinds;
     const columns = new Map<string, SnapshotColumn>();
     const columnsByObject = new Map<string, SnapshotColumn[]>();
     const columnNames = new Set<string>();
@@ -90,6 +98,31 @@ export class SnapshotIndex {
     for (const edges of this.keys.values()) {
       edges.sort((a, b) => a.position! - b.position!);
     }
+  }
+
+  // PostgreSQL can reuse an ID after an object or its parent is replaced.
+  sameEndpoint(previous: SnapshotIndex, id: string): boolean {
+    const oldColumn = previous.columns.get(id);
+    if (oldColumn) {
+      const current = this.columns.get(id);
+      return (
+        current?.name === oldColumn.name &&
+        current.objectId === oldColumn.objectId &&
+        this.sameEndpoint(previous, current.objectId)
+      );
+    }
+
+    const oldObject = previous.objects.get(id);
+    const current = this.objects.get(id);
+    return (
+      !!oldObject &&
+      !!current &&
+      oldObject.kind === current.kind &&
+      oldObject.name === current.name &&
+      oldObject.schema === current.schema &&
+      oldObject.parentId === current.parentId &&
+      (!current.parentId || this.sameEndpoint(previous, current.parentId))
+    );
   }
 
   owner(id: string): string {

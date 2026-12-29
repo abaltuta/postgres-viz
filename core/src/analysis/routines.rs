@@ -1,9 +1,9 @@
 use super::{AnalysisResult, evidence::EvidenceSource, oid, parser::Parser, query};
+#[cfg(test)]
 use crate::catalog::Capture;
 use query::InsertColumns;
 use regex::{Match, Regex};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::LazyLock;
 #[cfg(test)]
@@ -146,7 +146,18 @@ fn statement<'a>(tokens: &'a [Match<'a>], pl: bool) -> Option<&'a [Match<'a>]> {
     (keyword(begin, "begin") && keyword(end, "end") && semi.as_str() == ";").then_some(rest)
 }
 
+#[cfg(test)]
 pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<AnalysisResult> {
+    let mut result = AnalysisResult::default();
+    analyze_into(catalog, parser, &mut result)?;
+    Some(result)
+}
+
+pub(super) fn analyze_into(
+    catalog: &query::Catalog,
+    parser: &mut Parser,
+    result: &mut AnalysisResult,
+) -> Option<()> {
     let capture = catalog.capture;
     let mut routines: Vec<_> = capture
         .metadata
@@ -156,14 +167,10 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<A
         })
         .map(|(_, r)| r)
         .collect();
-    let mut result = AnalysisResult::default();
-    if !routines.is_empty() {
-        routines.sort_by_key(|r| r["id"].as_str());
-        super::batch(&routines, parser, &mut result, |rows, p, out| {
-            analyze_routines(catalog, p, rows, out)
-        })?;
-    }
-    Some(result)
+    routines.sort_by_key(|r| r["id"].as_str());
+    super::batch(&routines, parser, result, |rows, p, out| {
+        analyze_routines(catalog, p, rows, out)
+    })
 }
 
 fn analyze_routines(
@@ -172,49 +179,28 @@ fn analyze_routines(
     routines: &[&Value],
     result: &mut AnalysisResult,
 ) -> Option<()> {
-    let mut standard_dependencies = HashSet::new();
-    let relationships = catalog.capture.snapshot["relationships"].as_array()?;
-    let mut seen = HashSet::with_capacity(relationships.len());
-    for edge in relationships {
-        if let Some(id) = edge["id"].as_str() {
-            seen.insert(id.to_owned());
-        }
-        if edge["provenance"] == "catalog"
-            && matches!(edge["kind"].as_str(), Some("depends-on" | "calls"))
-            && let Some(source) = edge["source"].as_str()
-        {
-            standard_dependencies.insert(source);
-        }
-    }
     for &r in routines {
         if r["hasSQLBody"] == true {
-            if standard_dependencies.contains(r["id"].as_str()?)
+            if catalog.has_standard_dependencies(r["id"].as_str()?)
                 || r["argRelations"].as_array()?.iter().any(|v| v != "")
             {
-                query::standard(catalog, parser, r, result, &mut seen)?;
+                query::standard(catalog, parser, r, result)?;
             }
-        } else if simple(r, catalog, result, &mut seen).is_some() {
+        } else if simple(r, catalog, result).is_some() {
             continue;
         } else if r["language"] == "plpgsql" {
-            pl::analyze(catalog, parser, r, result, &mut seen)?;
-        } else if query::routine(catalog, parser, r, result, &mut seen).is_none() {
+            pl::analyze(catalog, parser, r, result)?;
+        } else if query::routine(catalog, parser, r, result).is_none() {
             if !parser.sql_rejected(r["body"].as_str()?)? {
                 return None;
             }
-            fallback::analyze(catalog, r, result, &mut seen)?;
+            fallback::analyze(catalog, r, result)?;
         }
     }
     Some(())
 }
 
-fn simple(
-    r: &Value,
-    catalog: &query::Catalog,
-    result: &mut AnalysisResult,
-    seen: &mut HashSet<String>,
-) -> Option<()> {
-    let edges = &mut result.edges;
-    let proofs = &mut result.proofs;
+fn simple(r: &Value, catalog: &query::Catalog, result: &mut AnalysisResult) -> Option<()> {
     let owner = r["id"].as_str()?;
     if r["argRelations"].as_array()?.iter().any(|v| v != "") {
         return None;
@@ -260,18 +246,15 @@ fn simple(
     let delta = if pl { stmt_start } else { 0 };
     let evidence = EvidenceSource::new(source, def);
     for target in targets {
-        let id = format!("inserts|{owner}|{}", target.id);
-        if seen.insert(id.clone()) {
-            edges.push(json!({"id":id,"kind":"inserts","source":owner,"target":target.id,"provenance":"parsed"}));
-        }
+        let id = result.edge(catalog, owner, "inserts", target.id, "parsed");
         let at = target.range.start - delta;
         let snippet = evidence.snippet(at);
-        let mut proof = json!({"id":format!("e{}",proofs.len()),"ownerId":owner,"relationshipId":id,"provenance":"parsed","snippet":snippet});
+        let mut proof = json!({"id":format!("e{}",result.proofs.len()),"ownerId":owner,"relationshipId":id,"provenance":"parsed","snippet":snippet});
         if let Some(start) = evidence.position(at) {
             proof["start"] = json!(start);
             proof["end"] = json!(start + body[target.range].encode_utf16().count());
         }
-        proofs.push(proof);
+        result.proofs.push(proof);
     }
     Some(())
 }
@@ -342,6 +325,23 @@ mod tests {
                    "relationships":[],"evidence":[]}),
         }
     }
+    #[test]
+    fn simple_insert_keeps_evidence_for_an_existing_catalog_edge() {
+        let mut capture = fixture("sql", "INSERT INTO s.events(actor) VALUES ($1)");
+        capture.snapshot["relationships"] = json!([{
+            "id":"inserts|f2|c2", "source":"f2", "target":"c2", "kind":"inserts", "provenance":"catalog"
+        }]);
+        let mut result = AnalysisResult::default();
+        simple(
+            &capture.metadata[0].1,
+            &query::Catalog::new(&capture),
+            &mut result,
+        )
+        .unwrap();
+        assert!(result.edges.is_empty());
+        assert_eq!(result.proofs[0]["relationshipId"], "inserts|f2|c2");
+    }
+
     #[test]
     fn parallel_routines_keep_proofs_in_catalog_order() {
         let mut capture = fixture("sql", "SELECT actor FROM s.events");
@@ -446,13 +446,7 @@ mod tests {
             let cap = fixture("sql", body);
             let catalog = query::Catalog::new(&cap);
             assert!(
-                simple(
-                    &cap.metadata[0].1,
-                    &catalog,
-                    &mut AnalysisResult::default(),
-                    &mut HashSet::new()
-                )
-                .is_none(),
+                simple(&cap.metadata[0].1, &catalog, &mut AnalysisResult::default()).is_none(),
                 "{body}"
             );
         }
@@ -590,17 +584,27 @@ mod tests {
 
     #[test]
     fn nested_cte_shadowing_preserves_the_outer_columns() {
-        let body = r#"WITH q AS (SELECT actor FROM s.events)
-            SELECT q.actor, (WITH q AS (SELECT "when" FROM s.events)
-                             SELECT "when" FROM q) FROM q"#;
-        let cap = fixture("sql", body);
-        let (edges, _) = analyze(&cap).unwrap();
-        let mut targets: Vec<_> = edges
-            .iter()
-            .map(|edge| edge["target"].as_str().unwrap())
-            .collect();
-        targets.sort_unstable();
-        assert_eq!(targets, ["c1", "c2"]);
+        for (outer, inner) in [("", ""), ("RECURSIVE", ""), ("", "RECURSIVE")] {
+            let body = format!(
+                r#"WITH {outer} q AS (SELECT actor FROM s.events)
+                SELECT q.actor, (WITH {inner} q AS (SELECT "when" FROM s.events)
+                                 SELECT "when" FROM q), q.actor FROM q"#
+            );
+            let cap = fixture("sql", &body);
+            let (edges, proofs) = analyze(&cap).unwrap();
+            assert_eq!(edges.len(), 2);
+            let targets: Vec<_> = proofs.iter().map(|p| &p["relationshipId"]).collect();
+            assert_eq!(
+                targets,
+                [
+                    "reads|f2|c2",
+                    "reads|f2|c2",
+                    "reads|f2|c1",
+                    "reads|f2|c1",
+                    "reads|f2|c2"
+                ]
+            );
+        }
     }
 
     #[test]
@@ -627,22 +631,24 @@ mod tests {
 
     #[test]
     fn pl_batch_keeps_catalog_and_intervening_edges_when_recording_proofs() {
-        let capture = fixture("plpgsql", "BEGIN PERFORM e.actor FROM s.events AS e; END");
+        let mut capture = fixture("plpgsql", "BEGIN PERFORM e.actor FROM s.events AS e; END");
+        capture.snapshot["relationships"] = json!([{
+            "id":"reads|f2|c2", "source":"f2", "target":"c2", "kind":"reads", "provenance":"catalog"
+        }]);
         let catalog = query::Catalog::new(&capture);
         let mut parser = Parser::for_test();
         let mut result = AnalysisResult::default();
-        let mut known = HashSet::from(["reads|f2|c2".to_owned()]);
         let mut routine = capture.metadata[0].1.clone();
-        pl::analyze(&catalog, &mut parser, &routine, &mut result, &mut known).unwrap();
+        pl::analyze(&catalog, &mut parser, &routine, &mut result).unwrap();
         assert!(result.edges.is_empty());
 
         routine["id"] = "f3".into();
         let sql =
             json!({"id":"f3","body":"SELECT actor FROM s.events","schema":"s","language":"sql"});
-        query::routine(&catalog, &mut parser, &sql, &mut result, &mut known).unwrap();
+        query::routine(&catalog, &mut parser, &sql, &mut result).unwrap();
         assert_eq!(result.edges.len(), 1);
         assert_eq!(result.edges[0]["id"], "reads|f3|c2");
-        pl::analyze(&catalog, &mut parser, &routine, &mut result, &mut known).unwrap();
+        pl::analyze(&catalog, &mut parser, &routine, &mut result).unwrap();
         assert_eq!(result.edges.len(), 1);
         assert_eq!(result.proofs.len(), 3);
         assert_eq!(result.proofs[0]["relationshipId"], "reads|f2|c2");

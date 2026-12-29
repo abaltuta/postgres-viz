@@ -39,19 +39,18 @@ pub(super) fn mark_nullable(row_sources: &mut [RowSource]) {
 
 pub(super) fn nullable_refs(value: &Value, scope: &Scope) -> Option<Vec<String>> {
     let mut ids = Vec::new();
-    nullable_walk(value, scope, &mut ids)?;
-    Some(ids)
-}
-
-fn nullable_walk(value: &Value, scope: &Scope, refs: &mut Vec<String>) -> Option<()> {
     let nullable = scope
         .levels
         .iter()
         .flatten()
         .any(|r| !r.cardinality.null_extension.is_empty());
-    if !nullable {
-        return Some(());
+    if nullable {
+        nullable_walk(value, scope, &mut ids)?;
     }
+    Some(ids)
+}
+
+fn nullable_walk(value: &Value, scope: &Scope, refs: &mut Vec<String>) -> Option<()> {
     if value.get("SelectStmt").is_some() {
         // Correlated subqueries need nullable origins carried through resolved columns.
         return None;
@@ -707,7 +706,7 @@ mod tests {
 
     #[test]
     fn scalar_shadow_respects_visibility_and_explicit_schema_without_pinned_inventory() {
-        use super::super::{AddedEdges, AnalysisResult, Catalog};
+        use super::super::{AnalysisResult, Catalog, EvidenceSource};
         use crate::catalog::Capture;
 
         let capture = Capture {
@@ -721,15 +720,13 @@ mod tests {
         let catalog = Catalog::new(&capture);
         let owner = json!({"id":"v"});
         let mut result = AnalysisResult::default();
-        let mut edges = AddedEdges::default();
         let resolver = Resolver::with_tokens(
             &catalog,
             &owner,
             Mode::View,
-            "",
+            EvidenceSource::at("", None),
             Vec::new(),
             &mut result,
-            &mut edges,
         );
         let mut call = json!({"funcname":[{"String":{"sval":"series"}}]});
         assert!(shape(&resolver, &call, None) == FunctionShape::Scalar);

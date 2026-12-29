@@ -125,9 +125,8 @@ fn resolve_column<'a>(
 #[derive(Clone, Default)]
 struct Scope {
     levels: Vec<Vec<RowSource>>,
-    ctes: HashMap<String, (Arc<Vec<ResolvedColumn>>, Rows)>,
+    ctes: HashMap<String, cte::Cte>,
     windows: HashMap<String, Vec<String>>,
-    lazy: HashMap<String, cte::Entry>,
 }
 
 impl Scope {
@@ -138,6 +137,27 @@ impl Scope {
     }
     fn column(&self, parts: &[&str]) -> Option<ColumnMatch<'_>> {
         resolve_column(self.levels.iter().rev(), parts)
+    }
+    fn qualified_sources(&self, qualifier: &[&str]) -> Vec<&RowSource> {
+        if qualifier.is_empty() {
+            return Vec::new();
+        }
+        for level in self.levels.iter().rev() {
+            let matches: Vec<_> = level
+                .iter()
+                .filter(|r| r.matches_qualifier(qualifier))
+                .collect();
+            if !matches.is_empty() {
+                return matches;
+            }
+        }
+        Vec::new()
+    }
+    fn qualified_source(&self, qualifier: &[&str]) -> Option<&RowSource> {
+        match self.qualified_sources(qualifier).as_slice() {
+            [row] => Some(*row),
+            _ => None,
+        }
     }
     fn source_ids(&self, parts: &[&str]) -> Option<Vec<String>> {
         Some(match self.column(parts)? {
@@ -159,7 +179,8 @@ pub(super) type InsertColumns<'a> = HashMap<(&'a str, &'a str, &'a str), &'a str
 pub(super) struct Catalog<'c> {
     pub(super) capture: &'c Capture,
     calls: OnceLock<calls::Catalog<'c>>,
-    indexes: OnceLock<Indexes<'c>>,
+    relationships: OnceLock<Relationships<'c>>,
+    columns_by_id: OnceLock<HashMap<&'c str, &'c Value>>,
     insert_columns: OnceLock<Option<InsertColumns<'c>>>,
     relations: OnceLock<references::Relations<'c>>,
     relation_columns: OnceLock<HashMap<&'c str, RelationColumns<'c>>>,
@@ -172,9 +193,8 @@ struct RelationColumns<'c> {
     resolved: OnceLock<Arc<Vec<ResolvedColumn>>>,
 }
 
-struct Indexes<'c> {
-    columns_by_id: HashMap<&'c str, &'c Value>,
-    existing: HashSet<&'c str>,
+struct Relationships<'c> {
+    ids: HashSet<&'c str>,
     dependencies: HashMap<(&'c str, &'c str), Vec<&'c Value>>,
 }
 
@@ -183,7 +203,8 @@ impl<'c> Catalog<'c> {
         Self {
             capture,
             calls: OnceLock::new(),
-            indexes: OnceLock::new(),
+            relationships: OnceLock::new(),
+            columns_by_id: OnceLock::new(),
             insert_columns: OnceLock::new(),
             relations: OnceLock::new(),
             relation_columns: OnceLock::new(),
@@ -198,6 +219,32 @@ impl<'c> Catalog<'c> {
     pub(super) fn relations(&self) -> &references::Relations<'c> {
         self.relations
             .get_or_init(|| references::Relations::new(self.capture))
+    }
+
+    fn includes_schema(&self, schema: &str) -> bool {
+        let filters = &self.capture.snapshot["schemas"];
+        if let Some(include) = filters["include"].as_array() {
+            return include.iter().any(|s| s == schema);
+        }
+        !schema.starts_with("pg_")
+            && schema != "information_schema"
+            && !list(&filters["exclude"]).iter().any(|s| s == schema)
+    }
+
+    // An uncaptured schema can hide a match later in the search path.
+    pub(super) fn can_search_relation(&self, schema: &str, name: &str) -> bool {
+        match schema {
+            "$user" | "pg_temp" => false,
+            "pg_catalog" => !self.relations().catalog.contains(name),
+            _ => self.includes_schema(schema),
+        }
+    }
+
+    pub(super) fn can_search_routines(&self, schema: &str) -> bool {
+        schema != "$user"
+            && (schema == "pg_catalog"
+                || self.calls().has_overloads
+                || self.includes_schema(schema))
     }
 
     fn columns(&self, relation: &str) -> Option<&RelationColumns<'c>> {
@@ -259,7 +306,7 @@ impl<'c> Catalog<'c> {
         Some(tables)
     }
 
-    pub(super) fn predicate_edges(&self) -> Vec<Value> {
+    pub(super) fn predicate_edges(&self, result: &mut AnalysisResult) {
         let owners: HashSet<_> = self
             .capture
             .metadata
@@ -267,11 +314,9 @@ impl<'c> Catalog<'c> {
             .filter(|(kind, _)| kind == "whole_predicate")
             .map(|(_, row)| field(row, "id"))
             .collect();
-        let mut edges = Vec::new();
         if owners.is_empty() {
-            return edges;
+            return;
         }
-        let indexes = self.indexes();
         for object in list(&self.capture.snapshot["objects"]) {
             let source = field(object, "id");
             if !owners.contains(source) {
@@ -280,21 +325,26 @@ impl<'c> Catalog<'c> {
             if let Some(columns) = self.relation_columns(field(object, "parentId")) {
                 for column in columns {
                     let target = field(column, "id");
-                    let id = format!("reads|{source}|{target}");
-                    if !indexes.existing.contains(id.as_str()) {
-                        edges.push(json!({"id":id,"kind":"reads","source":source,"target":target,"provenance":"parsed"}));
-                    }
+                    result.edge(self, source, "reads", target, "parsed");
                 }
             }
         }
-        edges
+    }
+
+    fn column(&self, id: &str) -> Option<&'c Value> {
+        self.columns_by_id
+            .get_or_init(|| {
+                list(&self.capture.snapshot["columns"])
+                    .iter()
+                    .map(|column| (field(column, "id"), column))
+                    .collect()
+            })
+            .get(id)
+            .copied()
     }
 
     pub(super) fn column_parent(&self, id: &str) -> Option<&'c str> {
-        self.indexes()
-            .columns_by_id
-            .get(id)
-            .map(|&col| field(col, "objectId"))
+        self.column(id).map(|col| field(col, "objectId"))
     }
 
     pub(super) fn insert_columns(&self) -> Option<&InsertColumns<'c>> {
@@ -325,35 +375,36 @@ impl<'c> Catalog<'c> {
         Some(index)
     }
 
-    fn indexes(&self) -> &Indexes<'c> {
-        self.indexes.get_or_init(|| {
-            let columns_by_id = list(&self.capture.snapshot["columns"])
-                .iter()
-                .map(|column| (field(column, "id"), column))
-                .collect();
+    pub(super) fn has_edge(&self, id: &str) -> bool {
+        self.relationships().ids.contains(id)
+    }
+
+    pub(super) fn has_standard_dependencies(&self, owner: &str) -> bool {
+        let deps = &self.relationships().dependencies;
+        deps.contains_key(&(owner, "depends-on")) || deps.contains_key(&(owner, "calls"))
+    }
+
+    fn relationships(&self) -> &Relationships<'c> {
+        self.relationships.get_or_init(|| {
             let relationships = list(&self.capture.snapshot["relationships"]);
-            let mut existing = HashSet::with_capacity(relationships.len());
+            let mut ids = HashSet::with_capacity(relationships.len());
             let mut dependencies: HashMap<_, Vec<_>> = HashMap::new();
             for e in relationships {
-                existing.insert(field(e, "id"));
+                ids.insert(field(e, "id"));
                 let kind = field(e, "kind");
-                if matches!(kind, "selects" | "depends-on") && e["provenance"] == "catalog" {
+                if matches!(kind, "selects" | "depends-on" | "calls")
+                    && e["provenance"] == "catalog"
+                {
                     dependencies
                         .entry((field(e, "source"), kind))
                         .or_default()
                         .push(e);
                 }
             }
-            Indexes {
-                columns_by_id,
-                existing,
-                dependencies,
-            }
+            Relationships { ids, dependencies }
         })
     }
 }
-
-pub(super) type AddedEdges = HashSet<String>;
 
 pub(super) struct PlScope<'a> {
     pub variables: &'a HashMap<String, Vec<String>>,
@@ -372,10 +423,8 @@ struct Resolver<'a, 'c> {
     result: &'a mut AnalysisResult,
     source: EvidenceSource<'a>,
     tokens: Vec<[usize; 2]>,
-    indexes: &'a Indexes<'c>,
     catalog_deps: HashMap<&'a str, &'a str>,
     catalog_relations: HashSet<&'a str>,
-    existing: &'a mut AddedEdges,
     tables: BTreeSet<(String, String)>,
     precise: HashSet<(String, String)>,
     uncertain: HashSet<String>,
@@ -390,10 +439,10 @@ impl<'a, 'c> Resolver<'a, 'c> {
         src: &'a str,
         parser: &mut Parser,
         result: &'a mut AnalysisResult,
-        existing: &'a mut AddedEdges,
     ) -> Option<(Value, Self)> {
         let (tree, tokens) = parser.sql_scan(src)?;
-        let resolver = Self::with_tokens(catalog, owner, mode, src, tokens, result, existing);
+        let source = EvidenceSource::new(src, field(owner, "definition"));
+        let resolver = Self::with_tokens(catalog, owner, mode, source, tokens, result);
         Some((tree, resolver))
     }
 
@@ -401,12 +450,10 @@ impl<'a, 'c> Resolver<'a, 'c> {
         catalog: &'a Catalog<'c>,
         owner: &'a Value,
         mode: Mode,
-        src: &'a str,
+        source: EvidenceSource<'a>,
         tokens: Vec<[usize; 2]>,
         result: &'a mut AnalysisResult,
-        existing: &'a mut AddedEdges,
     ) -> Self {
-        let indexes = catalog.indexes();
         let mut catalog_deps = HashMap::new();
         let mut catalog_relations = HashSet::new();
         let kind = if mode == Mode::View {
@@ -414,7 +461,8 @@ impl<'a, 'c> Resolver<'a, 'c> {
         } else {
             "depends-on"
         };
-        for &e in indexes
+        for &e in catalog
+            .relationships()
             .dependencies
             .get(&(field(owner, "id"), kind))
             .into_iter()
@@ -436,12 +484,10 @@ impl<'a, 'c> Resolver<'a, 'c> {
             owner,
             mode,
             result,
-            source: EvidenceSource::new(src, field(owner, "definition")),
+            source,
             tokens,
-            indexes,
             catalog_deps,
             catalog_relations,
-            existing,
             tables: BTreeSet::new(),
             precise: HashSet::new(),
             uncertain: HashSet::new(),
@@ -456,13 +502,7 @@ impl<'a, 'c> Resolver<'a, 'c> {
     }
 
     fn edge_from(&mut self, source: &str, kind: &str, target: &str, origin: &str) -> String {
-        let id = format!("{kind}|{source}|{target}");
-        if !self.indexes.existing.contains(id.as_str()) && self.existing.insert(id.clone()) {
-            self.result.edges.push(
-                json!({"id":id,"kind":kind,"source":source,"target":target,"provenance":origin}),
-            );
-        }
-        id
+        self.result.edge(self.catalog, source, kind, target, origin)
     }
     fn read_ids(&mut self, ids: &[String], node: &Value, parts: &[&str]) -> Option<()> {
         self.read_fields(ids, node, parts, false, false)
@@ -655,14 +695,10 @@ impl<'a, 'c> Resolver<'a, 'c> {
             "RangeVar" => {
                 let name = field(n, "relname");
                 let schema = field(n, "schemaname");
-                let cte = if !schema.is_empty() {
-                    None
-                } else if s.lazy.contains_key(name) {
-                    Some(self.resolve_cte(name, s)?)
-                } else {
-                    s.ctes.get(name).cloned()
-                };
-                if let Some((columns, cardinality)) = cte {
+                if schema.is_empty()
+                    && let Some(cte) = s.ctes.get(name)
+                {
+                    let (columns, cardinality) = self.resolve_cte(cte, s)?;
                     RowSource {
                         name: name.into(),
                         columns,
@@ -764,26 +800,15 @@ impl<'a, 'c> Resolver<'a, 'c> {
             let mut out: Vec<ResolvedColumn> = Vec::new();
             for (i, row) in list(values).iter().enumerate() {
                 for (j, v) in list(&row["List"]["items"]).iter().enumerate() {
-                    let before = self.whole_events.len();
-                    let ids = self.expr(v, &s)?;
-                    let whole = ids
-                        .iter()
-                        .filter(|id| self.whole_events[before..].contains(id))
-                        .cloned()
-                        .collect();
-                    let shape = composite::shape(self, v, &s);
+                    let mut value = self.expression_column(v, &s)?;
                     if i == 0 {
-                        out.push(ResolvedColumn {
-                            name: format!("column{}", j + 1),
-                            source_ids: ids,
-                            shape,
-                            whole,
-                        });
+                        value.name = format!("column{}", j + 1);
+                        out.push(value);
                     } else {
                         let column = out.get_mut(j)?;
-                        merge(&mut column.source_ids, ids);
-                        merge(&mut column.whole, whole);
-                        column.shape = composite::merge_types(self, &column.shape, &shape);
+                        merge(&mut column.source_ids, value.source_ids);
+                        merge(&mut column.whole, value.whole);
+                        column.shape.merge_type(&value.shape);
                     }
                 }
             }
@@ -824,6 +849,21 @@ impl<'a, 'c> Resolver<'a, 'c> {
         let rows = cardinality::finalize(self, n, &s, &columns, clauses)?;
         Some((columns, rows))
     }
+    fn expression_column(&mut self, v: &Value, s: &Scope) -> Option<ResolvedColumn> {
+        let before = self.whole_events.len();
+        let source_ids = self.expr(v, s)?;
+        let whole = source_ids
+            .iter()
+            .filter(|id| self.whole_events[before..].contains(id))
+            .cloned()
+            .collect();
+        Some(ResolvedColumn {
+            source_ids,
+            whole,
+            shape: composite::shape(self, v, s),
+            ..ResolvedColumn::default()
+        })
+    }
     fn outputs(&mut self, v: &Value, s: &Scope) -> Option<Vec<ResolvedColumn>> {
         let mut columns = Vec::new();
         for t in list(v) {
@@ -831,7 +871,8 @@ impl<'a, 'c> Resolver<'a, 'c> {
             let v = &r["val"];
             let parts = names(&v["ColumnRef"]["fields"]);
             if parts.last() == Some(&"*") {
-                columns.extend(self.expand_star(&v["ColumnRef"], s)?);
+                let (expanded, _) = self.expand_star(&v["ColumnRef"], &parts, s)?;
+                columns.extend(expanded);
                 continue;
             }
             let mut operand = v;
@@ -849,22 +890,12 @@ impl<'a, 'c> Resolver<'a, 'c> {
                 });
                 continue;
             }
-            let before = self.whole_events.len();
-            let ids = self.expr(v, s)?;
-            let whole = ids
-                .iter()
-                .filter(|id| self.whole_events[before..].contains(id))
-                .cloned()
-                .collect();
-            columns.push(ResolvedColumn {
-                name: r["name"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| select_expr::label(v)),
-                source_ids: ids,
-                whole,
-                shape: composite::shape(self, v, s),
-            });
+            let mut column = self.expression_column(v, s)?;
+            column.name = r["name"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| select_expr::label(v));
+            columns.push(column);
         }
         Some(columns)
     }
@@ -901,10 +932,9 @@ pub(super) fn standard(
     p: &mut Parser,
     r: &Value,
     result: &mut AnalysisResult,
-    existing: &mut AddedEdges,
 ) -> Option<()> {
     let src = field(r, "definition");
-    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Standard, src, p, result, existing)?;
+    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Standard, src, p, result)?;
     for stmt in list(&tree["stmts"]) {
         let body = stmt["stmt"]["CreateFunctionStmt"].get("sql_body")?;
         a.call_walk(body)?;
@@ -920,10 +950,9 @@ pub(super) fn routine(
     p: &mut Parser,
     r: &Value,
     result: &mut AnalysisResult,
-    existing: &mut AddedEdges,
 ) -> Option<()> {
     let src = field(r, "body");
-    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Routine, src, p, result, existing)?;
+    let (tree, mut a) = Resolver::parse(catalog, r, Mode::Routine, src, p, result)?;
     for stmt in list(&tree["stmts"]) {
         a.statement(&stmt["stmt"])?;
     }
@@ -936,21 +965,11 @@ pub(super) fn pl_fragment(
     tree: &Value,
     tokens: Vec<[usize; 2]>,
     scope: PlScope,
-    source: &EvidenceSource,
+    source: EvidenceSource<'_>,
 ) -> Option<AnalysisResult> {
     let mut result = AnalysisResult::default();
-    let mut existing = AddedEdges::default();
-    let mut a = Resolver::with_tokens(
-        catalog,
-        owner,
-        Mode::Routine,
-        source.sql,
-        tokens,
-        &mut result,
-        &mut existing,
-    );
+    let mut a = Resolver::with_tokens(catalog, owner, Mode::Routine, source, tokens, &mut result);
     a.pl = Some(scope);
-    a.source.definition_start = source.definition_start;
     if tree.is_array() {
         a.expr(tree, &Scope::default())?;
     } else {
@@ -975,13 +994,8 @@ pub(super) fn views(catalog: &Catalog, p: &mut Parser, result: &mut AnalysisResu
         }
     }
     super::batch(&views, p, result, |defs, p, out| {
-        let mut existing = out
-            .edges
-            .iter()
-            .map(|edge| field(edge, "id").to_owned())
-            .collect();
         for def in defs {
-            analyze_view(catalog, p, out, def, &mut existing)?;
+            analyze_view(catalog, p, out, def)?;
         }
         Some(())
     })
@@ -991,13 +1005,12 @@ fn analyze_view(
     p: &mut Parser,
     result: &mut AnalysisResult,
     def: &Value,
-    existing: &mut AddedEdges,
 ) -> Option<()> {
     let owner = field(def, "ownerId");
     let sql = field(def, "sql");
     let object = catalog.relations().by_id.get(owner)?;
     let r = json!({"id":owner,"schema":object["schema"],"name":object["name"],"language":"sql","definition":sql});
-    let (tree, mut resolver) = Resolver::parse(catalog, &r, Mode::View, sql, p, result, existing)?;
+    let (tree, mut resolver) = Resolver::parse(catalog, &r, Mode::View, sql, p, result)?;
     let [stmt] = list(&tree["stmts"]) else {
         return None;
     };
@@ -1066,16 +1079,10 @@ fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
     // Repeat the same owners across the split, including an odd last item.
     let defs = capture.snapshot["definitions"].as_array_mut().unwrap();
     *defs = defs.iter().cycle().take(65).cloned().collect();
-    let mut result = AnalysisResult {
-        edges: vec![json!({"id":"selects|w1|c"})],
-        ..AnalysisResult::default()
-    };
-    views(
-        &Catalog::new(&capture),
-        &mut Parser::for_test(),
-        &mut result,
-    )
-    .unwrap();
+    let catalog = Catalog::new(&capture);
+    let mut result = AnalysisResult::default();
+    result.edge(&catalog, "w1", "selects", "c", "parsed");
+    views(&catalog, &mut Parser::for_test(), &mut result).unwrap();
     assert_eq!(
         result
             .edges
@@ -1088,9 +1095,9 @@ fn views_retain_existing_edges_when_a_view_has_unordered_outputs() {
     assert_eq!(result.proofs[64]["id"], "e64");
 }
 
-#[test]
-fn set_operations_distinguish_column_lineage_from_row_dependencies() {
-    let capture = Capture {
+#[cfg(test)]
+fn three_column_table() -> Capture {
+    Capture {
         version: 160000,
         metadata: Vec::new(),
         snapshot: json!({
@@ -1099,9 +1106,53 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
                        {"id":"b","objectId":"t","name":"b","position":2},
                        {"id":"c","objectId":"t","name":"c","position":3}],
         }),
-    };
-    let mut parser = Parser::for_test();
-    let catalog = Catalog::new(&capture);
+    }
+}
+
+#[cfg(test)]
+fn select_for_test(capture: &Capture, sql: &str) -> (Vec<ResolvedColumn>, Rows) {
+    let owner = json!({"id":"f","definition":sql});
+    let catalog = Catalog::new(capture);
+    let mut result = AnalysisResult::default();
+    let (tree, mut resolver) = Resolver::parse(
+        &catalog,
+        &owner,
+        Mode::Routine,
+        sql,
+        &mut Parser::for_test(),
+        &mut result,
+    )
+    .unwrap();
+    resolver
+        .select_with_rows(&tree["stmts"][0]["stmt"]["SelectStmt"], &Scope::default())
+        .unwrap()
+}
+
+#[test]
+fn values_merge_sources_by_column_in_row_order() {
+    let sql = "SELECT v.* FROM s.t,
+        LATERAL (VALUES (t.b, t.a), (t.c, t.a), (t.b, t.c)) AS v";
+    let (columns, _) = select_for_test(&three_column_table(), sql);
+    assert_eq!(columns[0].name, "column1");
+    assert_eq!(columns[0].source_ids, ["b", "c"]);
+    assert_eq!(columns[1].name, "column2");
+    assert_eq!(columns[1].source_ids, ["a", "c"]);
+}
+
+#[test]
+fn using_keeps_key_alias_and_first_seen_row_dependencies() {
+    let sql = "SELECT keys.k FROM
+        (SELECT DISTINCT b AS k, a FROM s.t OFFSET 1) l
+        JOIN (SELECT DISTINCT c AS k, b FROM s.t OFFSET 1) r USING (k) AS keys";
+    let (columns, rows) = select_for_test(&three_column_table(), sql);
+    assert_eq!(columns[0].source_ids, ["b", "c"]);
+    assert_eq!(rows.existence, ["b", "a", "c"]);
+    assert_eq!(rows.count, ["b", "a", "c"]);
+}
+
+#[test]
+fn set_operations_distinguish_column_lineage_from_row_dependencies() {
+    let capture = three_column_table();
     let distinct = &["c"][..];
     let all = &["c", "a", "b"][..];
     for (op, existence, count) in [
@@ -1111,22 +1162,7 @@ fn set_operations_distinguish_column_lineage_from_row_dependencies() {
         ("EXCEPT ALL", &["a", "b", "c"][..], all),
     ] {
         let sql = format!("SELECT a, b FROM s.t {op} SELECT DISTINCT ON (c) b, a FROM s.t");
-        let owner = json!({"id":"f","definition":sql});
-        let mut result = AnalysisResult::default();
-        let mut existing = AddedEdges::default();
-        let (tree, mut resolver) = Resolver::parse(
-            &catalog,
-            &owner,
-            Mode::Routine,
-            &sql,
-            &mut parser,
-            &mut result,
-            &mut existing,
-        )
-        .unwrap();
-        let (columns, rows) = resolver
-            .select_with_rows(&tree["stmts"][0]["stmt"]["SelectStmt"], &Scope::default())
-            .unwrap();
+        let (columns, rows) = select_for_test(&capture, &sql);
         if op == "EXCEPT ALL" {
             assert_eq!(columns[0].source_ids, ["a"]);
             assert_eq!(columns[1].source_ids, ["b"]);
@@ -1161,24 +1197,7 @@ fn nested_distinct_keeps_inherited_dependencies_before_new_columns() {
     let sql = "SELECT 1 FROM (
         SELECT DISTINCT c42, src.*, c2 FROM (SELECT DISTINCT ON (c7) * FROM s.t) src
     ) deduplicated HAVING count(*) > 0";
-    let owner = json!({"id":"f","definition":sql});
-    let mut parser = Parser::for_test();
-    let catalog = Catalog::new(&capture);
-    let mut result = AnalysisResult::default();
-    let mut existing = AddedEdges::default();
-    let (tree, mut resolver) = Resolver::parse(
-        &catalog,
-        &owner,
-        Mode::Routine,
-        sql,
-        &mut parser,
-        &mut result,
-        &mut existing,
-    )
-    .unwrap();
-    let (columns, rows) = resolver
-        .select_with_rows(&tree["stmts"][0]["stmt"]["SelectStmt"], &Scope::default())
-        .unwrap();
+    let (columns, rows) = select_for_test(&capture, sql);
     let expected: Vec<_> = [7, 42]
         .into_iter()
         .chain((1..=48).filter(|i| ![7, 42].contains(i)))
@@ -1205,7 +1224,6 @@ fn quantified_subquery_reads_inner_then_outer_columns() {
         &mut Parser::for_test(),
         &owner,
         &mut result,
-        &mut AddedEdges::default(),
     )
     .unwrap();
     let spans: Vec<_> = result
@@ -1240,7 +1258,6 @@ fn standard_classifies_catalog_reads_and_preserves_call_proof_order() {
         &mut Parser::for_test(),
         &r,
         &mut result,
-        &mut AddedEdges::default(),
     )
     .unwrap();
     assert_eq!(result.proofs.len(), 1);

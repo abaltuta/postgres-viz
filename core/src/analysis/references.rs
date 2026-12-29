@@ -58,7 +58,7 @@ fn system_column(name: &str) -> bool {
 
 #[test]
 fn relation_index_preserves_resolution_order_and_visibility() {
-    use super::{AddedEdges, AnalysisResult, Catalog};
+    use super::{AnalysisResult, Catalog, EvidenceSource};
 
     let capture = Capture {
         snapshot: json!({"objects":[
@@ -85,15 +85,13 @@ fn relation_index_preserves_resolution_order_and_visibility() {
     let catalog = Catalog::new(&capture);
     let owner = json!({"id":"r","transitionRelations":{"old":"one"}});
     let mut result = AnalysisResult::default();
-    let mut edges = AddedEdges::default();
     let mut r = Resolver::with_tokens(
         &catalog,
         &owner,
         Mode::Routine,
-        "",
+        EvidenceSource::at("", None),
         Vec::new(),
         &mut result,
-        &mut edges,
     );
     assert!(r.relation("orders", "").is_none());
     assert_eq!(
@@ -107,15 +105,6 @@ fn relation_index_preserves_resolution_order_and_visibility() {
     r.mode = Mode::View;
     assert_eq!(r.relation("orders", "").unwrap()["id"], "one");
     assert_eq!(catalog.relations().by_name["orders"].len(), 2);
-}
-fn qualifier<'s>(scope: &'s Scope, qual: &[&str]) -> Vec<&'s RowSource> {
-    for level in scope.levels.iter().rev() {
-        let matches: Vec<_> = level.iter().filter(|r| r.matches_qualifier(qual)).collect();
-        if !matches.is_empty() {
-            return matches;
-        }
-    }
-    Vec::new()
 }
 
 impl<'a> Resolver<'a, '_> {
@@ -179,23 +168,9 @@ impl<'a> Resolver<'a, '_> {
             let id = relations.visible.get(name)?["id"].as_str()?;
             return available.iter().copied().find(|o| o["id"] == id);
         }
-        let catalog = relations.catalog.contains(name);
         if let Some(path) = super::search_path(self.owner) {
-            let filters = &self.catalog.capture.snapshot["schemas"];
             for schema in path {
-                if schema == "$user" || schema == "pg_catalog" && catalog {
-                    break;
-                }
-                if schema != "pg_catalog"
-                    && (schema == "pg_temp"
-                        || filters["include"]
-                            .as_array()
-                            .is_some_and(|v| !v.iter().any(|s| s == schema))
-                        || filters["include"].is_null()
-                            && (schema.starts_with("pg_")
-                                || schema == "information_schema"
-                                || list(&filters["exclude"]).iter().any(|s| s == schema)))
-                {
+                if !self.catalog.can_search_relation(schema, name) {
                     break;
                 }
                 if let Some(o) = available.iter().find(|o| o["schema"] == schema) {
@@ -205,7 +180,7 @@ impl<'a> Resolver<'a, '_> {
             self.diagnostic("missing", name, name, Vec::new());
             return None;
         }
-        if catalog {
+        if relations.catalog.contains(name) {
             return None;
         }
         match available {
@@ -229,21 +204,18 @@ impl<'a> Resolver<'a, '_> {
         let parts = names(&n["fields"]);
         let (&name, qual) = parts.split_last()?;
         if name == "*" {
-            let columns = self.expand_star(n, s)?;
-            let row_sources = qualifier(s, qual);
-            let base_row = row_sources.len() == 1
-                && !row_sources[0].row_type.is_empty()
-                && row_sources[0].row_type != oid::RECORD;
-            let mut ids = Vec::new();
-            for column in columns {
-                if self.mode == Mode::View {
+            let (columns, ids) = self.expand_star(n, &parts, s)?;
+            if self.mode == Mode::View {
+                let base_row = s
+                    .qualified_source(qual)
+                    .is_some_and(|r| !r.row_type.is_empty() && r.row_type != oid::RECORD);
+                for column in columns {
                     self.whole_events.extend(if base_row {
-                        column.source_ids.clone()
+                        column.source_ids
                     } else {
                         column.whole
                     });
                 }
-                merge(&mut ids, column.source_ids);
             }
             return Some(ids);
         }
@@ -267,6 +239,7 @@ impl<'a> Resolver<'a, '_> {
                 hits
             }
         };
+        let row_sources = s.qualified_sources(qual);
         if qual.is_empty() {
             for level in s.levels.iter().rev() {
                 for r in level.iter().filter(|r| !r.qualified_only) {
@@ -284,9 +257,9 @@ impl<'a> Resolver<'a, '_> {
                 }
             }
             if hits == 0 {
-                let row_sources = qualifier(s, &[name]);
-                hits = row_sources.len();
-                for r in row_sources {
+                let whole_rows = s.qualified_sources(&[name]);
+                hits = whole_rows.len();
+                for r in whole_rows {
                     whole = !r.row_type.is_empty() && r.row_type != oid::RECORD;
                     for c in r.columns.iter() {
                         merge(&mut ids, c.source_ids.clone());
@@ -295,7 +268,6 @@ impl<'a> Resolver<'a, '_> {
                 }
             }
         } else {
-            let row_sources = qualifier(s, qual);
             for r in &row_sources {
                 hits += inspect(r, &mut ids);
                 if system_column(name) && !r.system_owner.is_empty() {
@@ -327,8 +299,7 @@ impl<'a> Resolver<'a, '_> {
             }
         }
         if self.pl.is_some()
-            && let Some(choice) =
-                super::pl_conflict::choose(self, &parts, &qualifier(s, qual), hits, &ids)
+            && let Some(choice) = super::pl_conflict::choose(self, &parts, &row_sources, hits, &ids)
         {
             ids = choice.ids;
             candidates = choice.candidates;

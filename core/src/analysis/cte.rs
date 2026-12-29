@@ -2,7 +2,14 @@ use super::{ResolvedColumn, Resolver, Rows, Scope, field, list, merge, names, re
 use serde_json::Value;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
+#[derive(Clone)]
+pub(super) enum Cte {
+    Resolved(Arc<Vec<ResolvedColumn>>, Rc<Rows>),
+    Recursive(Entry),
+}
+
 pub(super) type Entry = Rc<RefCell<Binding>>;
+#[derive(Default)]
 pub(super) struct Binding {
     definition: Rc<Value>,
     depth: usize,
@@ -70,21 +77,12 @@ impl Resolver<'_, '_> {
         for item in list(&with["ctes"]) {
             let c = &item["CommonTableExpr"];
             let name = field(c, "ctename").to_owned();
-            if recursive {
-                s.ctes.remove(&name);
-                s.lazy.insert(
-                    name,
-                    Rc::new(RefCell::new(Binding {
-                        definition: Rc::new(c.clone()),
-                        depth: s.levels.len(),
-                        resolving: false,
-                        done: false,
-                        referenced: false,
-                        columns: Arc::default(),
-                        rows: Rows::default(),
-                        mark: Vec::new(),
-                    })),
-                );
+            let binding = if recursive {
+                Cte::Recursive(Rc::new(RefCell::new(Binding {
+                    definition: Rc::new(c.clone()),
+                    depth: s.levels.len(),
+                    ..Binding::default()
+                })))
             } else {
                 let (mut columns, rows) = if let Some(q) = c["ctequery"].get("SelectStmt") {
                     self.select_with_rows(q, s)?
@@ -92,23 +90,27 @@ impl Resolver<'_, '_> {
                     (self.stmt_columns(&c["ctequery"], s)?, Rows::default())
                 };
                 rename(&mut columns, &c["aliascolnames"])?;
-                s.lazy.remove(&name);
-                s.ctes.insert(name, (Arc::new(columns), rows));
-            }
+                Cte::Resolved(Arc::new(columns), Rc::new(rows))
+            };
+            s.ctes.insert(name, binding);
         }
         if recursive {
             for item in list(&with["ctes"]) {
-                self.resolve_cte(field(&item["CommonTableExpr"], "ctename"), s)?;
+                let name = field(&item["CommonTableExpr"], "ctename");
+                self.resolve_cte(s.ctes.get(name)?, s)?;
             }
         }
         Some(())
     }
     pub(super) fn resolve_cte(
         &mut self,
-        name: &str,
+        cte: &Cte,
         s: &Scope,
     ) -> Option<(Arc<Vec<ResolvedColumn>>, Rows)> {
-        let entry = s.lazy.get(name)?.clone();
+        let entry = match cte {
+            Cte::Resolved(columns, rows) => return Some((columns.clone(), rows.as_ref().clone())),
+            Cte::Recursive(entry) => entry,
+        };
         let (def, depth) = {
             let mut b = entry.borrow_mut();
             if b.resolving {
@@ -130,7 +132,7 @@ impl Resolver<'_, '_> {
             if !matches!(field(sel, "op"), "" | "SETOP_NONE") {
                 let mut local = outer.child();
                 self.with(sel, &mut local)?;
-                self.set_operation_anchor(sel, &local, Some(&entry))?
+                self.set_operation_anchor(sel, &local, Some(entry))?
             } else {
                 self.select_with_rows(sel, &outer)?
             }
@@ -140,7 +142,7 @@ impl Resolver<'_, '_> {
                 Rows::default(),
             )
         };
-        bind(&entry, columns, &rows)?;
+        bind(entry, columns, &rows)?;
         let mut b = entry.borrow_mut();
         b.resolving = false;
         b.done = true;
@@ -160,8 +162,7 @@ impl Resolver<'_, '_> {
         }
         // The probe computes the fixed point of recursive column origins.
         // Only the final traversal emits SQL evidence or diagnostics.
-        let mut discarded = super::AnalysisResult::default();
-        std::mem::swap(self.result, &mut discarded);
+        let saved = std::mem::take(self.result);
         let tables = self.tables.clone();
         let precise = self.precise.clone();
         let uncertain = self.uncertain.clone();
@@ -186,10 +187,7 @@ impl Resolver<'_, '_> {
             }
             Some(())
         })();
-        std::mem::swap(self.result, &mut discarded);
-        for edge in discarded.edges {
-            self.existing.remove(field(&edge, "id"));
-        }
+        *self.result = saved;
         self.tables = tables;
         self.precise = precise;
         self.uncertain = uncertain;

@@ -203,14 +203,16 @@ impl<'a> Graph<'a> {
 
         let column_rows = rows(snapshot, "columns");
         let relationship_rows = rows(snapshot, "relationships");
-        let mut columns_by_id = HashMap::with_capacity(column_rows.len());
+        let index_columns = !relationship_rows.is_empty();
+        let mut columns_by_id =
+            HashMap::with_capacity(if index_columns { column_rows.len() } else { 0 });
         let mut columns = Vec::with_capacity(column_rows.len());
         for row in column_rows {
             let name = ColumnName {
                 owner: &objects_by_id[field(row, "objectId")],
                 name: field(row, "name"),
             };
-            if !relationship_rows.is_empty() {
+            if index_columns {
                 columns_by_id.insert(field(row, "id"), name);
             }
             columns.push(Column {
@@ -542,6 +544,17 @@ mod tests {
         let (report, changed) = compare(&before, &after, false);
         assert!(!changed);
         assert_eq!(report["changes"], json!([]));
+    }
+
+    #[test]
+    fn compares_columns_without_relationships() {
+        let mut before = snapshot();
+        before["relationships"] = json!([]);
+        let mut after = before.clone();
+        after["columns"][0]["type"] = json!("text");
+        let (report, changed) = compare(&before, &after, false);
+        assert!(changed);
+        assert_eq!(report["changes"].as_array().unwrap().len(), 2);
     }
 
     #[test]

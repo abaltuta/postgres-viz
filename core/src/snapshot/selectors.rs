@@ -18,7 +18,10 @@ pub(super) fn push_identifier(out: &mut String, name: &str) {
     }
 }
 
-pub(super) fn signature(name: &str) -> (&str, &str) {
+pub(super) fn signature<'a>(kind: &str, name: &'a str) -> (&'a str, &'a str) {
+    if !matches!(kind, "procedure" | "function") {
+        return (name, "");
+    }
     let Some(body) = name.strip_suffix(')') else {
         return (name, "");
     };

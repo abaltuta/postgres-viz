@@ -50,6 +50,44 @@ fn review_skips_ambiguous_columns_and_keeps_other_actions() {
 }
 
 #[test]
+fn review_keeps_parentheses_in_relation_names() {
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
+    snapshot["objects"][0]["name"] = json!("invoice_total()");
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let report = read_query(&bytes)
+        .unwrap()
+        .review(r#"DROP TABLE billing."invoice_total()"; DROP TABLE billing.invoice_total;"#)
+        .unwrap();
+    assert_eq!(report["changes"][0]["target"]["id"], "t");
+    assert_eq!(
+        report["issues"][0]["message"],
+        "No matching table: billing.invoice_total"
+    );
+}
+
+#[test]
+fn review_matches_overloads_by_input_types_for_each_action() {
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
+    snapshot["objects"][1]["name"] = json!("invoice_total(INOUT x numeric(9,2), OUT label text)");
+    snapshot["objects"].as_array_mut().unwrap().extend([
+        json!({"id":"other","kind":"function","schema":"billing","name":"invoice_total(x text)"}),
+        json!({"id":"custom","kind":"function","schema":"billing","name":"invoice_total(x billing.currency)"}),
+        json!({"id":"bad","kind":"function","schema":"billing","name":"unrelated(x @)"}),
+    ]);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let report = read_query(&bytes).unwrap().review(
+        "CREATE OR REPLACE FUNCTION billing.invoice_total(text) RETURNS int LANGUAGE sql RETURN 1;
+         CREATE OR REPLACE FUNCTION billing.invoice_total(numeric) RETURNS int LANGUAGE sql RETURN 2;
+         CREATE OR REPLACE FUNCTION billing.invoice_total(text) RETURNS int LANGUAGE sql RETURN 3;"
+    ).unwrap();
+    assert_eq!(report["issues"], json!([]));
+    let changes = report["changes"].as_array().unwrap();
+    let ids: Vec<_> = changes.iter().map(|c| &c["target"]["id"]).collect();
+    assert_eq!(ids, ["other", "f", "other"]);
+    assert_eq!(changes[1]["affected"][0]["id"], "v");
+}
+
+#[test]
 fn review_distinguishes_missing_and_duplicate_overloads() {
     let mut snapshot = read(QUOTED_INVOICES).unwrap();
     snapshot["objects"][1]["name"] = json!("invoice_total(x int)");
@@ -72,6 +110,23 @@ fn review_distinguishes_missing_and_duplicate_overloads() {
         report["issues"][1]["message"],
         "No matching function: billing.invoice_total()"
     );
+}
+
+#[test]
+fn review_prefers_a_blocking_default_on_the_same_column() {
+    let mut snapshot = read(QUOTED_INVOICES).unwrap();
+    snapshot["relationships"].as_array_mut().unwrap().extend([
+        json!({"id":"first","source":"b","target":"a","kind":"reads","provenance":"catalog"}),
+        json!({"id":"second","source":"b","target":"a","kind":"default","provenance":"catalog"}),
+    ]);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let report = read_query(&bytes)
+        .unwrap()
+        .review(r#"ALTER TABLE billing."Invoices" ALTER COLUMN amount TYPE integer"#)
+        .unwrap();
+    let first = &report["changes"][0]["affected"][0];
+    assert_eq!(first["effect"], "potential_blocker");
+    assert_eq!(first["relationship"]["id"], "second");
 }
 
 #[test]

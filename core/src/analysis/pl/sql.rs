@@ -59,8 +59,7 @@ impl State<'_, '_> {
         source: Source,
     ) -> Option<()> {
         let parts = names(&f["funcname"])?;
-        let catalog = self.catalog.calls();
-        let (diags, target) = catalog.procedure(self.capture, self.routine, f)?;
+        let (diags, target) = self.catalog.procedure(self.routine, f)?;
         self.result.diagnostics.extend(diags);
         let Some((id, slots)) = target else {
             return self.scoped_query(parser, source, &f["args"]);

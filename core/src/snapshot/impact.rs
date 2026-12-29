@@ -1,6 +1,6 @@
 use super::{
     Node, field,
-    query::{Labels, decode_selector, edge_fields, endpoint, text},
+    query::{Labels, decode_selector, edge_fields, text},
     rows,
 };
 use crate::wire::{json_string, value::JsonValue};
@@ -58,47 +58,44 @@ pub(super) fn impact(
     }
 
     let labels = Labels::new(snapshot);
-    let selected = endpoint(snapshot, &labels, &selector, column, worker_path)?;
+    let selected = labels.resolve(&selector, column, worker_path)?;
     let id = field(selected, "id");
     let destination = if let Some((selector, column)) = options.target {
         let selector = decode_selector(selector)?;
         if selector.is_empty() {
             return Err("impact requires a non-empty destination".into());
         }
-        let row = endpoint(snapshot, &labels, &selector, column, worker_path)?;
+        let row = labels.resolve(&selector, column, worker_path)?;
         Some(field(row, "id"))
     } else {
         None
     };
     let columns = rows(snapshot, "columns");
-    let column_lookup = columns.iter().map(|c| (field(c, "id"), c)).collect();
-    let label = |id: &str| labels.endpoint(id, &column_lookup);
     let named_endpoint = |id| Endpoint {
         id,
         kind: labels.kind(id),
-        name: label(id),
+        name: labels.endpoint(id),
     };
     let subject = if column { "column" } else { "object" };
-    let mut seeds = vec![id];
+    let mut scope = vec![id];
     if !column {
-        seeds.extend(
+        scope.extend(
             columns
                 .iter()
                 .filter(|c| field(*c, "objectId") == id)
                 .map(|c| field(c, "id")),
         );
-        seeds.extend(
+        scope.extend(
             rows(snapshot, "objects")
                 .iter()
                 .filter(|o| field(*o, "parentId") == id)
                 .map(|o| field(o, "id")),
         );
     }
-    let scope: Vec<_> = seeds.iter().copied().map(named_endpoint).collect();
 
     let adjacency = super::group_rows(rows(snapshot, "relationships"), from);
-    let mut queue: VecDeque<_> = seeds.iter().map(|&id| (id, 0)).collect();
-    let roots: HashSet<_> = seeds.into_iter().collect();
+    let mut queue: VecDeque<_> = scope.iter().map(|&id| (id, 0)).collect();
+    let roots: HashSet<_> = scope.iter().copied().collect();
 
     let warning_count = rows(&snapshot["diagnostics"], "warnings").len();
     let unresolved: Vec<_> = rows(&snapshot["diagnostics"], "unresolved")
@@ -107,7 +104,7 @@ pub(super) fn impact(
             let owner = field(diagnostic, "ownerId");
             let mut entry = json!({
                 "ownerId": owner,
-                "ownerName": label(owner),
+                "ownerName": labels.endpoint(owner),
                 "identifier": field(diagnostic, "identifier"),
                 "reason": field(diagnostic, "reason"),
             });
@@ -118,7 +115,7 @@ pub(super) fn impact(
                         .iter()
                         .map(|candidate| {
                             let id = candidate.as_str().unwrap();
-                            json!({"id": id, "name": label(id), "inScope": roots.contains(id)})
+                            json!({"id": id, "name": labels.endpoint(id), "inScope": roots.contains(id)})
                         })
                         .collect(),
                 );
@@ -185,7 +182,7 @@ pub(super) fn impact(
                             columns: included,
                             distance,
                             object_id: next,
-                            object_name: label(next),
+                            object_name: labels.endpoint(next),
                         });
                     }
                 }
@@ -213,7 +210,7 @@ pub(super) fn impact(
     let mut selected = selected.to_value();
     if column {
         let owner = field(&selected, "objectId");
-        report["ownerName"] = json!(label(owner));
+        report["ownerName"] = json!(labels.endpoint(owner));
         report["ownerSelector"] = json!(format!("@id:{}", json_string(owner)));
     } else {
         selected.as_object_mut().unwrap().remove("detail");
@@ -225,13 +222,13 @@ pub(super) fn impact(
             &scope,
             &scope_expansions,
             &links,
-            label,
+            &labels,
         ));
     }
     let mut links = links.into_iter().map(|(edge, distance)| {
         let mut link = edge.to_value();
-        link["sourceName"] = Value::String(label(field(edge, "source")));
-        link["targetName"] = Value::String(label(field(edge, "target")));
+        link["sourceName"] = Value::String(labels.endpoint(field(edge, "source")));
+        link["targetName"] = Value::String(labels.endpoint(field(edge, "target")));
         link["distance"] = json!(distance);
         link
     });
@@ -247,7 +244,8 @@ pub(super) fn impact(
         out.push(b':');
         match key.as_str() {
             "links" => serde_json::Serializer::new(&mut out).collect_seq(&mut links),
-            "scope" => serde_json::to_writer(&mut out, &scope),
+            "scope" => serde_json::Serializer::new(&mut out)
+                .collect_seq(scope.iter().copied().map(named_endpoint)),
             "scopeExpansions" => serde_json::to_writer(&mut out, &scope_expansions),
             _ => serde_json::to_writer(&mut out, value),
         }
@@ -295,10 +293,10 @@ fn shortest_path<'a, 'data>(
 
 fn text_report(
     report: &Value,
-    scope: &[Endpoint<'_>],
+    scope: &[&str],
     expansions: &[Expansion<'_>],
     links: &[(&Node<'_>, usize)],
-    label: impl Fn(&str) -> String,
+    labels: &Labels<'_, Node<'_>>,
 ) -> String {
     let direction = field(report, "direction");
     let diagnostics = &report["diagnostics"];
@@ -308,7 +306,7 @@ fn text_report(
     );
     let mut out = format!(
         "Impact for {} ({direction}, {depth})\n",
-        text(&scope[0].name)
+        text(&labels.endpoint(scope[0]))
     );
     if report["column"].is_object() {
         writeln!(out, "Exact column of {}.", text(field(report, "ownerName"))).unwrap();
@@ -380,9 +378,9 @@ fn text_report(
         writeln!(
             out,
             "  {distance}. {} {} {} [{}]",
-            text(&label(field(edge, "source"))),
+            text(&labels.endpoint(field(edge, "source"))),
             field(edge, "kind"),
-            text(&label(field(edge, "target"))),
+            text(&labels.endpoint(field(edge, "target"))),
             field(edge, "provenance")
         )
         .unwrap();

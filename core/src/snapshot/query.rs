@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
     if s.is_ascii() {
@@ -33,12 +33,16 @@ fn fold<'a>(s: &'a str, out: &'a mut String) -> &'a str {
 }
 
 pub(super) struct Labels<'a, V> {
+    snapshot: &'a V,
     objects: HashMap<&'a str, &'a V>,
+    columns: OnceLock<HashMap<&'a str, &'a V>>,
 }
 
 impl<'a, V: JsonValue> Labels<'a, V> {
     pub(super) fn new(snapshot: &'a V) -> Self {
         Self {
+            snapshot,
+            columns: OnceLock::new(),
             objects: rows(snapshot, "objects")
                 .iter()
                 .map(|o| (field(o, "id"), o))
@@ -53,11 +57,7 @@ impl<'a, V: JsonValue> Labels<'a, V> {
     fn label(&self, row: &V, column: Option<&str>) -> String {
         let kind = field(row, "kind");
         let name = field(row, "name");
-        let (raw, args) = if matches!(kind, "procedure" | "function") {
-            signature(name)
-        } else {
-            (name, "")
-        };
+        let (raw, args) = signature(kind, name);
         let schema = field(row, "schema");
         let suffix = column.map_or(0, |name| name.len() + 1);
         let mut label = String::with_capacity(schema.len() + name.len() + 1 + suffix);
@@ -76,13 +76,22 @@ impl<'a, V: JsonValue> Labels<'a, V> {
         label
     }
 
-    pub(super) fn endpoint(&self, id: &str, columns: &HashMap<&str, &V>) -> String {
-        if let Some(&column) = columns.get(id) {
-            let parent = self.objects[field(column, "objectId")];
-            self.label(parent, Some(field(column, "name")))
-        } else {
-            self.label(self.objects[id], None)
+    fn columns(&self) -> &HashMap<&'a str, &'a V> {
+        self.columns.get_or_init(|| {
+            rows(self.snapshot, "columns")
+                .iter()
+                .map(|column| (field(column, "id"), column))
+                .collect()
+        })
+    }
+
+    pub(super) fn endpoint(&self, id: &str) -> String {
+        if let Some(&object) = self.objects.get(id) {
+            return self.label(object, None);
         }
+        let column = self.columns()[id];
+        let parent = self.objects[field(column, "objectId")];
+        self.label(parent, Some(field(column, "name")))
     }
 }
 
@@ -96,40 +105,31 @@ pub(super) fn find(s: &impl JsonValue, query: &str) -> Result<String, String> {
         return Err("find requires --file and one non-empty search term".into());
     }
     let labels = Labels::new(s);
-    let objects = rows(s, "objects");
-    let names: Vec<_> = objects.iter().map(|row| labels.label(row, None)).collect();
-    drop(labels);
     let mut folded_query = String::new();
     let term = fold(query, &mut folded_query);
     let mut folded = String::new();
     let mut matches = Vec::new();
-    for (row, label) in objects.iter().zip(&names) {
-        if fold(label, &mut folded).contains(term)
+    for row in rows(s, "objects") {
+        let label = labels.label(row, None);
+        if fold(&label, &mut folded).contains(term)
             || fold(field(row, "name"), &mut folded).contains(term)
         {
-            matches.push((
-                Cow::Borrowed(label.as_str()),
-                field(row, "kind"),
-                field(row, "id"),
-            ));
+            matches.push((label, field(row, "kind"), field(row, "id")));
         }
     }
-    let columns = rows(s, "columns");
-    if !columns.is_empty() {
-        let ids = objects.iter().map(|row| field(row, "id"));
-        let parents: HashMap<_, _> = ids.zip(&names).collect();
-        let mut label = String::new();
+    for columns in rows(s, "columns").chunk_by(|a, b| field(a, "objectId") == field(b, "objectId"))
+    {
+        let mut label = labels.endpoint(field(&columns[0], "objectId"));
+        let prefix = label.len();
         for column in columns {
-            let parent = parents[field(column, "objectId")];
             let name = field(column, "name");
-            label.clear();
-            label.push_str(parent);
+            label.truncate(prefix);
             push_qualified_name(&mut label, name);
             // The label already contains the full column name unless quotes were doubled.
             if fold(&label, &mut folded).contains(term)
                 || name.contains('"') && fold(name, &mut folded).contains(term)
             {
-                matches.push((Cow::Owned(label.clone()), "column", field(column, "id")));
+                matches.push((label.clone(), "column", field(column, "id")));
             }
         }
     }
@@ -172,74 +172,75 @@ pub(super) fn decode_selector(selector: &str) -> Result<Cow<'_, str>, String> {
     Ok(Cow::Borrowed(selector))
 }
 
-pub(super) fn endpoint<'a, V: JsonValue>(
-    s: &'a V,
-    labels: &Labels<'a, V>,
-    selector: &str,
-    column: bool,
-    worker_path: &std::path::Path,
-) -> Result<&'a V, String> {
-    let kind = if column { "column" } else { "object" };
-    let missing = || format!("{kind} not found: {selector}");
-    if let Some(raw) = selector.strip_prefix("@id:") {
-        let id = serde_json::from_str::<String>(raw)
-            .ok()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| format!("invalid {kind} ID selector"))?;
-        return if column {
-            rows(s, "columns").iter().find(|c| field(*c, "id") == id)
-        } else {
-            labels.objects.get(id.as_str()).copied()
+impl<'a, V: JsonValue> Labels<'a, V> {
+    pub(super) fn resolve(
+        &self,
+        selector: &str,
+        column: bool,
+        worker_path: &std::path::Path,
+    ) -> Result<&'a V, String> {
+        let s = self.snapshot;
+        let kind = if column { "column" } else { "object" };
+        let missing = || format!("{kind} not found: {selector}");
+        if let Some(raw) = selector.strip_prefix("@id:") {
+            let id = serde_json::from_str::<String>(raw)
+                .ok()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| format!("invalid {kind} ID selector"))?;
+            return if column {
+                rows(s, "columns").iter().find(|c| field(*c, "id") == id)
+            } else {
+                self.objects.get(id.as_str()).copied()
+            }
+            .ok_or_else(missing);
         }
-        .ok_or_else(missing);
-    }
-    if column {
-        let mut names = column_names(selector, worker_path)?;
-        let lookup = |[schema, table, column]: &[String; 3]| {
-            let mut matches = rows(s, "columns").iter().filter(|&c| {
-                if field(c, "name") != column {
-                    return false;
+        if column {
+            let mut names = column_names(selector, worker_path)?;
+            let lookup = |[schema, table, column]: &[String; 3]| {
+                let mut matches = rows(s, "columns").iter().filter(|&c| {
+                    if field(c, "name") != column {
+                        return false;
+                    }
+                    let parent = self.objects[field(c, "objectId")];
+                    field(parent, "schema") == schema && field(parent, "name") == table
+                });
+                let first = matches.next();
+                if matches.next().is_some() {
+                    return Err(format!("ambiguous column label {}", json_string(selector)));
                 }
-                let parent = labels.objects[field(c, "objectId")];
-                field(parent, "schema") == schema && field(parent, "name") == table
-            });
-            let first = matches.next();
-            if matches.next().is_some() {
-                return Err(format!("ambiguous column label {}", json_string(selector)));
+                Ok(first)
+            };
+            let mut found = lookup(&names)?;
+            if found.is_none() && names.iter().any(|name| name.len() > 63) {
+                for name in &mut names {
+                    name.truncate(name.floor_char_boundary(63));
+                }
+                found = lookup(&names)?;
             }
-            Ok(first)
-        };
-        let mut found = lookup(&names)?;
-        if found.is_none() && names.iter().any(|name| name.len() > 63) {
-            for name in &mut names {
-                name.truncate(name.floor_char_boundary(63));
-            }
-            found = lookup(&names)?;
+            return found.ok_or_else(missing);
         }
-        return found.ok_or_else(missing);
+        let quoted = selector.contains('"');
+        let mut matches = rows(s, "objects")
+            .iter()
+            .filter(|&o| quoted || selector.ends_with(field(o, "name")))
+            .filter(|o| self.label(o, None) == selector);
+        let object = matches.next().ok_or_else(missing)?;
+        if let Some(other) = matches.next() {
+            return Err(format!(
+                "ambiguous object label {} ({} and {})",
+                json_string(selector),
+                field(object, "kind"),
+                field(other, "kind")
+            ));
+        }
+        Ok(object)
     }
-    let quoted = selector.contains('"');
-    let mut matches = rows(s, "objects")
-        .iter()
-        .filter(|&o| quoted || selector.ends_with(field(o, "name")))
-        .filter(|o| labels.label(o, None) == selector);
-    let object = matches.next().ok_or_else(missing)?;
-    if let Some(other) = matches.next() {
-        return Err(format!(
-            "ambiguous object label {} ({} and {})",
-            json_string(selector),
-            field(object, "kind"),
-            field(other, "kind")
-        ));
-    }
-    Ok(object)
 }
 
 struct Report<'a> {
     labels: Labels<'a, Node<'a>>,
     definitions: HashMap<&'a str, &'a str>,
     evidence: HashMap<&'a str, Vec<&'a Node<'a>>>,
-    columns: HashMap<&'a str, &'a Node<'a>>,
 }
 
 #[derive(Serialize)]
@@ -263,15 +264,12 @@ struct Hop<'a> {
 }
 
 impl<'a> Report<'a> {
-    fn label(&self, id: &str) -> String {
-        self.labels.endpoint(id, &self.columns)
-    }
-
     fn hop(&self, edge: &'a Node<'a>) -> Hop<'a> {
         let source = field(edge, "source");
         let items = self.evidence.get(field(edge, "id"));
         let definition = if items.is_none_or(Vec::is_empty) && field(edge, "kind") == "selects" {
-            self.columns
+            self.labels
+                .columns()
                 .get(source)
                 .and_then(|column| self.definitions.get(field(*column, "objectId")))
                 .copied()
@@ -292,8 +290,8 @@ impl<'a> Report<'a> {
             .collect();
         Hop {
             edge,
-            source_name: self.label(source),
-            target_name: self.label(field(edge, "target")),
+            source_name: self.labels.endpoint(source),
+            target_name: self.labels.endpoint(field(edge, "target")),
             evidence,
             definition,
         }
@@ -354,7 +352,7 @@ pub(super) fn refs(
         return Err("--depth must be 1 or 2".into());
     }
     let labels = Labels::new(s);
-    let selected = endpoint(s, &labels, &selector, column, worker_path)?;
+    let selected = labels.resolve(&selector, column, worker_path)?;
     let id = field(selected, "id");
     let relationships = rows(s, "relationships");
     let mut first_edges = Vec::new();
@@ -417,18 +415,13 @@ pub(super) fn refs(
             }
         }
     }
-    let columns = rows(s, "columns")
-        .iter()
-        .map(|c| (field(c, "id"), c))
-        .collect();
     let report = Report {
         labels,
         definitions,
         evidence,
-        columns,
     };
     if !json_output {
-        writeln!(out, "{}", text(&report.label(id))).unwrap();
+        writeln!(out, "{}", text(&report.labels.endpoint(id))).unwrap();
     }
     let mut separator = "";
     let mut emit = |path: &[&Hop<'_>]| {
@@ -457,6 +450,26 @@ pub(super) fn refs(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn find_keeps_column_labels_across_interleaved_owners() {
+        let snapshot = json!({
+            "objects": [
+                {"id":"a","schema":"s","name":"orders","kind":"table"},
+                {"id":"b","schema":"s","name":"items","kind":"table"}
+            ],
+            "columns": [
+                {"id":"1","objectId":"a","name":"description"},
+                {"id":"2","objectId":"a","name":"id"},
+                {"id":"3","objectId":"b","name":"sku"},
+                {"id":"4","objectId":"a","name":"amount"}
+            ]
+        });
+        assert_eq!(
+            find(&snapshot, "s.").unwrap(),
+            "table\ts.items\ncolumn\ts.items.sku\ntable\ts.orders\ncolumn\ts.orders.amount\ncolumn\ts.orders.description\ncolumn\ts.orders.id\n"
+        );
+    }
 
     #[test]
     fn find_matches_folded_labels_and_raw_quoted_names() {
