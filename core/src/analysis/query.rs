@@ -160,6 +160,7 @@ pub(super) struct Catalog<'c> {
     pub(super) capture: &'c Capture,
     calls: OnceLock<calls::Catalog<'c>>,
     indexes: OnceLock<Indexes<'c>>,
+    insert_columns: OnceLock<Option<InsertColumns<'c>>>,
     relations: OnceLock<references::Relations<'c>>,
     relation_columns: OnceLock<HashMap<&'c str, RelationColumns<'c>>>,
     triggers: OnceLock<HashMap<&'c str, Vec<&'c Value>>>,
@@ -183,6 +184,7 @@ impl<'c> Catalog<'c> {
             capture,
             calls: OnceLock::new(),
             indexes: OnceLock::new(),
+            insert_columns: OnceLock::new(),
             relations: OnceLock::new(),
             relation_columns: OnceLock::new(),
             triggers: OnceLock::new(),
@@ -295,7 +297,13 @@ impl<'c> Catalog<'c> {
             .map(|&col| field(col, "objectId"))
     }
 
-    pub(super) fn insert_columns(&self) -> Option<InsertColumns<'c>> {
+    pub(super) fn insert_columns(&self) -> Option<&InsertColumns<'c>> {
+        self.insert_columns
+            .get_or_init(|| self.build_insert_columns())
+            .as_ref()
+    }
+
+    fn build_insert_columns(&self) -> Option<InsertColumns<'c>> {
         let objects = &self.relations().by_id;
         let columns = self.capture.snapshot["columns"].as_array()?;
         let mut index = InsertColumns::with_capacity(columns.len());

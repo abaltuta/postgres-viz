@@ -156,14 +156,13 @@ pub(super) fn analyze(catalog: &query::Catalog, parser: &mut Parser) -> Option<A
         })
         .map(|(_, r)| r)
         .collect();
-    if routines.is_empty() {
-        return Some(AnalysisResult::default());
-    }
-    routines.sort_by_key(|r| r["id"].as_str());
     let mut result = AnalysisResult::default();
-    super::batch(&routines, parser, &mut result, |rows, p, out| {
-        analyze_routines(catalog, p, rows, out)
-    })?;
+    if !routines.is_empty() {
+        routines.sort_by_key(|r| r["id"].as_str());
+        super::batch(&routines, parser, &mut result, |rows, p, out| {
+            analyze_routines(catalog, p, rows, out)
+        })?;
+    }
     Some(result)
 }
 
@@ -173,7 +172,6 @@ fn analyze_routines(
     routines: &[&Value],
     result: &mut AnalysisResult,
 ) -> Option<()> {
-    let inserts = std::cell::LazyCell::new(|| catalog.insert_columns());
     let mut standard_dependencies = HashSet::new();
     let relationships = catalog.capture.snapshot["relationships"].as_array()?;
     let mut seen = HashSet::with_capacity(relationships.len());
@@ -195,7 +193,7 @@ fn analyze_routines(
             {
                 query::standard(catalog, parser, r, result, &mut seen)?;
             }
-        } else if simple(r, || inserts.as_ref(), result, &mut seen).is_some() {
+        } else if simple(r, catalog, result, &mut seen).is_some() {
             continue;
         } else if r["language"] == "plpgsql" {
             pl::analyze(catalog, parser, r, result, &mut seen)?;
@@ -209,9 +207,9 @@ fn analyze_routines(
     Some(())
 }
 
-fn simple<'a>(
+fn simple(
     r: &Value,
-    catalog: impl FnOnce() -> Option<&'a InsertColumns<'a>>,
+    catalog: &query::Catalog,
     result: &mut AnalysisResult,
     seen: &mut HashSet<String>,
 ) -> Option<()> {
@@ -250,7 +248,7 @@ fn simple<'a>(
     if !keyword(op, "insert") {
         return None;
     }
-    let targets = insert(rest, catalog()?, slots)?;
+    let targets = insert(rest, catalog.insert_columns()?, slots)?;
     let def = r["definition"].as_str()?;
     let stmt_start = op.start();
     let stmt_end = stmt.last()?.end();
@@ -446,11 +444,11 @@ mod tests {
             "INSERT INTO s.events(actor) VALUES ($1::bigint)",
         ] {
             let cap = fixture("sql", body);
-            let catalog = query::Catalog::new(&cap).insert_columns().unwrap();
+            let catalog = query::Catalog::new(&cap);
             assert!(
                 simple(
                     &cap.metadata[0].1,
-                    || Some(&catalog),
+                    &catalog,
                     &mut AnalysisResult::default(),
                     &mut HashSet::new()
                 )
